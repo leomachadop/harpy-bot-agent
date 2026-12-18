@@ -4,7 +4,8 @@ name: Release
 #   1. run the unit tests (and Docker Compose validation);
 #   2. compute the next SemVer version from Conventional Commits since the
 #      last vX.Y.Z tag (first release: v1.0.0; no releasable commits: skip);
-#   3. create the Git tag and GitHub Release with auto-generated notes;
+#   3. create the Git tag and GitHub Release with auto-generated notes and
+#      attach the lightweight harpy-bot-windows-vX.Y.Z.zip runtime bundle;
 #   4. build and push the custom images to GHCR with version, major.minor
 #      and latest tags, using the GHA build cache.
 #
@@ -95,6 +96,18 @@ jobs:
             --title "$TAG" \
             --generate-notes \
             --verify-tag
+
+      - name: Package and attach Windows runtime bundle
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          asset="harpy-bot-windows-${TAG}.zip"
+          # Only the files needed to run the stack on Windows, at the zip root.
+          git archive --format=zip --output="$asset" HEAD -- \
+            docker-compose.yml Caddyfile .env.example scripts/windows README.md
+          gh release upload "$TAG" "$asset" --clobber
 
       - name: Log in to GitHub Container Registry
         if: steps.version.outputs.should_release == 'true'

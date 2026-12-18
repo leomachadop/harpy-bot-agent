@@ -78,6 +78,24 @@ def test_release_workflow_creates_tag_and_release_with_auto_notes():
     assert "steps.version.outputs.should_release == 'true'" in release
 
 
+def test_release_workflow_packages_and_attaches_windows_runtime_bundle():
+    workflow = _read(RELEASE_WORKFLOW)
+    release = workflow[workflow.index("  release:"):]
+
+    create_step = release.index("Create Git tag and GitHub Release")
+    bundle_step = release.index("Package and attach Windows runtime bundle")
+    login_step = release.index("Log in to GitHub Container Registry")
+    assert create_step < bundle_step < login_step
+    block = release[bundle_step:login_step]
+
+    assert "steps.version.outputs.should_release == 'true'" in block
+    assert 'asset="harpy-bot-windows-${TAG}.zip"' in block
+    assert "git archive --format=zip --output=\"$asset\" HEAD --" in block
+    for path in ("docker-compose.yml", "Caddyfile", ".env.example", "scripts/windows", "README.md"):
+        assert path in block
+    assert 'gh release upload "$TAG" "$asset" --clobber' in block
+
+
 def test_release_workflow_publishes_ghcr_images_with_gha_cache_and_tags():
     workflow = _read(RELEASE_WORKFLOW)
 

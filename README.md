@@ -70,6 +70,7 @@ docker-compose.yml                 # hermes, hermes-dashboard, caddy, watchtower
 docker-compose.dev.yml             # development override: local build: for hermes and worker
 Caddyfile                          # local-only reverse proxy: http://<LOCAL_DASHBOARD_HOST> → hermes-dashboard:9119
 .env.example                       # every environment variable (copy to .env)
+.dockerignore                      # worker build allowlist (no .env/state/logs/tests in public images)
 requirements.txt                   # worker runtime dependencies (boto3, httpx)
 requirements-dev.txt               # runtime + pytest
 pytest.ini                         # pytest configuration (testpaths = src/worker/tests)
@@ -77,6 +78,7 @@ docker/
   worker/Dockerfile                # python:3.13-slim, non-root harpy user
   hermes/
     Dockerfile                     # thin image derived from nousresearch/hermes-agent:v1.0.7
+    .dockerignore                  # Hermes build allowlist (seeder, hook, templates only)
     50-harpy-profiles              # s6 cont-init hook that runs seed.py on every boot
     seed.py                        # renders default/admin/guest/casa profiles into /opt/data
     templates/<profile>/           # config.yaml + SOUL.md per profile
@@ -95,6 +97,7 @@ src/worker/
 scripts/ci/
   next_version.py                  # Conventional Commits → next SemVer (used by release.yml)
 scripts/windows/
+  run-harpy.ps1                    # idempotent all-in-one setup/update runner
   shutdown-watchdog.ps1            # watches state\shutdown.signal → shutdown /s /t 15
   start-stack.ps1                  # waits for Docker, runs docker compose up -d
   register-tasks.ps1               # Task Scheduler: HarpyBotAgent-Stack + -ShutdownWatchdog
@@ -258,6 +261,46 @@ resource. Queue URL from `harpy-iac`: `terraform -chdir=infra output -raw sqs_qu
 
 ## Setup
 
+### One-step Windows setup (recommended)
+
+The idempotent runner can be executed any time: first install, updates, or after pulling a new
+release. From the repository root (or the extracted `harpy-bot-windows-vX.Y.Z.zip` release bundle):
+
+```powershell
+.\scripts\windows\run-harpy.ps1
+```
+
+What it does:
+
+1. Verifies Docker is installed; if the daemon is not running it starts Docker Desktop and waits
+   for the engine (up to 300 s by default).
+2. **First run** (no `.env` yet): copies `.env.example` to `.env`, generates
+   `HERMES_DASHBOARD_BASIC_AUTH_SECRET`, prints the required variables that still need values and
+   exits cleanly **without starting containers**. Edit `.env` to fill in those values.
+3. **Re-runs** (`.env` exists): never overwrites existing values; appends only keys newly
+   introduced by `.env.example` to the end of `.env`; generates
+   `HERMES_DASHBOARD_BASIC_AUTH_SECRET` when blank/placeholder; warns about other required keys
+   that are still empty/placeholder.
+4. Runs `docker compose pull` and `docker compose up -d --remove-orphans` (no local build; never
+   removes the persistent `harpy_hermes_data` volume or any other volume).
+5. Registers or updates the scheduled tasks (`HarpyBotAgent-Stack` at boot without login and
+   `HarpyBotAgent-ShutdownWatchdog`), reusing the existing entries without duplicates. This step
+   requires an elevated PowerShell prompt; without elevation it is skipped with a warning. Pass
+   `-SkipTasks` when you only want to start/update the containers.
+6. Prints the `docker compose ps` health table and the dashboard URL (default
+   `http://harpy.localhost`).
+
+Logs are written to `logs\run-harpy.log`. Common options: `-SkipTasks`, `-DockerWaitSeconds <n>`,
+`-PollSeconds <n>`, `-RepoRoot <path>`.
+
+The runtime bundle attached to each GitHub Release (`harpy-bot-windows-vX.Y.Z.zip`) contains only
+`docker-compose.yml`, `Caddyfile`, `.env.example`, `scripts/windows/` and `README.md`: extract it
+and run `.\scripts\windows\run-harpy.ps1`. The named volume `harpy_hermes_data` is pinned in
+`docker-compose.yml`, so memory and sessions survive updates and are reused regardless of the
+working directory; none of the scripts under `scripts/windows/` removes Docker volumes.
+
+### Manual setup
+
 ```powershell
 git clone https://github.com/leomachadop/harpy-bot-agent.git
 cd harpy-bot-agent
@@ -308,6 +351,7 @@ message to `@harpy_leo_bot` from an allowlisted Telegram account (PC on) and fol
 | Upgrade Hermes base image | edit `ARG HERMES_IMAGE` in `docker/hermes/Dockerfile` and merge with a releasable commit (e.g. `fix(hermes): bump base image`); the release workflow publishes a new image and Watchtower updates it. For local builds set `HERMES_IMAGE` in `.env` and run the dev compose command |
 | Change model / base URL | edit `LLM_MODEL` / `LLM_BASE_URL` in `.env`, then `docker compose up -d hermes` |
 | Change a profile's tools/persona | edit `docker/hermes/templates/<profile>/`, then either merge with a releasable commit (Watchtower updates) or rebuild locally with the dev compose command |
+| One-step setup/update (idempotent) | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\run-harpy.ps1` (add `-SkipTasks` to skip Task Scheduler changes) |
 | Roll back a release | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\rollback.ps1 -Version 1.0.0` |
 | Resume auto-updates | set `HARPY_VERSION=latest` in `.env`, then `docker compose pull hermes hermes-dashboard worker; docker compose up -d` |
 | Stop, keep memory/sessions | `docker compose down` |
@@ -329,13 +373,16 @@ Merging to `main` triggers [`.github/workflows/release.yml`](.github/workflows/r
    `vX.Y.Z` tag — `fix:` / `perf:` → patch, `feat:` → minor, `feat!:` or a `BREAKING CHANGE:` footer
    → major. The first release (no tags yet) is `v1.0.0`. Non-releasable commits (`docs:`, `chore:`,
    `ci:`, `refactor:`, `test:`, `build:`, `style:`) publish nothing and the workflow exits cleanly.
-3. **Tag & Release:** the workflow creates the `vX.Y.Z` tag and a GitHub Release with
-   auto-generated notes (`GITHUB_TOKEN`, `contents: write`).
+3. **Tag, Release & Windows bundle:** the workflow creates the `vX.Y.Z` tag and a GitHub Release
+   with auto-generated notes (`GITHUB_TOKEN`, `contents: write`), then attaches
+   `harpy-bot-windows-vX.Y.Z.zip` containing only `docker-compose.yml`, `Caddyfile`, `.env.example`,
+   `scripts/windows/` and `README.md`.
 4. **Images:** in the same workflow (no extra PAT needed) it builds and pushes
    `ghcr.io/leomachadop/harpy-bot-hermes` (shared by `hermes` and `hermes-dashboard`) and
    `ghcr.io/leomachadop/harpy-bot-worker`, each tagged `X.Y.Z`, `X.Y` and `latest`, using the GitHub
    Actions build cache (`type=gha`) and `packages: write`. The packages are intended to be public so
-   the host pulls them without logging in.
+   the host pulls them without logging in. `.dockerignore` allowlists keep `.env` files, host state,
+   logs, tests and other local files out of the public images.
 
 `docker-compose.yml` pulls the published images using `HARPY_VERSION` from `.env` (default
 `latest`). [`docker-compose.dev.yml`](docker-compose.dev.yml) overrides them with local `build:`
@@ -390,6 +437,17 @@ in `.env` and run `docker compose pull hermes hermes-dashboard worker; docker co
 ## Windows host integration (boot and shutdown)
 
 Scripts live in [`scripts/windows/`](scripts/windows/).
+
+### All-in-one runner (`run-harpy.ps1`)
+
+`run-harpy.ps1` is the easiest way to install or update the Windows host; it is idempotent and can
+be re-run at any time. First run (no `.env`): it copies `.env.example` to `.env`, generates the
+dashboard session secret, lists the variables that still need values and exits without starting
+containers. Fill in `.env`, then run it again: it preserves every existing value, appends only new
+variables from `.env.example`, pulls the released images, runs `docker compose up -d
+--remove-orphans`, registers/updates the scheduled tasks (skip with `-SkipTasks`) and prints the
+container status plus `http://harpy.localhost`. Use an elevated PowerShell prompt if you want the
+boot-without-login (`SYSTEM`/AtStartup) stack task registered.
 
 ### Shutdown from Telegram (explicit request only)
 
