@@ -10,6 +10,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SEED_DIR = REPO_ROOT / "docker" / "hermes" / "templates"
 SEED_SCRIPT = REPO_ROOT / "docker" / "hermes" / "seed.py"
+PROFILES = ("default", "admin", "guest", "casa")
 
 
 @pytest.fixture(scope="module")
@@ -23,6 +24,23 @@ def seed_module():
 
 def _env(**overrides: str) -> dict[str, str]:
     env = {
+        "DEEPSEEK_API_KEY": "sk-deepseek-test-key",
+        "DEEPSEEK_BASE_URL": "https://api.deepseek.com/v1",
+        "LLM_MODEL": "deepseek-flash",
+        "XAI_API_KEY": "xai-test-key",
+        "XAI_BASE_URL": "https://api.x.ai/v1",
+        "LLM_FALLBACK_MODEL": "grok-4.7",
+        "HERMES_DEFAULT_API_KEY": "default-key-0123456789abcdef",
+        "HERMES_ADMIN_API_KEY": "admin-key-0123456789abcdef",
+        "HERMES_GUEST_API_KEY": "guest-key-0123456789abcdef",
+        "HERMES_CASA_API_KEY": "casa-key-0123456789abcdef",
+    }
+    env.update(overrides)
+    return env
+
+
+def _legacy_openrouter_env(**overrides: str) -> dict[str, str]:
+    env = {
         "OPENROUTER_API_KEY": "sk-or-test-openrouter-key",
         "LLM_MODEL": "anthropic/claude-sonnet-4.6",
         "LLM_BASE_URL": "https://openrouter.ai/api/v1",
@@ -35,11 +53,16 @@ def _env(**overrides: str) -> dict[str, str]:
     return env
 
 
-def test_seed_writes_default_and_named_profiles(seed_module, tmp_path):
+def _profile_dir(home: Path, profile: str) -> Path:
+    return home if profile == "default" else home / "profiles" / profile
+
+
+def test_seed_writes_default_and_named_profiles_with_deepseek_and_grok(seed_module, tmp_path):
     written = seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
 
     assert len(written) == 12
-    for directory in (tmp_path, *(tmp_path / "profiles" / name for name in ("admin", "guest", "casa"))):
+    for profile in PROFILES:
+        directory = _profile_dir(tmp_path, profile)
         for filename in (".env", "config.yaml", "SOUL.md"):
             assert (directory / filename).is_file()
 
@@ -49,21 +72,33 @@ def test_seed_writes_default_and_named_profiles(seed_module, tmp_path):
     assert "API_SERVER_PORT=8642" in root_env
     assert "API_SERVER_MODEL_NAME=hermes-agent" in root_env
     assert "API_SERVER_KEY=default-key-0123456789abcdef" in root_env
-    assert "OPENROUTER_API_KEY=sk-or-test-openrouter-key" in root_env
-    assert "OPENROUTER_BASE_URL=https://openrouter.ai/api/v1" in root_env
+    assert "DEEPSEEK_API_KEY=sk-deepseek-test-key" in root_env
+    assert "DEEPSEEK_BASE_URL=https://api.deepseek.com/v1" in root_env
+    assert "XAI_API_KEY=xai-test-key" in root_env
+    assert "XAI_BASE_URL=https://api.x.ai/v1" in root_env
+    assert "OPENROUTER_API_KEY" not in root_env
     assert "admin-key" not in root_env
 
     root_config = (tmp_path / "config.yaml").read_text(encoding="utf-8")
     assert "multiplex_profiles: true" in root_config
-    assert 'default: "anthropic/claude-sonnet-4.6"' in root_config
-    assert 'base_url: "https://openrouter.ai/api/v1"' in root_config
+    assert 'provider: "deepseek"' in root_config
+    assert 'default: "deepseek-flash"' in root_config
+    assert 'base_url: "https://api.deepseek.com/v1"' in root_config
+    assert "fallback_providers:" in root_config
+    assert '  - provider: "xai"' in root_config
+    assert '    model: "grok-4.7"' in root_config
+    assert '    base_url: "https://api.x.ai/v1"' in root_config
+    assert "__LLM_PROVIDER__" not in root_config
     assert "__LLM_MODEL__" not in root_config
     assert "__LLM_BASE_URL__" not in root_config
+    assert "__FALLBACK_BLOCK__" not in root_config
     assert "gateway:\n  multiplex_profiles: true" in root_config
 
 
 @pytest.mark.parametrize("profile", ["admin", "guest", "casa"])
-def test_named_profiles_get_isolated_keys_and_shared_model(seed_module, tmp_path, profile):
+def test_named_profiles_get_isolated_keys_and_shared_provider_config(
+    seed_module, tmp_path, profile
+):
     seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
     profile_dir = tmp_path / "profiles" / profile
     profile_env = (profile_dir / ".env").read_text(encoding="utf-8")
@@ -72,15 +107,182 @@ def test_named_profiles_get_isolated_keys_and_shared_model(seed_module, tmp_path
     assert f"API_SERVER_KEY={profile}-key-0123456789abcdef" in profile_env
     for other in {"admin", "guest", "casa", "default"} - {profile}:
         assert f"{other}-key" not in profile_env
-    assert "OPENROUTER_API_KEY=sk-or-test-openrouter-key" in profile_env
-    assert "OPENROUTER_BASE_URL=https://openrouter.ai/api/v1" in profile_env
+    assert "DEEPSEEK_API_KEY=sk-deepseek-test-key" in profile_env
+    assert "DEEPSEEK_BASE_URL=https://api.deepseek.com/v1" in profile_env
+    assert "XAI_API_KEY=xai-test-key" in profile_env
+    assert "XAI_BASE_URL=https://api.x.ai/v1" in profile_env
     assert "API_SERVER_PORT" not in profile_env
     assert "API_SERVER_HOST" not in profile_env
 
-    assert 'default: "anthropic/claude-sonnet-4.6"' in config
-    assert 'base_url: "https://openrouter.ai/api/v1"' in config
+    assert 'provider: "deepseek"' in config
+    assert 'default: "deepseek-flash"' in config
+    assert 'base_url: "https://api.deepseek.com/v1"' in config
+    assert "fallback_providers:" in config
+    assert '  - provider: "xai"' in config
+    assert '    model: "grok-4.7"' in config
+    assert '    base_url: "https://api.x.ai/v1"' in config
     assert "api_server:\n    enabled: true" in config
     assert (profile_dir / "SOUL.md").read_text(encoding="utf-8").startswith("# HarpyBot")
+
+
+def test_all_profiles_share_primary_and_fallback_config(seed_module, tmp_path):
+    seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
+    configs = {
+        profile: (_profile_dir(tmp_path, profile) / "config.yaml").read_text(encoding="utf-8")
+        for profile in PROFILES
+    }
+    for config in configs.values():
+        assert 'provider: "deepseek"' in config
+        assert 'default: "deepseek-flash"' in config
+        assert '  - provider: "xai"' in config
+        assert '    model: "grok-4.7"' in config
+
+
+def test_seed_without_xai_key_runs_deepseek_only_without_fallback(seed_module, tmp_path):
+    seed_module.seed(
+        _env(XAI_API_KEY="", LLM_FALLBACK_MODEL=""),
+        seed_dir=SEED_DIR,
+        hermes_home=tmp_path,
+    )
+
+    for profile in PROFILES:
+        directory = _profile_dir(tmp_path, profile)
+        env_text = (directory / ".env").read_text(encoding="utf-8")
+        config = (directory / "config.yaml").read_text(encoding="utf-8")
+        assert "DEEPSEEK_API_KEY=sk-deepseek-test-key" in env_text
+        assert "XAI_API_KEY" not in env_text
+        assert "XAI_BASE_URL" not in env_text
+        assert 'provider: "deepseek"' in config
+        assert 'default: "deepseek-flash"' in config
+        assert "fallback_providers" not in config
+        assert "grok-4.7" not in config
+        assert "__FALLBACK_BLOCK__" not in config
+
+
+def test_placeholder_provider_keys_are_treated_as_unset(seed_module, tmp_path):
+    # Fresh v1.2 installs / legacy .env updated by run-harpy.ps1 may still
+    # hold the .env.example placeholders.
+    seed_module.seed(
+        _legacy_openrouter_env(
+            DEEPSEEK_API_KEY="replace-with-deepseek-api-key",
+            XAI_API_KEY="replace-with-xai",
+            LLM_FALLBACK_MODEL="grok-4.7",
+        ),
+        seed_dir=SEED_DIR,
+        hermes_home=tmp_path,
+    )
+
+    config = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert 'provider: "openrouter"' in config
+    assert 'default: "anthropic/claude-sonnet-4.6"' in config
+    assert 'base_url: "https://openrouter.ai/api/v1"' in config
+    assert "fallback_providers" not in config
+    assert "DEEPSEEK_API_KEY" not in env_text
+    assert "XAI_API_KEY" not in env_text
+    assert "OPENROUTER_API_KEY=sk-or-test-openrouter-key" in env_text
+    assert "OPENROUTER_BASE_URL=https://openrouter.ai/api/v1" in env_text
+
+
+def test_legacy_openrouter_env_is_backward_compatible(seed_module, tmp_path):
+    seed_module.seed(_legacy_openrouter_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
+
+    for profile in PROFILES:
+        directory = _profile_dir(tmp_path, profile)
+        env_text = (directory / ".env").read_text(encoding="utf-8")
+        config = (directory / "config.yaml").read_text(encoding="utf-8")
+        assert "OPENROUTER_API_KEY=sk-or-test-openrouter-key" in env_text
+        assert "OPENROUTER_BASE_URL=https://openrouter.ai/api/v1" in env_text
+        assert 'provider: "openrouter"' in config
+        assert 'default: "anthropic/claude-sonnet-4.6"' in config
+        assert 'base_url: "https://openrouter.ai/api/v1"' in config
+        assert "fallback_providers" not in config
+
+
+def test_openrouter_key_is_kept_alongside_deepseek_for_backward_compat(
+    seed_module, tmp_path
+):
+    seed_module.seed(
+        _env(OPENROUTER_API_KEY="sk-or-test-openrouter-key"),
+        seed_dir=SEED_DIR,
+        hermes_home=tmp_path,
+    )
+    root_env = (tmp_path / ".env").read_text(encoding="utf-8")
+    config = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    assert "DEEPSEEK_API_KEY=sk-deepseek-test-key" in root_env
+    assert "OPENROUTER_API_KEY=sk-or-test-openrouter-key" in root_env
+    assert 'provider: "deepseek"' in config
+
+
+def test_llm_provider_override_and_xai_primary(seed_module, tmp_path):
+    seed_module.seed(
+        _env(
+            LLM_PROVIDER="openrouter",
+            OPENROUTER_API_KEY="sk-or-test-openrouter-key",
+            LLM_MODEL="anthropic/claude-sonnet-4.6",
+            LLM_BASE_URL="https://openrouter.ai/api/v1",
+        ),
+        seed_dir=SEED_DIR,
+        hermes_home=tmp_path,
+    )
+    config = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    assert 'provider: "openrouter"' in config
+    assert 'default: "anthropic/claude-sonnet-4.6"' in config
+    assert 'base_url: "https://openrouter.ai/api/v1"' in config
+    assert '  - provider: "xai"' in config  # XAI key present -> fallback still configured
+
+    seed_module.seed(
+        _env(LLM_PROVIDER="xai", LLM_MODEL="grok-4.7"),
+        seed_dir=SEED_DIR,
+        hermes_home=tmp_path,
+    )
+    config = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    assert 'provider: "xai"' in config
+    assert 'default: "grok-4.7"' in config
+    assert 'base_url: "https://api.x.ai/v1"' in config
+    assert "fallback_providers" not in config
+
+
+def test_invalid_llm_provider_does_not_echo_value(seed_module, tmp_path):
+    with pytest.raises(seed_module.SeedError) as excinfo:
+        seed_module.seed(
+            _env(LLM_PROVIDER="secret-ish-provider-name"),
+            seed_dir=SEED_DIR,
+            hermes_home=tmp_path,
+        )
+    message = str(excinfo.value)
+    assert "LLM_PROVIDER" in message
+    assert "secret-ish-provider-name" not in message
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_custom_primary_and_fallback_models_and_base_urls(seed_module, tmp_path):
+    seed_module.seed(
+        _env(
+            LLM_MODEL="deepseek-v4-pro",
+            LLM_FALLBACK_MODEL="grok-4.6",
+            DEEPSEEK_BASE_URL="https://deepseek.example.test/v1",
+            XAI_BASE_URL="https://xai.example.test/v1",
+        ),
+        seed_dir=SEED_DIR,
+        hermes_home=tmp_path,
+    )
+    config = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    assert 'default: "deepseek-v4-pro"' in config
+    assert 'base_url: "https://deepseek.example.test/v1"' in config
+    assert '    model: "grok-4.6"' in config
+    assert '    base_url: "https://xai.example.test/v1"' in config
+
+
+def test_default_models_are_applied_when_unset(seed_module, tmp_path):
+    seed_module.seed(
+        _env(LLM_MODEL="", LLM_FALLBACK_MODEL=""),
+        seed_dir=SEED_DIR,
+        hermes_home=tmp_path,
+    )
+    config = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    assert 'default: "deepseek-flash"' in config
+    assert '    model: "grok-4.7"' in config
 
 
 def test_toolset_policies_per_profile(seed_module, tmp_path):
@@ -92,7 +294,7 @@ def test_toolset_policies_per_profile(seed_module, tmp_path):
     assert "backend: local" in admin_config
 
     for profile in ("guest", "casa", "default"):
-        directory = tmp_path if profile == "default" else tmp_path / "profiles" / profile
+        directory = _profile_dir(tmp_path, profile)
         config = (directory / "config.yaml").read_text(encoding="utf-8")
         assert "api_server: [web, memory, todo, skills" in config
         assert "cron: [web, memory, todo, skills" in config
@@ -135,46 +337,91 @@ def test_reseed_is_declarative_and_preserves_memory_and_state(seed_module, tmp_p
     state_db.write_bytes(b"sqlite-placeholder")
 
     seed_module.seed(
-        _env(LLM_MODEL="openai/gpt-5.2"), seed_dir=SEED_DIR, hermes_home=tmp_path
+        _env(LLM_MODEL="deepseek-v4-pro"), seed_dir=SEED_DIR, hermes_home=tmp_path
     )
 
     assert memory.read_text(encoding="utf-8") == "- owner likes coffee\n"
     assert state_db.read_bytes() == b"sqlite-placeholder"
     config = (tmp_path / "profiles" / "guest" / "config.yaml").read_text(encoding="utf-8")
-    assert 'default: "openai/gpt-5.2"' in config
-    assert "claude-sonnet-4.6" not in config
+    assert 'default: "deepseek-v4-pro"' in config
+    assert "deepseek-flash" not in config
 
 
-def test_render_config_quotes_values_safely(seed_module):
+def test_render_config_quotes_values_and_optional_fallback_safely(seed_module):
+    template = (
+        "provider: __LLM_PROVIDER__\n"
+        "model: __LLM_MODEL__\n"
+        "base_url: __LLM_BASE_URL__\n\n"
+        "__FALLBACK_BLOCK__\n"
+        "platforms: {}\n"
+    )
     rendered = seed_module.render_config(
-        "a: __LLM_MODEL__\nb: __LLM_BASE_URL__\n",
+        template,
+        provider='weird"provider',
         model='weird"model',
         base_url="https://example.test/v1",
+        fallback=None,
     )
-    assert rendered == 'a: "weird\\"model"\nb: "https://example.test/v1"\n'
+    assert rendered == (
+        'provider: "weird\\"provider"\n'
+        'model: "weird\\"model"\n'
+        'base_url: "https://example.test/v1"\n\n'
+        "platforms: {}\n"
+    )
 
-    with pytest.raises(seed_module.SeedError, match="__LLM_MODEL__"):
-        seed_module.render_config("no placeholders", model="m", base_url="https://x")
+    with_fallback = seed_module.render_config(
+        template,
+        provider="deepseek",
+        model="deepseek-flash",
+        base_url="https://api.deepseek.com/v1",
+        fallback={
+            "provider": "xai",
+            "model": "grok-4.7",
+            "base_url": "https://api.x.ai/v1",
+        },
+    )
+    assert 'fallback_providers:\n  - provider: "xai"\n    model: "grok-4.7"\n' in with_fallback
+    assert with_fallback.endswith("https://api.x.ai/v1\"\n\nplatforms: {}\n")
+    assert "__FALLBACK_BLOCK__" not in with_fallback
+
+    for missing in (
+        "__LLM_PROVIDER__",
+        "__LLM_MODEL__",
+        "__LLM_BASE_URL__",
+        "__FALLBACK_BLOCK__",
+    ):
+        broken = template.replace(missing, "")
+        with pytest.raises(seed_module.SeedError, match=missing):
+            seed_module.render_config(
+                broken, provider="deepseek", model="deepseek-flash", base_url="https://x"
+            )
 
 
 @pytest.mark.parametrize(
-    ("overrides", "expected_var"),
+    ("env_factory", "overrides", "expected_var"),
     [
-        ({"OPENROUTER_API_KEY": ""}, "OPENROUTER_API_KEY"),
-        ({"LLM_MODEL": "  "}, "LLM_MODEL"),
-        ({"HERMES_ADMIN_API_KEY": ""}, "HERMES_ADMIN_API_KEY"),
-        ({"HERMES_DEFAULT_API_KEY": "short"}, "HERMES_DEFAULT_API_KEY"),
-        ({"HERMES_CASA_API_KEY": "casa\ninjected=1"}, "HERMES_CASA_API_KEY"),
-        ({"LLM_BASE_URL": "ftp://example.test"}, "LLM_BASE_URL"),
+        (lambda **kw: _legacy_openrouter_env(**kw), {"OPENROUTER_API_KEY": ""}, "OPENROUTER_API_KEY"),
+        (lambda **kw: _legacy_openrouter_env(**kw), {"LLM_MODEL": "  "}, "LLM_MODEL"),
+        (lambda **kw: _env(**kw), {"DEEPSEEK_API_KEY": ""}, "DEEPSEEK_API_KEY"),
+        (lambda **kw: _env(**kw), {"HERMES_ADMIN_API_KEY": ""}, "HERMES_ADMIN_API_KEY"),
+        (lambda **kw: _env(**kw), {"HERMES_DEFAULT_API_KEY": "short"}, "HERMES_DEFAULT_API_KEY"),
+        (lambda **kw: _env(**kw), {"HERMES_CASA_API_KEY": "casa\ninjected=1"}, "HERMES_CASA_API_KEY"),
+        (lambda **kw: _env(**kw), {"DEEPSEEK_BASE_URL": "ftp://example.test"}, "DEEPSEEK_BASE_URL"),
+        (lambda **kw: _env(**kw), {"XAI_BASE_URL": "ftp://example.test"}, "XAI_BASE_URL"),
+        (lambda **kw: _env(**kw), {"LLM_PROVIDER": "xai", "XAI_API_KEY": ""}, "XAI_API_KEY"),
     ],
 )
-def test_invalid_env_fails_before_writing_anything(seed_module, tmp_path, overrides, expected_var):
+def test_invalid_env_fails_before_writing_anything(
+    seed_module, tmp_path, env_factory, overrides, expected_var
+):
     with pytest.raises(seed_module.SeedError) as excinfo:
-        seed_module.seed(_env(**overrides), seed_dir=SEED_DIR, hermes_home=tmp_path)
+        seed_module.seed(env_factory(**overrides), seed_dir=SEED_DIR, hermes_home=tmp_path)
 
     message = str(excinfo.value)
     assert expected_var in message
+    assert "sk-deepseek-test-key" not in message
     assert "sk-or-test-openrouter-key" not in message
+    assert "xai-test-key" not in message
     assert list(tmp_path.iterdir()) == []
 
 
@@ -187,11 +434,12 @@ def test_missing_template_fails_before_writing(seed_module, tmp_path):
 def test_main_reports_errors_without_secrets(seed_module, tmp_path, capsys):
     code = seed_module.main(
         ["--seed-dir", str(SEED_DIR), "--hermes-home", str(tmp_path)],
-        env=_env(OPENROUTER_API_KEY=""),
+        env=_legacy_openrouter_env(OPENROUTER_API_KEY=""),
     )
     assert code == 2
     captured = capsys.readouterr()
     assert "OPENROUTER_API_KEY" in captured.err
+    assert "DEEPSEEK_API_KEY" in captured.err
     assert "sk-or-test" not in captured.err
     assert list(tmp_path.iterdir()) == []
 

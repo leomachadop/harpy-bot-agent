@@ -84,7 +84,7 @@ $requiredEnvKeys = @(
     "AWS_SECRET_ACCESS_KEY",
     "SQS_QUEUE_URL",
     "TELEGRAM_BOT_TOKEN",
-    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
     "LLM_MODEL",
     "HERMES_DEFAULT_API_KEY",
     "HERMES_ADMIN_API_KEY",
@@ -93,6 +93,10 @@ $requiredEnvKeys = @(
     "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
     "HERMES_DASHBOARD_BASIC_AUTH_SECRET"
 )
+# Legacy note: existing .env files that still set OPENROUTER_API_KEY keep working
+# when DEEPSEEK_API_KEY is empty or still holds the .env.example placeholder;
+# seed.py then selects OpenRouter as the primary provider. XAI_API_KEY is
+# optional (empty runs DeepSeek-only).
 
 function Write-Log {
     param(

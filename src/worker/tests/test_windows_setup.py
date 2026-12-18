@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,11 @@ HERMES_DOCKERFILE = REPO_ROOT / "docker" / "hermes" / "Dockerfile"
 WINDOWS_SCRIPTS = REPO_ROOT / "scripts" / "windows"
 RUN_HARPY = WINDOWS_SCRIPTS / "run-harpy.ps1"
 ROOT_RUN_HARPY = REPO_ROOT / "run-harpy.ps1"
+ROOT_INSTALL = REPO_ROOT / "install.ps1"
+ROOT_HARPY_PS1 = REPO_ROOT / "harpy.ps1"
+ROOT_HARPY_CMD = REPO_ROOT / "harpy.cmd"
+SCRIPT_INSTALL = WINDOWS_SCRIPTS / "install.ps1"
+HARPY_CLI = WINDOWS_SCRIPTS / "harpy-cli.ps1"
 README = REPO_ROOT / "README.md"
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
@@ -32,7 +38,13 @@ def _powershell_executable() -> str | None:
     return shutil.which("pwsh") or shutil.which("powershell")
 
 
-def _run_powershell(exe: str, args: list[str], *, env: dict[str, str] | None = None):
+def _run_powershell(
+    exe: str,
+    args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+):
     command = [exe, "-NoProfile", "-NonInteractive"]
     if os.name == "nt":
         command += ["-ExecutionPolicy", "Bypass"]
@@ -42,6 +54,7 @@ def _run_powershell(exe: str, args: list[str], *, env: dict[str, str] | None = N
         capture_output=True,
         text=True,
         env=env,
+        cwd=str(cwd) if cwd is not None else None,
         timeout=90,
     )
 
@@ -61,9 +74,10 @@ def test_hermes_volume_is_pinned_with_explicit_name():
 def test_no_windows_script_ever_removes_docker_volumes():
     scripts = sorted(WINDOWS_SCRIPTS.glob("*.ps1"))
     assert scripts, "expected scripts under scripts/windows"
-    # The root-level entrypoint wrapper must keep the same guarantees.
-    assert ROOT_RUN_HARPY.is_file()
-    scripts.append(ROOT_RUN_HARPY)
+    # The root-level entrypoints/wrappers must keep the same guarantees.
+    for extra in (ROOT_RUN_HARPY, ROOT_INSTALL, ROOT_HARPY_PS1):
+        assert extra.is_file()
+        scripts.append(extra)
 
     forbidden = [
         re.compile(r"\bdown\b[^\r\n]*(?:-v\b|--volumes\b)", re.I),
@@ -77,6 +91,10 @@ def test_no_windows_script_ever_removes_docker_volumes():
         text = _read(script)
         for pattern in forbidden:
             assert not pattern.search(text), f"{script.name} matches forbidden pattern {pattern.pattern}"
+
+    cmd_shim = _read(ROOT_HARPY_CMD)
+    for pattern in forbidden:
+        assert not pattern.search(cmd_shim), f"harpy.cmd matches forbidden pattern {pattern.pattern}"
 
 
 # ── Public image hygiene ─────────────────────────────────────────────────────
@@ -230,7 +248,8 @@ def test_run_harpy_script_has_required_features():
         "AWS_SECRET_ACCESS_KEY",
         "SQS_QUEUE_URL",
         "TELEGRAM_BOT_TOKEN",
-        "OPENROUTER_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "LLM_MODEL",
         "HERMES_DEFAULT_API_KEY",
         "HERMES_ADMIN_API_KEY",
         "HERMES_GUEST_API_KEY",
@@ -238,6 +257,8 @@ def test_run_harpy_script_has_required_features():
         "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
     ):
         assert key in script
+    # Legacy OpenRouter .env files stay documented/supported.
+    assert "OPENROUTER_API_KEY" in script
     assert "Required variables in .env are still empty or placeholder" in script
 
     # 3. Safe start/update: pull + up -d --remove-orphans, no local build.
@@ -281,7 +302,11 @@ def test_run_harpy_powershell_syntax_is_valid():
         "[System.Management.Automation.Language.Parser]::ParseFile($env:HARPY_PS_FILE, [ref]$tokens, [ref]$errors) | Out-Null; "
         "if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { Write-Output $_.Message }; exit 1 }"
     )
-    scripts = sorted(WINDOWS_SCRIPTS.glob("*.ps1")) + [ROOT_RUN_HARPY]
+    scripts = sorted(WINDOWS_SCRIPTS.glob("*.ps1")) + [
+        ROOT_RUN_HARPY,
+        ROOT_INSTALL,
+        ROOT_HARPY_PS1,
+    ]
     for script in scripts:
         env = dict(os.environ, HARPY_PS_FILE=str(script))
         result = _run_powershell(exe, ["-Command", command], env=env)
@@ -355,6 +380,7 @@ def test_run_harpy_first_run_creates_env_lists_required_and_skips_containers(tmp
     assert "Created .env from .env.example" in log
     assert "AWS_ACCESS_KEY_ID" in log
     assert "TELEGRAM_BOT_TOKEN" in log
+    assert "DEEPSEEK_API_KEY" in log
     assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD" in log
     assert "No containers were started" in log
 
@@ -390,6 +416,15 @@ def test_run_harpy_rerun_preserves_env_appends_new_keys_and_updates_stack(tmp_pa
     env_text = _read(repo / ".env")
     assert "AWS_ACCESS_KEY_ID=real-aws-key" in env_text
     assert "MY_CUSTOM_VALUE=keep-me" in env_text
+    # Existing values are preserved verbatim (including legacy OpenRouter config).
+    assert "OPENROUTER_API_KEY=sk-or-real-key" in env_text
+    assert "LLM_MODEL=anthropic/claude-sonnet-5.5" in env_text
+    # Newly introduced multi-provider keys are appended from .env.example.
+    assert env_text.count("DEEPSEEK_API_KEY=replace-with-deepseek-api-key") == 1
+    assert env_text.count("XAI_API_KEY=") == 1
+    assert env_text.count("LLM_FALLBACK_MODEL=grok-4.7") == 1
+    assert "DEEPSEEK_BASE_URL=https://api.deepseek.com/v1" in env_text
+    assert "XAI_BASE_URL=https://api.x.ai/v1" in env_text
     assert env_text.count("NEW_TEMPLATE_SETTING=demo-value") == 1
     assert "MY_CUSTOM_VALUENEW_TEMPLATE_SETTING" not in env_text
     secret_line = next(
@@ -406,8 +441,10 @@ def test_run_harpy_rerun_preserves_env_appends_new_keys_and_updates_stack(tmp_pa
     assert not any(re.search(r"\bdown\b", call) for call in calls)
 
     log = _read(repo / "logs" / "run-harpy.log")
+    assert "Appending new variable from .env.example: DEEPSEEK_API_KEY" in log
     assert "Appending new variable from .env.example: NEW_TEMPLATE_SETTING" in log
     assert "Generated HERMES_DASHBOARD_BASIC_AUTH_SECRET in .env" in log
+    assert "DEEPSEEK_API_KEY" in log
     assert "Dashboard URL: http://custom.localhost" in log
 
     # Re-running is idempotent: the secret and appended keys stay unchanged.
@@ -496,3 +533,407 @@ def test_readme_documents_run_harpy_first_run_and_reruns():
     assert ".\\run-harpy.ps1" in readme
     assert "harpy-bot-windows-vX.Y.Z.zip" in readme
     assert "re-run" in readme.lower() or "rerun" in readme.lower()
+    # Global installer/CLI and multi-provider setup are documented.
+    assert "irm https://raw.githubusercontent.com/leomachadop/harpy-bot-agent/main/install.ps1 | iex" in readme
+    assert "harpy update" in readme
+    assert "harpy status" in readme
+    assert "harpy logs" in readme
+    assert "DEEPSEEK_API_KEY" in readme
+    assert "XAI_API_KEY" in readme
+    assert "deepseek-flash" in readme
+    assert "grok-4.7" in readme
+
+
+# ── Windows installer, PATH registration and global harpy CLI ────────────────
+
+
+def test_install_script_declares_idempotent_installer_and_path_registration():
+    script = _read(ROOT_INSTALL)
+
+    for token in (
+        "releases/latest",
+        "api.github.com/repos/{0}/releases/latest",
+        "leomachadop/harpy-bot-agent",
+        "harpy-bot-windows-",
+        "releases/download",
+        "ZipFile]::ExtractToDirectory",
+        "USERPROFILE",
+        '"harpy-bot"',
+        "InstallDir",
+        "Version",
+        "ZipPath",
+        "SkipRun",
+        "SkipPathRegistration",
+        "Merge-PathValue",
+        "SendMessageTimeout",
+        "WM_SETTINGCHANGE",
+        '"Environment"',
+        "Test-ProtectedRelativePath",
+        "Get-ReleaseBundle",
+        "Copy-BundleToInstallDir",
+    ):
+        assert token in script, token
+
+    # User-scope PATH registration, deduplicated and broadcast to new terminals.
+    assert '[Environment]::SetEnvironmentVariable("Path", $merge.Path, "User")' in script
+    assert "$merge.Changed" in script
+    assert "$merge.Process" not in script
+    assert "0xffff" in script
+    # Never overwrite .env or touch state/logs, and never remove Docker volumes.
+    assert 'if ($normalized -eq ".env") { return $true }' in script
+    assert 'if ($normalized -eq "state" -or $normalized.StartsWith("state\\")) { return $true }' in script
+    assert 'if ($normalized -eq "logs" -or $normalized.StartsWith("logs\\")) { return $true }' in script
+    for forbidden in (
+        "down -v",
+        "--volumes",
+        "docker volume rm",
+        "docker system prune",
+        "Remove-Item -LiteralPath $InstallDir",
+    ):
+        assert forbidden not in script
+
+
+def test_scripts_windows_install_wrapper_forwards_to_root_installer():
+    wrapper = _read(SCRIPT_INSTALL)
+
+    assert "Join-Path" in wrapper
+    assert '"install.ps1"' in wrapper
+    for parameter in (
+        "$InstallDir",
+        "$Version",
+        "$ZipPath",
+        "$SkipRun",
+        "$SkipTasks",
+        "$SkipPathRegistration",
+    ):
+        assert parameter in wrapper
+    assert "& $installer @PSBoundParameters" in wrapper
+    assert "exit $LASTEXITCODE" in wrapper
+
+
+def test_harpy_shims_and_cli_contract():
+    cmd = _read(ROOT_HARPY_CMD)
+    ps1 = _read(ROOT_HARPY_PS1)
+    cli = _read(HARPY_CLI)
+
+    assert "scripts\\windows\\harpy-cli.ps1" in cmd
+    assert "powershell.exe" in cmd
+    assert "-ExecutionPolicy Bypass" in cmd
+    assert "%*" in cmd
+    assert "exit /b %ERRORLEVEL%" in cmd
+
+    assert "scripts" in ps1 and "windows" in ps1 and "harpy-cli.ps1" in ps1
+    assert "& $cli @args" in ps1
+    assert "exit $LASTEXITCODE" in ps1
+
+    for command in ("start", "update", "status", "logs", "help"):
+        assert f'"{command}"' in cli
+    assert "install.ps1" in cli
+    assert "-Version" in cli
+    assert "Dashboard URL: http://" in cli
+    assert "LOCAL_DASHBOARD_HOST" in cli
+    assert '"logs", "-f"' in cli
+    assert "harpy" in cli.lower()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PATH helpers only")
+def test_install_helpers_deduplicate_user_path_and_resolve_install_dir(tmp_path):
+    exe = _powershell_executable()
+    if exe is None:
+        pytest.skip("PowerShell is not installed")
+
+    fake_install = tmp_path / "existing-install"
+    (fake_install / "scripts" / "windows").mkdir(parents=True)
+    (fake_install / "docker-compose.yml").write_text("name: test\n", encoding="utf-8")
+    (fake_install / "scripts" / "windows" / "run-harpy.ps1").write_text("# stub\n", encoding="utf-8")
+    (fake_install / "harpy.cmd").write_text("@echo off\n", encoding="utf-8")
+    override_dir = tmp_path / "custom-install"
+
+    command = r"""
+. $env:HARPY_INSTALL_PS
+$plain = Merge-PathValue -ExistingPath 'C:\Windows;C:\Tools\harpy-bot\;D:\x' -Directory 'C:\Tools\harpy-bot'
+Write-Output ("PLAIN|" + $plain.Changed + "|" + $plain.Path)
+$dup = Merge-PathValue -ExistingPath 'C:\a;C:\Tools\harpy-bot;C:\b;C:\TOOLS\HARPY-BOT\' -Directory 'C:\Tools\harpy-bot'
+Write-Output ("DUP|" + $dup.Changed + "|" + $dup.Path)
+$new = Merge-PathValue -ExistingPath '' -Directory 'C:\Tools\harpy-bot'
+Write-Output ("NEW|" + $new.Changed + "|" + $new.Path)
+$default = Resolve-InstallDirectory -Requested '' -PathValue 'C:\Windows;C:\nope' -UserProfile 'C:\Users\tester'
+Write-Output ("DEFAULT|" + $default)
+$existing = Resolve-InstallDirectory -Requested '' -PathValue ('C:\Windows;' + $env:HARPY_FAKE_INSTALL) -UserProfile 'C:\Users\tester'
+Write-Output ("EXISTING|" + $existing)
+$override = Resolve-InstallDirectory -Requested $env:HARPY_FAKE_OVERRIDE -PathValue ('C:\Windows;' + $env:HARPY_FAKE_INSTALL) -UserProfile 'C:\Users\tester'
+Write-Output ("OVERRIDE|" + $override)
+Write-Output ("PROTECTED|" + (Test-ProtectedRelativePath -RelativePath '.ENV') + "|" + (Test-ProtectedRelativePath -RelativePath 'state\keep.txt') + "|" + (Test-ProtectedRelativePath -RelativePath 'logs\a.log') + "|" + (Test-ProtectedRelativePath -RelativePath '.env.example') + "|" + (Test-ProtectedRelativePath -RelativePath 'scripts\windows\run-harpy.ps1'))
+"""
+    env = dict(os.environ)
+    env["HARPY_INSTALL_PS"] = str(ROOT_INSTALL)
+    env["HARPY_FAKE_INSTALL"] = str(fake_install)
+    env["HARPY_FAKE_OVERRIDE"] = str(override_dir)
+    result = _run_powershell(exe, ["-Command", command], env=env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = dict(line.split("|", 1) for line in result.stdout.splitlines() if "|" in line)
+    assert lines["PLAIN"] == r"False|C:\Windows;C:\Tools\harpy-bot\;D:\x"
+    assert lines["DUP"] == r"True|C:\a;C:\Tools\harpy-bot;C:\b"
+    assert lines["NEW"] == r"True|C:\Tools\harpy-bot"
+    assert lines["DEFAULT"].lower() == r"c:\users\tester\harpy-bot"
+    assert lines["EXISTING"].lower() == str(fake_install).lower()
+    assert lines["OVERRIDE"].lower() == str(override_dir).lower()
+    assert lines["PROTECTED"] == "True|True|True|False|False"
+
+
+def _create_bundle_zip(
+    directory: Path,
+    *,
+    overrides: dict[str, bytes] | None = None,
+    include_malicious_entries: bool = True,
+) -> Path:
+    zip_path = directory / "harpy-bot-windows-v9.9.9.zip"
+    files: dict[str, bytes] = {
+        "docker-compose.yml": COMPOSE.read_bytes(),
+        "Caddyfile": (REPO_ROOT / "Caddyfile").read_bytes(),
+        ".env.example": (REPO_ROOT / ".env.example").read_bytes(),
+        "install.ps1": ROOT_INSTALL.read_bytes(),
+        "run-harpy.ps1": ROOT_RUN_HARPY.read_bytes(),
+        "harpy.cmd": ROOT_HARPY_CMD.read_bytes(),
+        "harpy.ps1": ROOT_HARPY_PS1.read_bytes(),
+        "scripts/windows/run-harpy.ps1": RUN_HARPY.read_bytes(),
+        "scripts/windows/harpy-cli.ps1": HARPY_CLI.read_bytes(),
+        "README.md": b"# bundle readme\n",
+    }
+    if include_malicious_entries:
+        files[".env"] = b"EVIL=1\ndocker compose down -v\n"
+        files["state/evil.txt"] = b"evil-state\n"
+        files["logs/evil.log"] = b"evil-log\n"
+    if overrides:
+        files.update(overrides)
+    with zipfile.ZipFile(zip_path, "w") as archive:
+        for name, data in files.items():
+            archive.writestr(name, data)
+    return zip_path
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows installer behavior only")
+def test_installer_updates_in_place_preserving_env_state_and_is_idempotent(tmp_path):
+    exe = _powershell_executable()
+    if exe is None:
+        pytest.skip("PowerShell is not installed")
+
+    zip_path = _create_bundle_zip(tmp_path)
+    install_dir = tmp_path / "harpy-bot"
+    (install_dir / "state").mkdir(parents=True)
+    (install_dir / "logs").mkdir()
+    (install_dir / ".env").write_text("SECRET=keep-me\n", encoding="utf-8")
+    (install_dir / "state" / "keep.txt").write_text("keep-state\n", encoding="utf-8")
+    (install_dir / "logs" / "old.log").write_text("old-log\n", encoding="utf-8")
+    (install_dir / "README.md").write_text("old readme\n", encoding="utf-8")
+
+    args = [
+        "-File",
+        str(ROOT_INSTALL),
+        "-InstallDir",
+        str(install_dir),
+        "-ZipPath",
+        str(zip_path),
+        "-SkipRun",
+        "-SkipPathRegistration",
+        "-SkipTasks",
+    ]
+    result = _run_powershell(exe, args)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _read(install_dir / ".env") == "SECRET=keep-me\n"
+    assert _read(install_dir / "state" / "keep.txt") == "keep-state\n"
+    assert not (install_dir / "state" / "evil.txt").exists()
+    assert _read(install_dir / "logs" / "old.log") == "old-log\n"
+    assert not (install_dir / "logs" / "evil.log").exists()
+    assert _read(install_dir / "README.md") == "# bundle readme\n"
+    for relative in (
+        "docker-compose.yml",
+        "Caddyfile",
+        ".env.example",
+        "install.ps1",
+        "run-harpy.ps1",
+        "harpy.cmd",
+        "harpy.ps1",
+        "scripts/windows/run-harpy.ps1",
+        "scripts/windows/harpy-cli.ps1",
+        ".harpy-version",
+        "logs/install.log",
+    ):
+        assert (install_dir / relative).is_file(), relative
+    assert _read(install_dir / ".harpy-version").strip() == "v9.9.9"
+    log = _read(install_dir / "logs" / "install.log")
+    assert "existing .env/state/logs preserved" in log
+    assert "Skipping Windows User PATH registration" in log
+
+    # Re-running the installer is idempotent and keeps .env/state untouched.
+    second = _run_powershell(exe, args)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert _read(install_dir / ".env") == "SECRET=keep-me\n"
+    assert _read(install_dir / "state" / "keep.txt") == "keep-state\n"
+    assert not (install_dir / "state" / "evil.txt").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows installer behavior only")
+def test_installer_runs_run_harpy_forwards_skip_tasks_and_propagates_exit_code(tmp_path):
+    exe = _powershell_executable()
+    if exe is None:
+        pytest.skip("PowerShell is not installed")
+
+    calls = tmp_path / "runner-calls.log"
+    fake_runner = (
+        "param([switch]$SkipTasks)\n"
+        "Add-Content -LiteralPath $env:HARPY_RUNNER_CALLS -Value ('RUN SkipTasks=' + $SkipTasks)\n"
+        "exit 7\n"
+    ).encode("utf-8")
+    zip_path = _create_bundle_zip(
+        tmp_path,
+        overrides={"run-harpy.ps1": fake_runner},
+        include_malicious_entries=False,
+    )
+    install_dir = tmp_path / "install"
+    env = dict(os.environ)
+    env["HARPY_RUNNER_CALLS"] = str(calls)
+
+    result = _run_powershell(
+        exe,
+        [
+            "-File",
+            str(ROOT_INSTALL),
+            "-InstallDir",
+            str(install_dir),
+            "-ZipPath",
+            str(zip_path),
+            "-SkipPathRegistration",
+            "-SkipTasks",
+        ],
+        env=env,
+    )
+
+    assert result.returncode == 7, result.stdout + result.stderr
+    assert "RUN SkipTasks=True" in _read(calls)
+    log = _read(install_dir / "logs" / "install.log")
+    assert "run-harpy.ps1 failed with exit code 7" in log
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows CLI/shim behavior only")
+def test_harpy_cli_and_shims_support_all_subcommands(tmp_path):
+    exe = _powershell_executable()
+    if exe is None:
+        pytest.skip("PowerShell is not installed")
+
+    install_dir = tmp_path / "install"
+    (install_dir / "scripts" / "windows").mkdir(parents=True)
+    shutil.copyfile(HARPY_CLI, install_dir / "scripts" / "windows" / "harpy-cli.ps1")
+    shutil.copyfile(ROOT_HARPY_CMD, install_dir / "harpy.cmd")
+    shutil.copyfile(ROOT_HARPY_PS1, install_dir / "harpy.ps1")
+    (install_dir / "docker-compose.yml").write_text("name: test\n", encoding="utf-8")
+    (install_dir / ".env").write_text("LOCAL_DASHBOARD_HOST=custom.localhost\n", encoding="utf-8")
+    (install_dir / ".harpy-version").write_text("v9.9.9\n", encoding="utf-8")
+    (install_dir / "run-harpy.ps1").write_text(
+        "param([string]$Foo, [switch]$SkipTasks)\n"
+        "Add-Content -LiteralPath (Join-Path $PSScriptRoot 'runner-calls.log') "
+        "-Value ('RUN Foo=' + $Foo + ' SkipTasks=' + $SkipTasks)\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (install_dir / "install.ps1").write_text(
+        "param([string]$InstallDir, [string]$Version, [switch]$SkipTasks)\n"
+        "Add-Content -LiteralPath (Join-Path $PSScriptRoot 'installer-calls.log') "
+        "-Value ('INSTALL InstallDir=' + $InstallDir + ' Version=' + $Version + ' SkipTasks=' + $SkipTasks)\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    _install_fake_docker(fake_bin)
+    docker_log = tmp_path / "docker-calls.log"
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+
+    env = dict(os.environ)
+    env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+    env["HARPY_FAKE_DOCKER_LOG"] = str(docker_log)
+
+    # status through the PowerShell shim, from an unrelated working directory.
+    status = _run_powershell(
+        exe, ["-File", str(install_dir / "harpy.ps1"), "status"], env=env, cwd=other_dir
+    )
+    assert status.returncode == 0, status.stdout + status.stderr
+    assert "Dashboard URL: http://custom.localhost" in status.stdout
+    assert "Installed release: v9.9.9" in status.stdout
+    assert "HarpyBot install:" in status.stdout
+
+    # logs via the cmd.exe shim.
+    logs = subprocess.run(
+        ["cmd.exe", "/c", str(install_dir / "harpy.cmd"), "logs", "worker"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(other_dir),
+        timeout=90,
+    )
+    assert logs.returncode == 0, logs.stdout + logs.stderr
+
+    calls = [line.strip() for line in _read(docker_log).splitlines()]
+    assert len(calls) == 2, calls
+    assert re.search(r"compose .* ps$", calls[0])
+    assert re.search(r"compose .* logs -f worker$", calls[1])
+    assert "--env-file" in calls[0]
+
+    # Default command and `start` forward arguments to run-harpy.ps1.
+    default_start = _run_powershell(
+        exe, ["-File", str(install_dir / "harpy.ps1")], env=env, cwd=other_dir
+    )
+    assert default_start.returncode == 0, default_start.stdout + default_start.stderr
+    explicit_start = _run_powershell(
+        exe,
+        ["-File", str(install_dir / "harpy.ps1"), "start", "-Foo", "abc", "-SkipTasks"],
+        env=env,
+        cwd=other_dir,
+    )
+    assert explicit_start.returncode == 0, explicit_start.stdout + explicit_start.stderr
+    # Positional version + -SkipTasks via the cmd shim.
+    update = subprocess.run(
+        ["cmd.exe", "/c", str(install_dir / "harpy.cmd"), "update", "v1.2.0", "-SkipTasks"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(other_dir),
+        timeout=90,
+    )
+    assert update.returncode == 0, update.stdout + update.stderr
+    version_flag = _run_powershell(
+        exe,
+        ["-File", str(install_dir / "harpy.ps1"), "update", "-Version", "v1.3.0"],
+        env=env,
+        cwd=other_dir,
+    )
+    assert version_flag.returncode == 0, version_flag.stdout + version_flag.stderr
+
+    runner_calls = _read(install_dir / "runner-calls.log").splitlines()
+    assert "RUN Foo= SkipTasks=False" in runner_calls
+    assert "RUN Foo=abc SkipTasks=True" in runner_calls
+    installer_calls = _read(install_dir / "installer-calls.log").splitlines()
+    assert any(
+        line.startswith(f"INSTALL InstallDir={install_dir} Version=v1.2.0 SkipTasks=True")
+        for line in installer_calls
+    ), installer_calls
+    assert any(
+        line.startswith(f"INSTALL InstallDir={install_dir} Version=v1.3.0 SkipTasks=False")
+        for line in installer_calls
+    ), installer_calls
+
+    help_result = _run_powershell(
+        exe, ["-File", str(install_dir / "harpy.ps1"), "help"], env=env, cwd=other_dir
+    )
+    assert help_result.returncode == 0
+    assert "Usage:" in help_result.stdout
+
+    unknown = _run_powershell(
+        exe, ["-File", str(install_dir / "harpy.ps1"), "nope"], env=env, cwd=other_dir
+    )
+    assert unknown.returncode == 2
+    assert "unknown command" in (unknown.stdout + unknown.stderr)

@@ -9,10 +9,11 @@ gateway:
   multiplex_profiles: true
 
 model:
-  provider: openrouter
+  provider: __LLM_PROVIDER__
   default: __LLM_MODEL__
   base_url: __LLM_BASE_URL__
 
+__FALLBACK_BLOCK__
 platforms:
   api_server:
     enabled: true
