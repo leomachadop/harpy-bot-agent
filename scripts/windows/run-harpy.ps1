@@ -122,9 +122,64 @@ function Test-Administrator {
     return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [scriptblock]$OnOutput
+    )
+    # Windows PowerShell 5.1 wraps native stderr output in ErrorRecords that
+    # terminate when $ErrorActionPreference is Stop (for example `docker compose
+    # pull` progress lines). Run native tools with Continue, disable the PS 7+
+    # native error preference when present, and decide success from $LASTEXITCODE.
+    $previousErrorAction = $ErrorActionPreference
+    $nativePreference = Get-Variable -Name "PSNativeCommandUseErrorActionPreference" -ErrorAction SilentlyContinue
+    $hadNativePreference = $null -ne $nativePreference
+    $previousNativePreference = $null
+    if ($hadNativePreference) { $previousNativePreference = $nativePreference.Value }
+    $captured = New-Object System.Collections.Generic.List[string]
+    $exitCode = 1
+    try {
+        $ErrorActionPreference = "Continue"
+        if ($hadNativePreference) {
+            Set-Variable -Name "PSNativeCommandUseErrorActionPreference" -Value $false -Scope Local
+        }
+        & $FilePath @Arguments 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                $line = $_.Exception.Message
+            } else {
+                $line = [string]$_
+            }
+            if ($OnOutput) {
+                $null = & $OnOutput $line
+            } else {
+                $captured.Add($line)
+            }
+        }
+        $exitCode = [int]$LASTEXITCODE
+    } catch {
+        $line = $_.Exception.Message
+        if ($OnOutput) {
+            $null = & $OnOutput $line
+        } else {
+            $captured.Add($line)
+        }
+        $exitCode = 1
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+        if ($hadNativePreference) {
+            Set-Variable -Name "PSNativeCommandUseErrorActionPreference" -Value $previousNativePreference -Scope Local
+        }
+    }
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        Output = $captured.ToArray()
+    }
+}
+
 function Test-DockerReady {
-    & docker info *> $null
-    return ($LASTEXITCODE -eq 0)
+    $result = Invoke-NativeCommand -FilePath "docker" -Arguments @("info")
+    return ($result.ExitCode -eq 0)
 }
 
 function Find-DockerDesktopExecutable {
@@ -333,10 +388,12 @@ function Invoke-Compose {
         [Parameter(Mandatory = $true)][string]$Description
     )
     Write-Log $Description
-    & docker compose --project-directory $RepoRoot -f $composeFile --env-file $envFile @Arguments 2>&1 | ForEach-Object {
-        Write-Log ("docker: {0}" -f $_)
+    $composeArgs = @("compose", "--project-directory", $RepoRoot, "-f", $composeFile, "--env-file", $envFile) + @($Arguments)
+    $result = Invoke-NativeCommand -FilePath "docker" -Arguments $composeArgs -OnOutput {
+        param($line)
+        Write-Log ("docker: {0}" -f $line)
     }
-    return $LASTEXITCODE
+    return $result.ExitCode
 }
 
 # ── 0. Basic file checks ─────────────────────────────────────────────────────
@@ -423,10 +480,12 @@ if ($SkipTasks) {
 Write-Log "HarpyBot container status:"
 Push-Location -LiteralPath $RepoRoot
 try {
-    & docker compose --project-directory $RepoRoot -f $composeFile --env-file $envFile ps 2>&1 | ForEach-Object {
-        Write-Log ("{0}" -f $_)
+    $psArgs = @("compose", "--project-directory", $RepoRoot, "-f", $composeFile, "--env-file", $envFile, "ps")
+    $psResult = Invoke-NativeCommand -FilePath "docker" -Arguments $psArgs -OnOutput {
+        param($line)
+        Write-Log ("{0}" -f $line)
     }
-    $psExit = $LASTEXITCODE
+    $psExit = $psResult.ExitCode
 } finally {
     Pop-Location
 }

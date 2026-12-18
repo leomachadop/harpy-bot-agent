@@ -401,7 +401,8 @@ def test_rollback_script_pins_version_and_recreates_services():
 
     assert "HARPY_VERSION" in script
     assert "[ValidatePattern('^v?\\d+\\.\\d+\\.\\d+$')]" in script
-    assert "docker compose" in script
-    assert "pull @services" in script
-    assert "up -d --force-recreate @services" in script
+    assert '"compose"' in script
+    assert '"pull"' in script
+    assert '"up", "-d", "--force-recreate"' in script
+    assert "+ $services" in script
     assert '"hermes", "hermes-dashboard", "worker"' in script

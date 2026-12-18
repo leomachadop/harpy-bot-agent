@@ -61,6 +61,61 @@ function Write-Log {
     if ([Environment]::UserInteractive) { Write-Host $line }
 }
 
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [scriptblock]$OnOutput
+    )
+    # Windows PowerShell 5.1 wraps native stderr output in ErrorRecords that
+    # terminate when $ErrorActionPreference is Stop (for example `docker compose
+    # up` progress lines). Run native tools with Continue, disable the PS 7+
+    # native error preference when present, and decide success from $LASTEXITCODE.
+    $previousErrorAction = $ErrorActionPreference
+    $nativePreference = Get-Variable -Name "PSNativeCommandUseErrorActionPreference" -ErrorAction SilentlyContinue
+    $hadNativePreference = $null -ne $nativePreference
+    $previousNativePreference = $null
+    if ($hadNativePreference) { $previousNativePreference = $nativePreference.Value }
+    $captured = New-Object System.Collections.Generic.List[string]
+    $exitCode = 1
+    try {
+        $ErrorActionPreference = "Continue"
+        if ($hadNativePreference) {
+            Set-Variable -Name "PSNativeCommandUseErrorActionPreference" -Value $false -Scope Local
+        }
+        & $FilePath @Arguments 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                $line = $_.Exception.Message
+            } else {
+                $line = [string]$_
+            }
+            if ($OnOutput) {
+                $null = & $OnOutput $line
+            } else {
+                $captured.Add($line)
+            }
+        }
+        $exitCode = [int]$LASTEXITCODE
+    } catch {
+        $line = $_.Exception.Message
+        if ($OnOutput) {
+            $null = & $OnOutput $line
+        } else {
+            $captured.Add($line)
+        }
+        $exitCode = 1
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+        if ($hadNativePreference) {
+            Set-Variable -Name "PSNativeCommandUseErrorActionPreference" -Value $previousNativePreference -Scope Local
+        }
+    }
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        Output = $captured.ToArray()
+    }
+}
+
 $composeFile = Join-Path $RepoRoot "docker-compose.yml"
 $envFile = Join-Path $RepoRoot ".env"
 
@@ -81,8 +136,8 @@ Write-Log ("Waiting up to {0}s for the Docker engine..." -f $DockerWaitSeconds)
 $deadline = (Get-Date).AddSeconds($DockerWaitSeconds)
 $ready = $false
 while ((Get-Date) -lt $deadline) {
-    & docker info *> $null
-    if ($LASTEXITCODE -eq 0) {
+    $infoResult = Invoke-NativeCommand -FilePath "docker" -Arguments @("info")
+    if ($infoResult.ExitCode -eq 0) {
         $ready = $true
         break
     }
@@ -98,10 +153,12 @@ Write-Log "Docker engine is ready - running docker compose up -d"
 $exitCode = 1
 Push-Location -LiteralPath $RepoRoot
 try {
-    & docker compose --project-directory $RepoRoot -f $composeFile --env-file $envFile up -d 2>&1 | ForEach-Object {
-        Write-Log ("docker: {0}" -f $_)
+    $composeArgs = @("compose", "--project-directory", $RepoRoot, "-f", $composeFile, "--env-file", $envFile, "up", "-d")
+    $result = Invoke-NativeCommand -FilePath "docker" -Arguments $composeArgs -OnOutput {
+        param($line)
+        Write-Log ("docker: {0}" -f $line)
     }
-    $exitCode = $LASTEXITCODE
+    $exitCode = $result.ExitCode
 } catch {
     Write-Log ("docker compose failed: {0}" -f $_.Exception.GetType().Name) "ERROR"
     $exitCode = 1

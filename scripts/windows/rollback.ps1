@@ -100,6 +100,61 @@ function Set-EnvValue {
     [System.IO.File]::WriteAllLines($Path, $updated.ToArray(), $utf8NoBom)
 }
 
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [scriptblock]$OnOutput
+    )
+    # Windows PowerShell 5.1 wraps native stderr output in ErrorRecords that
+    # terminate when $ErrorActionPreference is Stop (for example `docker compose
+    # pull` progress lines). Run native tools with Continue, disable the PS 7+
+    # native error preference when present, and decide success from $LASTEXITCODE.
+    $previousErrorAction = $ErrorActionPreference
+    $nativePreference = Get-Variable -Name "PSNativeCommandUseErrorActionPreference" -ErrorAction SilentlyContinue
+    $hadNativePreference = $null -ne $nativePreference
+    $previousNativePreference = $null
+    if ($hadNativePreference) { $previousNativePreference = $nativePreference.Value }
+    $captured = New-Object System.Collections.Generic.List[string]
+    $exitCode = 1
+    try {
+        $ErrorActionPreference = "Continue"
+        if ($hadNativePreference) {
+            Set-Variable -Name "PSNativeCommandUseErrorActionPreference" -Value $false -Scope Local
+        }
+        & $FilePath @Arguments 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                $line = $_.Exception.Message
+            } else {
+                $line = [string]$_
+            }
+            if ($OnOutput) {
+                $null = & $OnOutput $line
+            } else {
+                $captured.Add($line)
+            }
+        }
+        $exitCode = [int]$LASTEXITCODE
+    } catch {
+        $line = $_.Exception.Message
+        if ($OnOutput) {
+            $null = & $OnOutput $line
+        } else {
+            $captured.Add($line)
+        }
+        $exitCode = 1
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+        if ($hadNativePreference) {
+            Set-Variable -Name "PSNativeCommandUseErrorActionPreference" -Value $previousNativePreference -Scope Local
+        }
+    }
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        Output = $captured.ToArray()
+    }
+}
+
 $composeFile = Join-Path $RepoRoot "docker-compose.yml"
 $services = @("hermes", "hermes-dashboard", "worker")
 
@@ -133,16 +188,20 @@ $exitCode = 1
 Push-Location -LiteralPath $RepoRoot
 try {
     Write-Log ("Pulling images for HarpyBot {0}..." -f $targetVersion)
-    & docker compose --project-directory $RepoRoot -f $composeFile --env-file $EnvFile pull @services 2>&1 | ForEach-Object {
-        Write-Log ("docker: {0}" -f $_)
+    $pullArgs = @("compose", "--project-directory", $RepoRoot, "-f", $composeFile, "--env-file", $EnvFile, "pull") + $services
+    $pullResult = Invoke-NativeCommand -FilePath "docker" -Arguments $pullArgs -OnOutput {
+        param($line)
+        Write-Log ("docker: {0}" -f $line)
     }
-    $exitCode = $LASTEXITCODE
+    $exitCode = $pullResult.ExitCode
     if ($exitCode -eq 0) {
         Write-Log "Recreating HarpyBot containers..."
-        & docker compose --project-directory $RepoRoot -f $composeFile --env-file $EnvFile up -d --force-recreate @services 2>&1 | ForEach-Object {
-            Write-Log ("docker: {0}" -f $_)
+        $upArgs = @("compose", "--project-directory", $RepoRoot, "-f", $composeFile, "--env-file", $EnvFile, "up", "-d", "--force-recreate") + $services
+        $upResult = Invoke-NativeCommand -FilePath "docker" -Arguments $upArgs -OnOutput {
+            param($line)
+            Write-Log ("docker: {0}" -f $line)
         }
-        $exitCode = $LASTEXITCODE
+        $exitCode = $upResult.ExitCode
     }
 } catch {
     Write-Log ("docker compose failed: {0}" -f $_.Exception.GetType().Name) "ERROR"

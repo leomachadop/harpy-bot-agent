@@ -105,6 +105,37 @@ function Test-DockerCli {
     return $true
 }
 
+function Invoke-DockerCli {
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
+    # Windows PowerShell 5.1 wraps native stderr output in ErrorRecords that
+    # terminate when $ErrorActionPreference is Stop (for example `docker compose
+    # up` progress lines). Run docker with Continue, disable the PS 7+ native
+    # error preference when present, and use $LASTEXITCODE as the source of truth.
+    $previousErrorAction = $ErrorActionPreference
+    $nativePreference = Get-Variable -Name "PSNativeCommandUseErrorActionPreference" -ErrorAction SilentlyContinue
+    $hadNativePreference = $null -ne $nativePreference
+    $previousNativePreference = $null
+    if ($hadNativePreference) { $previousNativePreference = $nativePreference.Value }
+    $exitCode = 1
+    try {
+        $ErrorActionPreference = "Continue"
+        if ($hadNativePreference) {
+            Set-Variable -Name "PSNativeCommandUseErrorActionPreference" -Value $false -Scope Local
+        }
+        & docker @Arguments
+        $exitCode = [int]$LASTEXITCODE
+    } catch {
+        Write-CliError ("docker failed: {0}" -f $_.Exception.Message)
+        $exitCode = 1
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+        if ($hadNativePreference) {
+            Set-Variable -Name "PSNativeCommandUseErrorActionPreference" -Value $previousNativePreference -Scope Local
+        }
+    }
+    $script:ExitCode = $exitCode
+}
+
 function Get-WindowsPowerShellPath {
     $candidate = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
     if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
@@ -234,8 +265,7 @@ function Invoke-Restart {
     $composeArgs = @(Get-ComposeArgumentPrefix)
     $composeArgs += @("up", "-d", "--force-recreate")
     if ($service) { $composeArgs += $service }
-    & docker @composeArgs
-    $script:ExitCode = $LASTEXITCODE
+    Invoke-DockerCli -Arguments $composeArgs
 }
 
 function Invoke-Stop {
@@ -253,8 +283,7 @@ function Invoke-Stop {
     }
     $composeArgs = @(Get-ComposeArgumentPrefix)
     $composeArgs += @("stop")
-    & docker @composeArgs
-    $script:ExitCode = $LASTEXITCODE
+    Invoke-DockerCli -Arguments $composeArgs
 }
 
 function Invoke-Status {
@@ -280,8 +309,7 @@ function Invoke-Status {
     if (Test-DockerCli) {
         $composeArgs = @(Get-ComposeArgumentPrefix)
         $composeArgs += "ps"
-        & docker @composeArgs
-        $script:ExitCode = $LASTEXITCODE
+        Invoke-DockerCli -Arguments $composeArgs
     } else {
         $script:ExitCode = 1
     }
@@ -306,8 +334,7 @@ function Invoke-Logs {
     if ($arguments.Count -gt 0) {
         $composeArgs += $arguments
     }
-    & docker @composeArgs
-    $script:ExitCode = $LASTEXITCODE
+    Invoke-DockerCli -Arguments $composeArgs
 }
 
 $cliArgs = @($args)
