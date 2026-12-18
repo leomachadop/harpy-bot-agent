@@ -1,0 +1,44 @@
+# HarpyBot default profile (Hermes gateway host).
+#
+# The worker only calls /p/admin, /p/guest and /p/casa. The unprefixed
+# listener (owned by this profile) stays on the restricted safe toolset so it
+# can never reach shell/file tools even if called directly.
+_config_version: 59
+
+gateway:
+  multiplex_profiles: true
+
+model:
+  provider: openrouter
+  default: __LLM_MODEL__
+  base_url: __LLM_BASE_URL__
+
+platforms:
+  api_server:
+    enabled: true
+
+platform_toolsets:
+  api_server: [web, memory, todo, skills]
+  cron: [web, memory, todo, skills]
+
+agent:
+  disabled_toolsets:
+    - terminal
+    - file
+    - browser
+    - code_execution
+    - delegation
+    - computer_use
+    - connections
+    - catalog
+    - kanban
+    - session_search
+    - image_gen
+    - video_gen
+    - tts
+    - vision
+    - x_search
+    - video
+    - project
+    - desktop_ui
+    - clarify

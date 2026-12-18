@@ -1,0 +1,168 @@
+name: harpy-bot-agent
+
+# HarpyBot local agent stack.
+#
+#   cp .env.example .env   # fill in the values
+#   docker compose up -d --build
+#
+# One Hermes Agent container (nousresearch/hermes-agent derived image) hosts
+# the default profile plus the isolated admin, guest and casa profiles. Only
+# the worker container talks to SQS and Telegram; Hermes is reachable only on
+# the internal compose network and every /p/<profile>/ route requires that
+# profile's own API_SERVER_KEY.
+#
+# The only host port published by the stack is Caddy on 127.0.0.1:80, a
+# local-only reverse proxy for the Hermes Dashboard at
+# http://<LOCAL_DASHBOARD_HOST> (default http://harpy.localhost). It is bound
+# to localhost explicitly and must never be changed to 0.0.0.0.
+
+services:
+  hermes:
+    build:
+      context: ./docker/hermes
+      args:
+        HERMES_IMAGE: ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.7}
+    image: harpy-bot-hermes:local
+    container_name: harpy-hermes
+    restart: unless-stopped
+    command: ["gateway", "run"]
+    environment:
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:?set OPENROUTER_API_KEY in .env}
+      LLM_MODEL: ${LLM_MODEL:?set LLM_MODEL in .env}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}
+      HERMES_DEFAULT_API_KEY: ${HERMES_DEFAULT_API_KEY:?set HERMES_DEFAULT_API_KEY in .env}
+      HERMES_ADMIN_API_KEY: ${HERMES_ADMIN_API_KEY:?set HERMES_ADMIN_API_KEY in .env}
+      HERMES_GUEST_API_KEY: ${HERMES_GUEST_API_KEY:?set HERMES_GUEST_API_KEY in .env}
+      HERMES_CASA_API_KEY: ${HERMES_CASA_API_KEY:?set HERMES_CASA_API_KEY in .env}
+      FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY:-}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+    volumes:
+      # Hermes config, memory, sessions and state.db (WAL-safe native volume)
+      - hermes_data:/opt/data
+      # Only host-facing capability: admin writes shutdown.signal here
+      - ./state:/state
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8642/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    mem_limit: 4g
+    stop_grace_period: 30s
+
+  hermes-dashboard:
+    build:
+      context: ./docker/hermes
+      args:
+        HERMES_IMAGE: ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.7}
+    image: harpy-bot-hermes:local
+    container_name: harpy-hermes-dashboard
+    restart: unless-stopped
+    depends_on:
+      hermes:
+        condition: service_healthy
+    # Legacy Hermes web dashboard on port 9119 (machine-level management UI).
+    # It shares the hermes_data volume with the gateway and is reachable only
+    # on the compose network; Caddy publishes it at http://<LOCAL_DASHBOARD_HOST>.
+    command: ["dashboard", "--host", "0.0.0.0", "--port", "9119", "--no-open"]
+    environment:
+      # The gateway container owns profile seeding; do not rewrite /opt/data here.
+      HARPY_SKIP_PROFILE_SEED: "1"
+      # Hermes fails closed when the dashboard binds a non-loopback address
+      # without a sign-in provider; basic auth is the built-in local option.
+      HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${HERMES_DASHBOARD_BASIC_AUTH_USERNAME:-admin}
+      HERMES_DASHBOARD_BASIC_AUTH_PASSWORD: ${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD:?set HERMES_DASHBOARD_BASIC_AUTH_PASSWORD in .env}
+      HERMES_DASHBOARD_BASIC_AUTH_SECRET: ${HERMES_DASHBOARD_BASIC_AUTH_SECRET:?set HERMES_DASHBOARD_BASIC_AUTH_SECRET in .env}
+      # Public origin behind Caddy (also used for Host/Origin validation).
+      HERMES_DASHBOARD_PUBLIC_URL: http://${LOCAL_DASHBOARD_HOST:-harpy.localhost}
+    volumes:
+      - hermes_data:/opt/data
+    expose:
+      - "9119"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9119/api/status"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    mem_limit: 1g
+    stop_grace_period: 15s
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: harpy-caddy
+    restart: unless-stopped
+    depends_on:
+      hermes-dashboard:
+        condition: service_healthy
+    ports:
+      # Localhost only — never bind 0.0.0.0. Modern browsers resolve
+      # *.localhost to 127.0.0.1 natively, so no hosts-file entry is needed.
+      - "127.0.0.1:80:80"
+    environment:
+      LOCAL_DASHBOARD_HOST: ${LOCAL_DASHBOARD_HOST:-harpy.localhost}
+    volumes:
+      - "./Caddyfile:/etc/caddy/Caddyfile:ro"
+      - caddy_data:/data
+      - caddy_config:/config
+    mem_limit: 128m
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/worker/Dockerfile
+    image: harpy-bot-worker:local
+    container_name: harpy-worker
+    restart: unless-stopped
+    depends_on:
+      hermes:
+        condition: service_healthy
+    environment:
+      AWS_REGION: ${AWS_REGION:-sa-east-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?set AWS_ACCESS_KEY_ID in .env}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?set AWS_SECRET_ACCESS_KEY in .env}
+      SQS_QUEUE_URL: ${SQS_QUEUE_URL:?set SQS_QUEUE_URL in .env}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?set TELEGRAM_BOT_TOKEN in .env}
+      HERMES_BASE_URL: http://hermes:8642
+      HERMES_ADMIN_API_KEY: ${HERMES_ADMIN_API_KEY:?set HERMES_ADMIN_API_KEY in .env}
+      HERMES_GUEST_API_KEY: ${HERMES_GUEST_API_KEY:?set HERMES_GUEST_API_KEY in .env}
+      HERMES_CASA_API_KEY: ${HERMES_CASA_API_KEY:?set HERMES_CASA_API_KEY in .env}
+      HERMES_MODEL_ALIAS: ${HERMES_MODEL_ALIAS:-hermes-agent}
+      SQS_WAIT_TIME_SECONDS: ${SQS_WAIT_TIME_SECONDS:-20}
+      SQS_MAX_MESSAGES: ${SQS_MAX_MESSAGES:-1}
+      SQS_VISIBILITY_HEARTBEAT_SECONDS: ${SQS_VISIBILITY_HEARTBEAT_SECONDS:-20}
+      SQS_PROCESSING_VISIBILITY_SECONDS: ${SQS_PROCESSING_VISIBILITY_SECONDS:-360}
+      SQS_RETRY_DELAY_SECONDS: ${SQS_RETRY_DELAY_SECONDS:-15}
+      MAX_MESSAGE_ATTEMPTS: ${MAX_MESSAGE_ATTEMPTS:-3}
+      POLL_ERROR_BACKOFF_SECONDS: ${POLL_ERROR_BACKOFF_SECONDS:-5}
+      HERMES_TIMEOUT_SECONDS: ${HERMES_TIMEOUT_SECONDS:-300}
+      HERMES_CONNECT_TIMEOUT_SECONDS: ${HERMES_CONNECT_TIMEOUT_SECONDS:-10}
+      TELEGRAM_API_BASE: ${TELEGRAM_API_BASE:-https://api.telegram.org}
+      TELEGRAM_TIMEOUT_SECONDS: ${TELEGRAM_TIMEOUT_SECONDS:-15}
+      TELEGRAM_SEND_INTERVAL_SECONDS: ${TELEGRAM_SEND_INTERVAL_SECONDS:-1.0}
+      TELEGRAM_MAX_RETRIES: ${TELEGRAM_MAX_RETRIES:-3}
+      TYPING_INTERVAL_SECONDS: ${TYPING_INTERVAL_SECONDS:-4.0}
+      WORKER_HEARTBEAT_PATH: /tmp/worker-heartbeat
+      WORKER_HEARTBEAT_MAX_AGE_SECONDS: ${WORKER_HEARTBEAT_MAX_AGE_SECONDS:-90}
+      ERROR_REPLY_TEXT: ${ERROR_REPLY_TEXT:-Sorry, I could not process your message right now. Please try again in a few minutes.}
+      # Activity marker for a future host idle watchdog (unused today)
+      ACTIVITY_FILE_PATH: /state/activity.heartbeat
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./state:/state
+    healthcheck:
+      test: ["CMD", "python", "-m", "worker.healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    mem_limit: 512m
+    stop_grace_period: 30s
+
+volumes:
+  hermes_data:
+    name: harpy_hermes_data
+  caddy_data:
+    name: harpy_caddy_data
+  caddy_config:
+    name: harpy_caddy_config

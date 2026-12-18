@@ -1,0 +1,184 @@
+"""Worker configuration loaded from environment variables.
+
+Error messages only ever name the offending variable, never its value, so
+secrets cannot leak through configuration errors.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from typing import Mapping
+
+PROFILE_NAMES: tuple[str, ...] = ("admin", "guest", "casa")
+MIN_HERMES_API_KEY_LENGTH = 16
+
+DEFAULT_AWS_REGION = "sa-east-1"
+DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
+DEFAULT_HERMES_BASE_URL = "http://hermes:8642"
+DEFAULT_HERMES_MODEL_ALIAS = "hermes-agent"
+DEFAULT_HEARTBEAT_PATH = "/tmp/worker-heartbeat"
+DEFAULT_ERROR_REPLY_TEXT = (
+    "Sorry, I could not process your message right now. "
+    "Please try again in a few minutes."
+)
+
+
+class ConfigError(Exception):
+    """Missing or invalid environment variable (message names the variable only)."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Validated worker settings."""
+
+    aws_region: str
+    aws_access_key_id: str
+    aws_secret_access_key: str
+    sqs_queue_url: str
+    telegram_bot_token: str
+    hermes_api_keys: dict[str, str] = field(default_factory=dict)
+
+    telegram_api_base: str = DEFAULT_TELEGRAM_API_BASE
+    telegram_timeout_seconds: float = 15.0
+    telegram_send_interval_seconds: float = 1.0
+    telegram_max_retries: int = 3
+    typing_interval_seconds: float = 4.0
+
+    hermes_base_url: str = DEFAULT_HERMES_BASE_URL
+    hermes_model_alias: str = DEFAULT_HERMES_MODEL_ALIAS
+    hermes_timeout_seconds: float = 300.0
+    hermes_connect_timeout_seconds: float = 10.0
+
+    sqs_wait_time_seconds: int = 20
+    sqs_max_messages: int = 1
+    sqs_visibility_heartbeat_seconds: float = 20.0
+    sqs_processing_visibility_seconds: int = 360
+    sqs_retry_delay_seconds: int = 15
+    max_message_attempts: int = 3
+    poll_error_backoff_seconds: float = 5.0
+
+    error_reply_text: str = DEFAULT_ERROR_REPLY_TEXT
+    heartbeat_path: str = DEFAULT_HEARTBEAT_PATH
+    heartbeat_max_age_seconds: float = 90.0
+    activity_file_path: str = ""
+    log_level: str = "INFO"
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
+        source = os.environ if env is None else env
+
+        api_keys: dict[str, str] = {}
+        for profile in PROFILE_NAMES:
+            name = f"HERMES_{profile.upper()}_API_KEY"
+            value = _required(source, name)
+            if len(value) < MIN_HERMES_API_KEY_LENGTH:
+                raise ConfigError(
+                    f"{name} must be at least {MIN_HERMES_API_KEY_LENGTH} characters "
+                    "(Hermes API_SERVER_KEY minimum)"
+                )
+            api_keys[profile] = value
+
+        return cls(
+            aws_region=_optional(source, "AWS_REGION", DEFAULT_AWS_REGION),
+            aws_access_key_id=_required(source, "AWS_ACCESS_KEY_ID"),
+            aws_secret_access_key=_required(source, "AWS_SECRET_ACCESS_KEY"),
+            sqs_queue_url=_required(source, "SQS_QUEUE_URL"),
+            telegram_bot_token=_required(source, "TELEGRAM_BOT_TOKEN"),
+            hermes_api_keys=api_keys,
+            telegram_api_base=_optional(source, "TELEGRAM_API_BASE", DEFAULT_TELEGRAM_API_BASE),
+            telegram_timeout_seconds=_number(source, "TELEGRAM_TIMEOUT_SECONDS", 15.0, minimum=1.0),
+            telegram_send_interval_seconds=_number(
+                source, "TELEGRAM_SEND_INTERVAL_SECONDS", 1.0, minimum=0.0
+            ),
+            telegram_max_retries=_integer(source, "TELEGRAM_MAX_RETRIES", 3, minimum=0),
+            typing_interval_seconds=_number(source, "TYPING_INTERVAL_SECONDS", 4.0, minimum=0.0),
+            hermes_base_url=_optional(source, "HERMES_BASE_URL", DEFAULT_HERMES_BASE_URL),
+            hermes_model_alias=_optional(source, "HERMES_MODEL_ALIAS", DEFAULT_HERMES_MODEL_ALIAS),
+            hermes_timeout_seconds=_number(source, "HERMES_TIMEOUT_SECONDS", 300.0, minimum=1.0),
+            hermes_connect_timeout_seconds=_number(
+                source, "HERMES_CONNECT_TIMEOUT_SECONDS", 10.0, minimum=1.0
+            ),
+            sqs_wait_time_seconds=_integer(
+                source, "SQS_WAIT_TIME_SECONDS", 20, minimum=0, maximum=20
+            ),
+            sqs_max_messages=_integer(source, "SQS_MAX_MESSAGES", 1, minimum=1, maximum=10),
+            sqs_visibility_heartbeat_seconds=_number(
+                source, "SQS_VISIBILITY_HEARTBEAT_SECONDS", 20.0, minimum=0.0
+            ),
+            sqs_processing_visibility_seconds=_integer(
+                source, "SQS_PROCESSING_VISIBILITY_SECONDS", 360, minimum=10
+            ),
+            sqs_retry_delay_seconds=_integer(
+                source, "SQS_RETRY_DELAY_SECONDS", 15, minimum=0, maximum=43200
+            ),
+            max_message_attempts=_integer(source, "MAX_MESSAGE_ATTEMPTS", 3, minimum=1),
+            poll_error_backoff_seconds=_number(
+                source, "POLL_ERROR_BACKOFF_SECONDS", 5.0, minimum=0.0
+            ),
+            error_reply_text=_optional(source, "ERROR_REPLY_TEXT", DEFAULT_ERROR_REPLY_TEXT),
+            heartbeat_path=_optional(source, "WORKER_HEARTBEAT_PATH", DEFAULT_HEARTBEAT_PATH),
+            heartbeat_max_age_seconds=_number(
+                source, "WORKER_HEARTBEAT_MAX_AGE_SECONDS", 90.0, minimum=1.0
+            ),
+            activity_file_path=_optional(source, "ACTIVITY_FILE_PATH", ""),
+            log_level=_optional(source, "LOG_LEVEL", "INFO").upper(),
+        )
+
+
+def _required(env: Mapping[str, str], name: str) -> str:
+    value = (env.get(name) or "").strip()
+    if not value:
+        raise ConfigError(f"missing required environment variable: {name}")
+    return value
+
+
+def _optional(env: Mapping[str, str], name: str, default: str) -> str:
+    value = (env.get(name) or "").strip()
+    return value or default
+
+
+def _number(
+    env: Mapping[str, str],
+    name: str,
+    default: float,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float:
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be a number") from None
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ConfigError(f"{name} must be a finite number")
+    if minimum is not None and value < minimum:
+        raise ConfigError(f"{name} must be >= {minimum:g}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{name} must be <= {maximum:g}")
+    return value
+
+
+def _integer(
+    env: Mapping[str, str],
+    name: str,
+    default: int,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be an integer") from None
+    if minimum is not None and value < minimum:
+        raise ConfigError(f"{name} must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{name} must be <= {maximum}")
+    return value

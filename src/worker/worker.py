@@ -1,0 +1,107 @@
+"""SQS long-polling loop and worker lifecycle."""
+
+from __future__ import annotations
+
+import logging
+import signal
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from worker.logging_setup import error_status_code
+from worker.processor import MessageProcessor
+
+logger = logging.getLogger("worker.loop")
+
+SQS_RECEIVE_ATTRIBUTES = ["ApproximateReceiveCount"]
+
+
+class Worker:
+    """Polls ``harpy-bot-queue`` with long polling and dispatches messages."""
+
+    def __init__(
+        self,
+        settings: Any,
+        *,
+        sqs: Any,
+        telegram: Any,
+        router: Any,
+        processor: MessageProcessor | None = None,
+    ) -> None:
+        self.settings = settings
+        self.sqs = sqs
+        self.telegram = telegram
+        self.router = router
+        self._stop_event = threading.Event()
+        self._heartbeat_failed = False
+        self.processor = processor or MessageProcessor(
+            settings, sqs, telegram, router, on_beat=self.touch_heartbeat
+        )
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def close(self) -> None:
+        for resource in (self.telegram, self.router):
+            close = getattr(resource, "close", None)
+            if callable(close):
+                close()
+
+    def touch_heartbeat(self) -> None:
+        """Refresh the heartbeat file checked by the Docker healthcheck."""
+        try:
+            path = Path(self.settings.heartbeat_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{int(time.time())}\n", encoding="utf-8")
+        except OSError as exc:
+            if not self._heartbeat_failed:
+                self._heartbeat_failed = True
+                logger.warning("heartbeat_write_failed error_type=%s", type(exc).__name__)
+
+    def poll_once(self) -> int:
+        """Run one long-poll receive and process any returned messages."""
+        response = self.sqs.receive_message(
+            QueueUrl=self.settings.sqs_queue_url,
+            MaxNumberOfMessages=self.settings.sqs_max_messages,
+            WaitTimeSeconds=self.settings.sqs_wait_time_seconds,
+            MessageSystemAttributeNames=list(SQS_RECEIVE_ATTRIBUTES),
+        )
+        self.touch_heartbeat()
+        messages = response.get("Messages") or []
+        for message in messages:
+            self.processor.handle_message(message)
+            self.touch_heartbeat()
+        return len(messages)
+
+    def run(self, *, install_signal_handlers: bool = True) -> None:
+        """Poll until stopped (SIGTERM/SIGINT or ``stop()``)."""
+        if install_signal_handlers:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    signal.signal(sig, self._handle_signal)
+                except (ValueError, OSError):
+                    pass
+        self.touch_heartbeat()
+        logger.info("worker_started region=%s", self.settings.aws_region)
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    self.poll_once()
+                except Exception as exc:  # noqa: BLE001 - keep polling after transient AWS errors
+                    if self._stop_event.is_set():
+                        break
+                    # Liveness: the loop is still running, even if SQS is unreachable.
+                    self.touch_heartbeat()
+                    logger.warning(
+                        "poll_failed error_type=%s status_code=%s",
+                        type(exc).__name__,
+                        error_status_code(exc),
+                    )
+                    self._stop_event.wait(self.settings.poll_error_backoff_seconds)
+        finally:
+            logger.info("worker_stopped")
+
+    def _handle_signal(self, signum: int, _frame: Any) -> None:
+        logger.info("shutdown_requested signal=%s", signum)
+        self._stop_event.set()
