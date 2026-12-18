@@ -311,9 +311,10 @@ requests arrive at `<LLM_BASE_URL>/chat/completions` with `model=<LLM_MODEL>` an
 | `HERMES_*_API_KEY` | yes (all 4; uses 3) | yes (seed input only) | no |
 | `HERMES_DASHBOARD_BASIC_AUTH_USERNAME` / `_PASSWORD` / `_SECRET` | no | no | yes |
 
-`watchtower` only receives the read-only GHCR credentials (`GHCR_USERNAME` / `GHCR_READ_TOKEN`,
-mapped to `REPO_USER` / `REPO_PASS`) and mounts `/var/run/docker.sock`; it never receives AWS,
-Telegram, OpenRouter, Hermes or dashboard secrets.
+`watchtower` only receives the optional GHCR credentials (`GHCR_USERNAME` / `GHCR_READ_TOKEN`,
+mapped to `REPO_USER` / `REPO_PASS`; empty `GHCR_READ_TOKEN` by default because the packages are
+public) and mounts `/var/run/docker.sock`; it never receives AWS, Telegram, OpenRouter, Hermes or
+dashboard secrets.
 
 `hermes:8642` and `hermes-dashboard:9119` are reachable only on the compose network (no host port).
 The single host port published by the stack is Caddy on `127.0.0.1:80` (see below).
@@ -421,11 +422,13 @@ release-main` (no cancel) serializes merges so tags and images cannot race.
   carry `com.centurylinklabs.watchtower.enable: "true"`. `caddy` and `watchtower` are never labeled.
 - `WATCHTOWER_POLL_INTERVAL` comes from `.env` (default `300` s); `WATCHTOWER_CLEANUP=true` prunes
   replaced images.
-- Private GHCR auth: `REPO_USER` / `REPO_PASS` are populated from `GHCR_USERNAME` /
-  `GHCR_READ_TOKEN` (read-only classic PAT with only `read:packages`). When both are empty,
-  Watchtower falls back to a Docker `config.json` mounted at `/config.json` (commented template line
-  in `docker-compose.yml`; `docker-config.json` is gitignored), which requires the packages to be
-  public or a valid config mounted.
+- GHCR auth: the published packages are intended to be public (set visibility to Public once
+  after the first release), so Watchtower pulls anonymously with `GHCR_READ_TOKEN=` empty in
+  `.env`. If the packages are kept private instead, `REPO_USER` / `REPO_PASS` are populated from
+  `GHCR_USERNAME` / `GHCR_READ_TOKEN` (read-only classic PAT with only `read:packages`; Watchtower
+  uses them only when both are non-empty). Alternatively, leave both empty and mount a Docker
+  `config.json` at `/config.json` (commented template line in `docker-compose.yml`;
+  `docker-config.json` is gitignored).
 
 **Rollback (`scripts/windows/rollback.ps1`).** `-Version X.Y.Z` (or `vX.Y.Z`) rewrites
 `HARPY_VERSION` in `.env` (UTF-8, preserving other lines), pulls `hermes`, `hermes-dashboard` and
@@ -475,9 +478,10 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     (local builds only in `docker-compose.dev.yml`).
 14. **Watchtower stays scoped:** label-only (`WATCHTOWER_LABEL_ENABLE=true`), labels only on
     `hermes`, `hermes-dashboard` and `worker`, poll interval from `WATCHTOWER_POLL_INTERVAL`
-    (default 300), `WATCHTOWER_CLEANUP=true`, read-only GHCR credentials via
-    `GHCR_USERNAME`/`GHCR_READ_TOKEN` (`REPO_USER`/`REPO_PASS`) or mounted Docker config, and no
-    published ports. `test_release_config.py` guards invariants 13–14.
+    (default 300), `WATCHTOWER_CLEANUP=true`, anonymous pulls of the public GHCR packages by
+    default (optional read-only `GHCR_USERNAME`/`GHCR_READ_TOKEN` mapped to
+    `REPO_USER`/`REPO_PASS`, or mounted Docker config, only for private packages), and no published
+    ports. `test_release_config.py` guards invariants 13–14.
 
 ## Testing
 

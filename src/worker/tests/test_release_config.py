@@ -318,7 +318,8 @@ def test_env_example_documents_release_and_watchtower_settings():
     assert "HARPY_VERSION=latest" in env_example
     assert "WATCHTOWER_POLL_INTERVAL=300" in env_example
     assert "GHCR_USERNAME=leomachadop" in env_example
-    assert "GHCR_READ_TOKEN=" in env_example
+    # Public packages are the default: no token placeholder, Watchtower pulls anonymously.
+    assert "\nGHCR_READ_TOKEN=\n" in env_example
     assert "read:packages" in env_example
 
 

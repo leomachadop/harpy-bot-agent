@@ -174,8 +174,9 @@ services:
       WATCHTOWER_LABEL_ENABLE: "true"
       WATCHTOWER_POLL_INTERVAL: ${WATCHTOWER_POLL_INTERVAL:-300}
       WATCHTOWER_CLEANUP: "true"
-      # Private GHCR auth (both must be set; Watchtower falls back to a
-      # mounted /config.json when they are empty).
+      # Optional GHCR auth for private packages. The released packages are
+      # meant to be public: with GHCR_READ_TOKEN empty Watchtower pulls
+      # anonymously (REPO_USER/REPO_PASS are only used when both are set).
       REPO_USER: ${GHCR_USERNAME:-}
       REPO_PASS: ${GHCR_READ_TOKEN:-}
     volumes:

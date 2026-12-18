@@ -266,8 +266,8 @@ Copy-Item .env.example .env
 #   -join (1..48 | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })   # 48 hex chars
 # Also set the dashboard login (HERMES_DASHBOARD_BASIC_AUTH_USERNAME/PASSWORD)
 # and a random HERMES_DASHBOARD_BASIC_AUTH_SECRET (same generator, 64 hex chars).
-# For Watchtower to pull the private GHCR images, set GHCR_READ_TOKEN (see
-# "Automated releases & auto-update" below).
+# The GHCR packages are public, so Watchtower needs no token (leave
+# GHCR_READ_TOKEN empty; see "Automated releases & auto-update" below).
 docker compose up -d
 docker compose ps
 ```
@@ -334,7 +334,8 @@ Merging to `main` triggers [`.github/workflows/release.yml`](.github/workflows/r
 4. **Images:** in the same workflow (no extra PAT needed) it builds and pushes
    `ghcr.io/leomachadop/harpy-bot-hermes` (shared by `hermes` and `hermes-dashboard`) and
    `ghcr.io/leomachadop/harpy-bot-worker`, each tagged `X.Y.Z`, `X.Y` and `latest`, using the GitHub
-   Actions build cache (`type=gha`) and `packages: write`.
+   Actions build cache (`type=gha`) and `packages: write`. The packages are intended to be public so
+   the host pulls them without logging in.
 
 `docker-compose.yml` pulls the published images using `HARPY_VERSION` from `.env` (default
 `latest`). [`docker-compose.dev.yml`](docker-compose.dev.yml) overrides them with local `build:`
@@ -351,19 +352,25 @@ prunes the old images (`WATCHTOWER_CLEANUP=true`). `caddy` and `watchtower` itse
 auto-updated. Mounting `/var/run/docker.sock` gives Watchtower root-equivalent access to the Docker
 engine — keep the service without published ports.
 
-**Read-only GHCR token (once):** GHCR packages pushed with `GITHUB_TOKEN` start private. Create a
-classic personal access token with **only** the `read:packages` scope:
+**Public GHCR packages (default — no token needed):** the release packages are meant to be public,
+so Watchtower and `docker compose pull` pull them anonymously and the default `.env.example`
+already has `GHCR_READ_TOKEN=` empty. Newly created GHCR packages start private, so after the first
+release set both packages to **Public** once:
 
-1. Open <https://github.com/settings/tokens/new?scopes=read:packages> (Developer settings → Personal
-   access tokens → Tokens (classic)) and generate the token.
-2. In `.env`, set `GHCR_USERNAME=leomachadop` and `GHCR_READ_TOKEN=<the token>`.
-3. Apply it with `docker compose up -d --force-recreate watchtower` (the compose file maps them to
-   `REPO_USER` / `REPO_PASS`).
+1. Open the package settings (GitHub → your profile → Packages → package → Package settings →
+   Change visibility → Public), or go directly to
+   <https://github.com/users/leomachadop/packages/container/harpy-bot-hermes/settings> and
+   <https://github.com/users/leomachadop/packages/container/harpy-bot-worker/settings>.
+2. Keep `GHCR_USERNAME=leomachadop` and `GHCR_READ_TOKEN=` empty in `.env`.
 
-Without a token, either make both packages public (GitHub → Packages → package → Package settings)
-and leave `GHCR_READ_TOKEN` empty, or mount a Docker `config.json` (from `docker login ghcr.io`) at
-`/config.json` in the `watchtower` service and leave both `.env` values empty (the mount line is
-prepared, commented, in `docker-compose.yml`).
+**Optional — private packages:** if you prefer to keep the packages private, create a classic
+personal access token with **only** the `read:packages` scope at
+<https://github.com/settings/tokens/new?scopes=read:packages>, set `GHCR_READ_TOKEN=<the token>` in
+`.env` and run `docker compose up -d --force-recreate watchtower` (the compose file maps
+`GHCR_USERNAME` / `GHCR_READ_TOKEN` to `REPO_USER` / `REPO_PASS`; both must be non-empty). As an
+alternative, leave both values empty and mount a Docker `config.json` (from `docker login ghcr.io`)
+at `/config.json` in the `watchtower` service (the mount line is prepared, commented, in
+`docker-compose.yml`).
 
 ### Rollback
 
@@ -497,7 +504,7 @@ All variables are documented in [`.env.example`](.env.example). The main ones:
 | `FIRECRAWL_API_KEY` / `TAVILY_API_KEY` | no | — | Higher web search limits for guest/casa |
 | `HARPY_VERSION` | no | `latest` | Image tag pulled by `docker-compose.yml` (`latest` for auto-update; pin `X.Y.Z` to freeze/rollback) |
 | `WATCHTOWER_POLL_INTERVAL` | no | `300` | Watchtower registry poll interval (seconds) |
-| `GHCR_USERNAME` / `GHCR_READ_TOKEN` | no (needed while the GHCR packages are private) | — | Watchtower's GHCR credentials (`REPO_USER` / `REPO_PASS`); the token needs only `read:packages` |
+| `GHCR_USERNAME` / `GHCR_READ_TOKEN` | no | `leomachadop` / empty | Optional Watchtower GHCR credentials (`REPO_USER` / `REPO_PASS`); leave empty for public packages, or use a `read:packages` token for private ones |
 | `HERMES_IMAGE` | no | `nousresearch/hermes-agent:v1.0.7` | Base image for local dev builds (`docker-compose.dev.yml`) |
 | `MAX_MESSAGE_ATTEMPTS`, `SQS_RETRY_DELAY_SECONDS`, `HERMES_TIMEOUT_SECONDS`, `TELEGRAM_SEND_INTERVAL_SECONDS`, … | no | see `.env.example` | Worker tuning knobs |
 
@@ -537,7 +544,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml config --quiet
 | Hermes replies with provider error | Check `OPENROUTER_API_KEY`, `LLM_MODEL` and `LLM_BASE_URL`; `docker compose logs hermes`. |
 | Web search fails for guest/casa | Keyless search providers are rate limited — set `FIRECRAWL_API_KEY` or `TAVILY_API_KEY` and recreate Hermes. |
 | Watchtower does not pick up a new release | `docker compose logs watchtower`; `HARPY_VERSION` must be `latest` (pinned tags are immutable); ensure containers have the `com.centurylinklabs.watchtower.enable=true` label; wait up to `WATCHTOWER_POLL_INTERVAL` seconds. |
-| GHCR pull fails with `denied` / `unauthorized` | Packages are private: set `GHCR_USERNAME`/`GHCR_READ_TOKEN` (`read:packages`) in `.env` and recreate `watchtower` (`docker login ghcr.io` for manual pulls), or make the packages public. |
+| GHCR pull fails with `denied` / `unauthorized` | Packages are still private: set both packages to Public once in GitHub (recommended), or set `GHCR_USERNAME`/`GHCR_READ_TOKEN` (`read:packages`) in `.env` and recreate `watchtower`. |
 | Bad automatic update | Run `scripts\windows\rollback.ps1 -Version <previous>`; inspect the GitHub Release notes / tags to pick the version. |
 | PC does not shut down | `state\shutdown.signal` exists on the host? `Get-ScheduledTaskInfo -TaskName HarpyBotAgent-ShutdownWatchdog`; read `logs\shutdown-watchdog.log`. `shutdown /a` cancels a scheduled shutdown. |
 | Running watchdog manually | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\shutdown-watchdog.ps1` (add `-DryRun` to test). |
