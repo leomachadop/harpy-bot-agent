@@ -6,10 +6,13 @@ It consumes the `v=1` messages from **Amazon SQS** (`harpy-bot-queue`), routes e
 matching **Hermes Agent** profile (`admin`, `guest` or `casa`) and replies directly to the
 **Telegram Bot API** (`sendMessage`).
 
-- **Runtime:** Docker Compose on a Windows 11 host — one Hermes Agent container + one Python 3.13 worker.
+- **Runtime:** Docker Compose on a Windows 11 host — one Hermes Agent container + one Hermes Dashboard
+  container + Caddy (local-only reverse proxy) + one Python 3.13 worker.
 - **Agent runtime:** [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)
   official image `nousresearch/hermes-agent:v1.0.7` (overridable via `HERMES_IMAGE`).
 - **LLM:** OpenRouter (`LLM_BASE_URL`, `LLM_MODEL`, `OPENROUTER_API_KEY`).
+- **Dashboard:** Hermes Dashboard through Caddy at **`http://harpy.localhost`** (no port number, no
+  Windows `hosts` edit — see [Hermes Dashboard](#hermes-dashboard-local-only-via-caddy)).
 - **Windows host integration:** PowerShell watchdog for the AI-requested shutdown (`shutdown.signal`)
   and Task Scheduler helpers for boot/shutdown.
 
@@ -22,7 +25,7 @@ Telegram (@harpy_leo_bot)
 harpy-iac: Lambda → SQS harpy-bot-queue (sa-east-1) — payload v=1
                         │  long polling (WaitTimeSeconds=20, MaxNumberOfMessages=1)
                         ▼
-Windows 11 host — Docker Compose (no ports published to the host)
+Windows 11 host — Docker Compose (only host port: Caddy on 127.0.0.1:80)
 ┌───────────────────────────────────────────────────────────────────────────────────────────┐
 │ worker (python:3.13-slim)                                                                  │
 │   validate v=1 payload → profile router → sendChatAction(typing, refreshed every 4s)      │
@@ -42,8 +45,12 @@ Windows 11 host — Docker Compose (no ports published to the host)
 │     ├─ guest    /p/guest  web, memory, todo, skills, cronjob                               │
 │     └─ casa     /p/casa   same safe toolset + shared household memory                      │
 │                              │ OpenRouter (OPENROUTER_API_KEY + LLM_MODEL + LLM_BASE_URL)  │
-└──────────────────────────────┼─────────────────────────────────────────────────────────────┘
-                               ▼
+│                              ▼                                                             │
+│ hermes-dashboard (:9119, compose network only, shares /opt/data volume, basic auth)         │
+│        ▲                    ▲                                                              │
+│        │ reverse_proxy      │ browser: http://harpy.localhost (LOCAL_DASHBOARD_HOST)        │
+│   caddy (caddy:2-alpine) ◄──┴── published ONLY on 127.0.0.1:80 (never 0.0.0.0)             │
+└─────────────────────────────────────────────────────────────────────────────────────────────┘
 Windows host: scripts\windows\shutdown-watchdog.ps1 watches .\state\shutdown.signal
               → logs the reason → shutdown.exe /s /t 15
 ```
@@ -55,7 +62,8 @@ See **[AGENTS.md](AGENTS.md)** for the full component contracts, invariants and 
 ```
 README.md                          # this guide
 AGENTS.md                          # architecture, contracts, invariants and operations
-docker-compose.yml                 # hermes + worker services, named volume hermes_data
+docker-compose.yml                 # hermes, hermes-dashboard, caddy, worker; volumes hermes_data/caddy_*
+Caddyfile                          # local-only reverse proxy: http://<LOCAL_DASHBOARD_HOST> → hermes-dashboard:9119
 .env.example                       # every environment variable (copy to .env)
 requirements.txt                   # worker runtime dependencies (boto3, httpx)
 requirements-dev.txt               # runtime + pytest
@@ -146,6 +154,63 @@ only `web, memory, todo, skills, cronjob`; cross-profile keys return `401`; unkn
 `provider=openrouter, model=${LLM_MODEL}, base_url=${LLM_BASE_URL}` and continues the session via
 `X-Hermes-Session-Id`.
 
+## Hermes Dashboard (local-only via Caddy)
+
+Open **`http://harpy.localhost`** in a browser on the Windows host — no port number and no `hosts`
+file edit.
+
+```
+browser ── http://harpy.localhost ──► caddy (127.0.0.1:80 only)
+                                          │ reverse_proxy (Host + WebSocket preserved)
+                                          ▼
+                                   hermes-dashboard:9119 (compose network only, no host port)
+                                          │ shares the harpy_hermes_data volume (/opt/data)
+                                          ▼
+                                   Hermes gateway data: state.db, config, profiles, sessions
+```
+
+**How it works**
+
+- `caddy` runs `caddy:2-alpine` and publishes **only** `127.0.0.1:80:80` — never `0.0.0.0`. The
+  root `Caddyfile` routes `http://{$LOCAL_DASHBOARD_HOST:harpy.localhost}` to
+  `reverse_proxy hermes-dashboard:9119` (Caddy proxies WebSocket upgrades transparently and keeps
+  the original `Host` header).
+- `hermes-dashboard` runs the Hermes web dashboard (`dashboard --host 0.0.0.0 --port 9119
+  --no-open`) from the same derived image, shares the `harpy_hermes_data` volume with the gateway
+  and has **no host port** (`expose` only). It starts after `hermes` is healthy and skips profile
+  seeding (`HARPY_SKIP_PROFILE_SEED=1`), so only the gateway container rewrites the managed files.
+- `*.localhost` hostnames (RFC 6761) resolve to `127.0.0.1` natively in modern browsers
+  (Chrome/Edge/Firefox/Safari), so `harpy.localhost` works without editing
+  `C:\Windows\System32\drivers\etc\hosts`. If you set `LOCAL_DASHBOARD_HOST` to a non-`*.localhost`
+  name (e.g. `harpy.home.arpa`), add that name to the Windows `hosts` file pointing to `127.0.0.1`.
+- **Port 80 on localhost must be free.** Caddy binds `127.0.0.1:80`; if another service already
+  listens on port 80 (e.g. IIS or another web server), stop it or `docker compose up` fails with a
+  port-allocation error.
+- **Sign-in is mandatory:** Hermes v1.0.7 refuses a non-loopback dashboard bind without a sign-in
+  provider (fail closed). The stack uses Hermes' bundled username/password provider with
+  `HERMES_DASHBOARD_BASIC_AUTH_USERNAME` / `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD` from `.env`;
+  `HERMES_DASHBOARD_BASIC_AUTH_SECRET` signs session cookies so logins survive restarts.
+  `HERMES_DASHBOARD_PUBLIC_URL=http://${LOCAL_DASHBOARD_HOST}` tells the dashboard its public
+  origin behind Caddy.
+- The dashboard is the legacy `hermes dashboard` UI (marked deprecated upstream in favor of the
+  gateway Webapp) and manages the same Hermes data volume as the gateway. Config files seeded from
+  the repo templates (`.env`, `config.yaml`, `SOUL.md`) are still rewritten on gateway boot; treat
+  the dashboard password and session secret as secrets and never publish port 80 beyond loopback.
+
+**Verify**
+
+```powershell
+docker compose ps                       # hermes, hermes-dashboard, caddy, worker healthy/running
+docker port harpy-caddy                 # 80/tcp -> 127.0.0.1:80 (loopback only)
+docker port harpy-hermes-dashboard      # empty: no host port
+curl.exe -I http://harpy.localhost      # 302 -> /login?next=%2F
+docker compose logs -f caddy hermes-dashboard
+```
+
+Log in at `http://harpy.localhost` with the credentials from `.env`. After editing `Caddyfile` or
+`LOCAL_DASHBOARD_HOST`, apply with `docker compose up -d --force-recreate caddy` (and
+`hermes-dashboard` when the hostname changed so `HERMES_DASHBOARD_PUBLIC_URL` is updated).
+
 ## Prerequisites
 
 - Windows 11 with Docker Desktop (WSL2 backend) and Docker Compose v2 (`docker compose version`).
@@ -153,6 +218,7 @@ only `web, memory, todo, skills, cronjob`; cross-profile keys return `401`; unkn
 - An AWS IAM user with the minimal policy below (access key + secret).
 - The Telegram bot token of `@harpy_leo_bot` (BotFather).
 - An OpenRouter API key and a model id supported by Hermes Agent (e.g. `anthropic/claude-sonnet-4.6`).
+- Port **80 on localhost free** for Caddy (`127.0.0.1:80`), used by `http://harpy.localhost`.
 
 ## Minimal IAM policy
 
@@ -188,34 +254,41 @@ cd harpy-bot-agent
 Copy-Item .env.example .env
 # Edit .env and fill in every required value. Generate four distinct Hermes keys, e.g.:
 #   -join (1..48 | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })   # 48 hex chars
+# Also set the dashboard login (HERMES_DASHBOARD_BASIC_AUTH_USERNAME/PASSWORD)
+# and a random HERMES_DASHBOARD_BASIC_AUTH_SECRET (same generator, 64 hex chars).
 docker compose up -d --build
 docker compose ps
 ```
 
-The first run pulls the Hermes image (~1.4 GB) and builds the derived Hermes image and the worker
-image. The worker waits for the Hermes healthcheck (`GET /health` on `127.0.0.1:8642`) before it
-starts polling.
+The first run pulls the Hermes image (~1.4 GB) and the Caddy image, and builds the derived Hermes
+image and the worker image. The dashboard waits for Hermes to be healthy, Caddy waits for the
+dashboard, and the worker waits for Hermes before it starts polling.
 
 ### Verify
 
 ```powershell
-docker compose ps                       # harpy-hermes and harpy-worker should be healthy
+docker compose ps                       # harpy-hermes, harpy-hermes-dashboard, harpy-caddy, harpy-worker
 docker compose logs hermes | Select-String "seeded HarpyBot"
 docker exec harpy-hermes curl -sS http://127.0.0.1:8642/health
 # guest must list only web/memory/todo/skills/cronjob as enabled:
 docker exec harpy-hermes curl -sS -H "Authorization: Bearer $env:HERMES_GUEST_API_KEY" http://127.0.0.1:8642/p/guest/v1/toolsets
+# dashboard through Caddy (expect 302 -> /login?next=%2F):
+curl.exe -I http://harpy.localhost
 ```
 
-Then send a message to `@harpy_leo_bot` from an allowlisted Telegram account (PC on) and follow
+Open `http://harpy.localhost` and sign in with the dashboard credentials from `.env`. Then send a
+message to `@harpy_leo_bot` from an allowlisted Telegram account (PC on) and follow
 `docker compose logs -f worker`.
 
 ## Operations
 
 | Task | Command |
 |---|---|
-| Follow logs | `docker compose logs -f worker` / `docker compose logs -f hermes` |
+| Follow logs | `docker compose logs -f worker` / `docker compose logs -f hermes` / `docker compose logs -f caddy hermes-dashboard` |
 | Restart stack | `docker compose restart` |
-| Upgrade Hermes | set `HERMES_IMAGE` in `.env`, then `docker compose up -d --build hermes` |
+| Reload Caddy after editing `Caddyfile` | `docker compose up -d --force-recreate caddy` |
+| Change dashboard hostname / credentials | edit `LOCAL_DASHBOARD_HOST` or `HERMES_DASHBOARD_BASIC_AUTH_*` in `.env`, then `docker compose up -d --force-recreate hermes-dashboard caddy` |
+| Upgrade Hermes | set `HERMES_IMAGE` in `.env`, then `docker compose up -d --build hermes hermes-dashboard` |
 | Change model / base URL | edit `LLM_MODEL` / `LLM_BASE_URL` in `.env`, then `docker compose up -d hermes` |
 | Change a profile's tools/persona | edit `docker/hermes/templates/<profile>/`, then `docker compose up -d --build hermes` |
 | Stop, keep memory/sessions | `docker compose down` |
@@ -337,6 +410,10 @@ All variables are documented in [`.env.example`](.env.example). The main ones:
 | `LLM_MODEL` | yes | — | OpenRouter model id used by Hermes |
 | `HERMES_DEFAULT_API_KEY` | yes | — | `API_SERVER_KEY` of the host profile (≥16 chars) |
 | `HERMES_ADMIN_API_KEY` / `HERMES_GUEST_API_KEY` / `HERMES_CASA_API_KEY` | yes | — | Per-profile `API_SERVER_KEY` (≥16 chars each) |
+| `LOCAL_DASHBOARD_HOST` | no | `harpy.localhost` | Hostname Caddy serves the Hermes Dashboard on (`http://<host>` → `hermes-dashboard:9119`) |
+| `HERMES_DASHBOARD_BASIC_AUTH_USERNAME` | no | `admin` | Dashboard login username |
+| `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD` | yes | — | Dashboard login password (Hermes requires a sign-in provider for the non-loopback bind) |
+| `HERMES_DASHBOARD_BASIC_AUTH_SECRET` | yes | — | Session-cookie signing secret (≥32 random bytes; keeps logins valid across restarts) |
 | `FIRECRAWL_API_KEY` / `TAVILY_API_KEY` | no | — | Higher web search limits for guest/casa |
 | `HERMES_IMAGE` | no | `nousresearch/hermes-agent:v1.0.7` | Base image override |
 | `MAX_MESSAGE_ATTEMPTS`, `SQS_RETRY_DELAY_SECONDS`, `HERMES_TIMEOUT_SECONDS`, `TELEGRAM_SEND_INTERVAL_SECONDS`, … | no | see `.env.example` | Worker tuning knobs |
@@ -361,6 +438,10 @@ docker compose config --quiet           # after copying .env.example to .env
 |---|---|
 | `harpy-worker` stays created / waiting | `harpy-hermes` must become healthy first: `docker compose logs hermes`. First boot takes ~30–60 s (plus the image pull). |
 | Hermes exits or is unhealthy | Required env vars missing, or a `HERMES_*_API_KEY` shorter than 16 characters (`docker compose logs hermes`). |
+| `docker compose up` fails on port 80 | Another process listens on port 80 (`Get-NetTCPConnection -LocalPort 80 -State Listen`); stop it — Caddy only binds `127.0.0.1:80`. |
+| `http://harpy.localhost` does not open | `docker compose ps` (caddy running, hermes-dashboard healthy), `docker port harpy-caddy` must show `127.0.0.1:80`, `docker compose logs caddy hermes-dashboard`. Non-`*.localhost` custom hostnames need a Windows `hosts` entry → `127.0.0.1`. |
+| Dashboard keeps redirecting to `/login` or login fails | Use `HERMES_DASHBOARD_BASIC_AUTH_USERNAME`/`PASSWORD` from `.env`; recreating the container after changing them logs out existing browsers. Check `/api/status` shows `"auth_providers": ["basic"]`. |
+| Dashboard restarts or refuses to start | A sign-in provider is required on the non-loopback bind: ensure `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD` and `_SECRET` are set in `.env` (`docker compose logs hermes-dashboard`). |
 | Worker logs `poll_failed` | Wrong credentials/region/queue URL or no network access to SQS. |
 | Worker logs `message_failed` with `status_code=401` | `HERMES_*_API_KEY` differs between worker and Hermes → `docker compose up -d --force-recreate hermes worker`. |
 | Worker logs `invalid_payload` | Producer/consumer schema mismatch (payload is discarded without reply). |
