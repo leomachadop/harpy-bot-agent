@@ -1,4 +1,4 @@
-"""Regression checks for the dedicated profile, per-user workspaces and admin add-ons."""
+"""Regression checks for the partner profile, per-user workspaces and admin add-ons."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def _compose_section(compose: str, service: str) -> str:
     return "\n".join(body)
 
 
-def test_dedicated_profile_env_is_wired_to_hermes_and_worker_and_documented():
+def test_partner_profile_env_is_wired_to_hermes_and_worker_and_documented():
     compose = _read(COMPOSE)
     hermes = _compose_section(compose, "hermes")
     worker = _compose_section(compose, "worker")
