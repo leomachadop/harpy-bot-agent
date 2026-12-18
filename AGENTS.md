@@ -34,7 +34,7 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │     ├─ default  owns API listener :8642, /p/default, safe toolset (not user-facing)        │
 │     ├─ admin    /p/admin  full toolset ── /state, /workspaces, /addons (bind mounts)       │
 │     ├─ guest    /p/guest  web, memory, todo, skills, cronjob                               │
-│     ├─ partner  /p/partner same safe toolset, isolated memory/sessions/API key             │
+│     ├─ partner  /p/partner safe toolset; own *-partner add-ons only (no Docker)            │
 │     └─ casa     /p/casa   same safe toolset, shared household memory scope                  │
 │   networks: default, harpy_internal (hermes + docker-proxy), harpy_addons (add-ons)        │
 │   DOCKER_HOST=tcp://docker-proxy:2375 (admin CLI/Compose; no host socket)                  │
@@ -43,7 +43,7 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │                              ▼                                                             │
 │ docker-proxy (tecnativa/docker-socket-proxy:v0.5.0, internal-only, no ports)              │
 │   /var/run/docker.sock:ro; CONTAINERS/IMAGES/NETWORKS/POST/EXEC/INFO/PING allowed;         │
-│   VOLUMES=0 and SWARM=0 deny core volume deletion                                           │
+│   VOLUMES=0, SWARM=0, BUILD=0 deny volume deletion and accidental image builds             │
 │                                                                                            │
 │ hermes-dashboard (same image, command: dashboard --host 0.0.0.0 --port 9119 --no-open)     │
 │   shares harpy_hermes_data volume, basic auth (HERMES_DASHBOARD_BASIC_AUTH_*), expose 9119  │
@@ -323,12 +323,13 @@ the values live in the generated `.env` files (Hermes loads `$HERMES_HOME/.env` 
 **Rendered files (per profile):**
 
 - default `.env`: `API_SERVER_ENABLED=true`, `API_SERVER_PORT=8642`, `API_SERVER_HOST=0.0.0.0`,
-  `API_SERVER_MODEL_NAME=hermes-agent`, `API_SERVER_KEY=<HERMES_DEFAULT_API_KEY>`, provider
+  `API_SERVER_MODEL_NAME=hermes-agent`, `API_SERVER_KEY=<HERMES_DEFAULT_API_KEY>`,
+  `HERMES_WRITE_SAFE_ROOT=/opt/data:/workspaces:/addons`, provider
   credentials that are present (`DEEPSEEK_API_KEY` + `DEEPSEEK_BASE_URL`, `XAI_API_KEY` +
   `XAI_BASE_URL`, legacy `OPENROUTER_API_KEY` + `OPENROUTER_BASE_URL`), optional web keys.
 - named profile `.env`: `API_SERVER_ENABLED=true`, `API_SERVER_KEY=<HERMES_<PROFILE>_API_KEY>`,
-  same provider credentials, optional web keys. No port/host (only the default profile binds the
-  listener).
+  `HERMES_WRITE_SAFE_ROOT=/opt/data:/workspaces:/addons`, same provider credentials, optional web
+  keys. No port/host (only the default profile binds the listener).
 - `config.yaml` (templates under `docker/hermes/templates/<profile>/`): `_config_version: 59`
   (matching v1.0.7), `model.provider: __LLM_PROVIDER__`, `model.default: __LLM_MODEL__`,
   `model.base_url: __LLM_BASE_URL__` (replaced with JSON-quoted YAML scalars),
@@ -338,8 +339,13 @@ the values live in the generated `.env` files (Hermes loads `$HERMES_HOME/.env` 
   `terminal` (admin: `backend: local`, `cwd: /opt/data`), optional `agent.disabled_toolsets` (safe
   profiles).
 - `SOUL.md`: admin persona with the shutdown-signal procedure, workspace rules and admin-only
-  add-ons/Docker autonomy guardrails; partner/guest/casa safe-scope personas with workspace rules
-  and explicit no-add-ons/no-container-management restrictions; default host-profile notice.
+  add-ons/Docker autonomy guardrails (prebuilt images first, no unapproved builds, `--rm` and
+  zero leftover temporary containers, strict `/addons/<name>/` Compose standard, plan-before-act
+  with explicit approval, per-user add-on provisioning and a partner usage note); the partner
+  safe profile may consume only its own `*-partner` add-ons on `harpy_addons` while Docker,
+  container and `/addons/` management remain forbidden; guest/casa safe-scope personas with
+  workspace rules and explicit no-add-ons/no-container-management restrictions; default
+  host-profile notice.
 
 **Multi-provider routing (Hermes v1.0.7).** Native failover is configured at the config root with
 `fallback_providers:` (canonical in v1.0.7; the legacy single-dict `fallback_model` is merged by
@@ -369,19 +375,59 @@ configs for all five profiles pass `validate_config_structure` with no issues an
   `PING=1`, `VERSION=1`, `ALLOW_START=1`, `ALLOW_STOP=1`, `ALLOW_RESTARTS=1` and denies
   `VOLUMES=0`, `SWARM=0`, `SECRETS=0`, `CONFIGS=0`, `SERVICES=0`, `TASKS=0`, `NODES=0`,
   `SYSTEM=0`, `AUTH=0`, `BUILD=0`, `COMMIT=0`, `PLUGINS=0`. Core volumes such as
-  `harpy_hermes_data` are therefore unreachable through the proxy.
+  `harpy_hermes_data` are therefore unreachable through the proxy, and `BUILD=0` rejects
+  accidental `docker build` / `docker buildx` calls at the proxy level.
 - `hermes` depends on `docker-proxy`, sets `DOCKER_HOST=tcp://docker-proxy:2375`, joins
   `default`, `harpy_internal` and the shared bridge network `harpy_addons` (pinned
   `name: harpy_addons`), and bind-mounts `./workspaces:/workspaces` and `./addons:/addons` in
   addition to `./state:/state`. `docker-proxy` is the only service besides `watchtower` that
   mounts the host Docker socket (and it does so read-only).
-- `admin` `SOUL.md` instructs the agent to keep every new service under
-  `/addons/<service-name>/` (self-contained `docker-compose.yml` + configs), attach add-on
-  containers to `harpy_addons` so they can reach `harpy-hermes` by name, never stop/remove/modify
-  core containers (`harpy-hermes`, `harpy-hermes-dashboard`, `harpy-worker`, `harpy-caddy`,
-  `harpy-watchtower`, `harpy-docker-proxy`) or touch `harpy_hermes_data`, and summarize/confirm
-  before destructive or heavy/host-exposed actions. `partner`, `guest`, `casa` and `default` have
-  shell/file/code toolsets disabled and are explicitly forbidden from add-ons/container management.
+- `HERMES_WRITE_SAFE_ROOT` is set in compose to `"/opt/data:/workspaces:/addons"` and also seeded
+  into every profile `.env` by `seed.py`. Hermes parses `HERMES_WRITE_SAFE_ROOT` as an
+  `os.pathsep`-separated list of directory prefixes (`:` on Linux), so `write_file`/`patch` are
+  allowed under `/opt/data`, `/workspaces` and `/addons` while the rest of the container
+  filesystem stays protected (credential and protected-path denials still apply).
+- `admin` `SOUL.md` guardrails for the add-ons zone:
+  - **Prebuilt images first:** always prefer well-maintained prebuilt images; never invoke
+    `docker build` / `docker buildx` unless no suitable prebuilt image exists AND the owner
+    explicitly approves building a custom image; clean up any temporary builder afterwards.
+  - **Zero orphan/temporary containers:** ephemeral test, probe or inspection containers MUST use
+    `--rm`; before finishing any Docker task, check for and remove exited/leftover temporary
+    containers created during the session while never touching core `harpy-*` containers.
+  - **Lifecycle without raw `docker rm`:** unattended `api_server` turns block raw `docker rm`
+    (and `docker compose rm`) as container destruction via Hermes' approval guard. The prompt
+    forbids raw `docker rm` and directs add-on lifecycle management through Compose from the
+    add-on folder: `docker compose up -d --force-recreate` to recreate services,
+    `docker compose up -d --remove-orphans` (after deleting the obsolete service from its compose
+    file) to remove replaced/orphaned containers and `docker compose down --remove-orphans` to
+    tear down a stack (falling back to the compose-edit + `up -d --remove-orphans` path when the
+    unattended guard refuses `down`).
+  - **Strict Compose standard for `/addons/<name>/`:** every persistent add-on is a
+    self-contained `/addons/<name>/docker-compose.yml` with an explicit Compose project name and
+    `container_name`, `restart: unless-stopped`, persistent data stored strictly inside
+    `/addons/<name>/`, `json-file` log rotation (`max-size: "10m"`, `max-file: "3"`), a sensible
+    `mem_limit` (e.g. `512m`–`1g` for lightweight services) and attachment to `harpy_addons` with
+    no host ports exposed by default (`127.0.0.1:<port>` only when the owner explicitly needs
+    local browser access, never `0.0.0.0`).
+  - **Plan before acting:** before creating or starting a new add-on, present a short summary in
+    plain Brazilian Portuguese (tool/image chosen, prebuilt vs. custom build, approximate RAM and
+    disk footprint, data path) and wait for explicit owner approval; talk to the owner in
+    natural, non-technical Brazilian Portuguese unless technical details or logs are requested.
+  - **Core safety:** never stop/remove/restart/modify core containers (`harpy-hermes`,
+    `harpy-hermes-dashboard`, `harpy-worker`, `harpy-caddy`, `harpy-watchtower`,
+    `harpy-docker-proxy`) or touch `harpy_hermes_data`; summarize and confirm before destructive
+    or heavy/host-exposed actions.
+  - **Per-user add-on isolation:** when requested, provision separate per-user instances (for
+    example `/addons/whatsapp-primary/` for admin and `/addons/whatsapp-partner/` for `partner`),
+    each with its own container name, Compose project name, data directory and credentials on
+    `harpy_addons`. When provisioning for `partner`, write a concise note with the internal
+    service URL and usage instructions in the partner's workspace (or `/workspaces/shared/` when
+    appropriate) without ever exposing `primary` or `admin` credentials.
+- `partner`, `guest`, `casa` and `default` have shell/file/code toolsets disabled. `partner` is
+  explicitly forbidden from Docker, container management and `/addons/`, and may consume only
+  add-on services provisioned for it (`*-partner` services on `harpy_addons`) while never
+  accessing `*-primary` or `admin` add-ons; `guest`, `casa` and `default` forbid the add-ons area
+  and container management entirely.
 - Examples of add-on folders: `/addons/whatsapp-primary/`, `/addons/whatsapp-partner/`,
   `/addons/whisper/`.
 
@@ -391,7 +437,9 @@ configs for all five profiles pass `validate_config_structure` with no issues an
 `/workspaces/shared/casa/` for `casa`), and passes the resolved path(s) in the request context.
 All profile `SOUL.md` files instruct reading/writing strictly inside the sender's workspace (or
 `/workspaces/shared/casa/` for household files); only `admin` may access another user's folder
-when explicitly requested.
+when explicitly requested, including writing the concise usage note (internal service URL,
+instructions, never `primary`/`admin` credentials) for a `*-partner` add-on provisioned for the
+partner profile.
 
 **Healthcheck.** `curl -fsS http://127.0.0.1:8642/health` (no auth required); compose waits for
 `service_healthy` before starting the worker.
@@ -722,19 +770,42 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     resolved paths in the Hermes request context; profile `SOUL.md` prompts require reads/writes
     only inside the sender's workspace (or shared casa folder), with admin allowed across users
     only on explicit request; `install.ps1` and `run-harpy.ps1` preserve `workspaces/` on updates.
-22. **Admin-only add-ons and Docker proxy:** only `admin` has shell/file/code tools and add-ons
-    autonomy; `partner`, `casa`, `guest` and `default` forbid `/addons` and Docker/container
-    management and disable those toolsets. `docker-proxy` (`tecnativa/docker-socket-proxy:v0.5.0`)
-    mounts `/var/run/docker.sock:ro`, joins only the internal `harpy_internal` network, publishes
-    no host ports, enables only the endpoints needed for auxiliary containers/images/networks
-    (`CONTAINERS`, `IMAGES`, `NETWORKS`, `POST`, `EXEC`, `INFO`, `PING`, start/stop/restarts) and
-    keeps `VOLUMES=0` and `SWARM=0` so `harpy_hermes_data` cannot be deleted. `hermes` reaches it
-    via `DOCKER_HOST=tcp://docker-proxy:2375`, joins `harpy_addons` (`name: harpy_addons`, bridge)
-    and mounts `./addons:/addons`; admin guardrails require self-contained
-    `/addons/<service-name>/` projects on `harpy_addons`, prohibit modifying core containers
+22. **Admin-only add-ons, Docker proxy and add-on governance:** only `admin` has shell/file/code
+    tools and add-ons autonomy; `partner`, `casa`, `guest` and `default` forbid Docker/container
+    management and the `/addons/` directory and disable those toolsets. `docker-proxy`
+    (`tecnativa/docker-socket-proxy:v0.5.0`) mounts `/var/run/docker.sock:ro`, joins only the
+    internal `harpy_internal` network, publishes no host ports, enables only the endpoints needed
+    for auxiliary containers/images/networks (`CONTAINERS`, `IMAGES`, `NETWORKS`, `POST`, `EXEC`,
+    `INFO`, `PING`, start/stop/restarts) and keeps `VOLUMES=0`, `SWARM=0` and `BUILD=0` so
+    `harpy_hermes_data` cannot be deleted and `docker build` / `buildx` calls are rejected at the
+    proxy level. `hermes` reaches it via `DOCKER_HOST=tcp://docker-proxy:2375`, joins
+    `harpy_addons` (`name: harpy_addons`, bridge) and mounts `./addons:/addons`. `hermes` sets
+    `HERMES_WRITE_SAFE_ROOT="/opt/data:/workspaces:/addons"` (colon-separated `os.pathsep` list,
+    also seeded into every profile `.env`) so `write_file`/`patch` cover exactly `/opt/data`,
+    `/workspaces` and `/addons` while the rest of the filesystem stays protected. Admin guardrails
+    require: prebuilt images first and no `docker build`/`buildx` unless no prebuilt image fits
+    and the owner explicitly approves a custom image (temporary builders cleaned up); ephemeral
+    containers use `--rm` and leftover temporary containers are removed before finishing (never
+    core `harpy-*`); raw `docker rm` / `docker compose rm` are never used — unattended `api_server`
+    turns block them as container destruction, so lifecycle goes through
+    `docker compose up -d --force-recreate`, `docker compose up -d --remove-orphans` or
+    `docker compose down --remove-orphans`; every persistent add-on is a self-contained
+    `/addons/<name>/docker-compose.yml` with explicit project and container names,
+    `restart: unless-stopped`, data strictly inside `/addons/<name>/`, `json-file` log rotation
+    (`max-size: "10m"`, `max-file: "3"`), a sensible `mem_limit` (e.g. `512m`–`1g`), `harpy_addons`
+    attachment and no host ports by default (`127.0.0.1:<port>` only on explicit request, never
+    `0.0.0.0`); a short plain-Portuguese summary (image, prebuilt vs. custom, RAM/disk footprint,
+    data path) and explicit owner approval before creating or starting a new add-on; confirmation
+    before destructive or heavy/host-exposed actions; no modification of core containers
     (`harpy-hermes`, `harpy-hermes-dashboard`, `harpy-worker`, `harpy-caddy`, `harpy-watchtower`,
-    `harpy-docker-proxy`) or `harpy_hermes_data`, and require confirmation before destructive or
-    heavy/host-exposed actions. `install.ps1` and `run-harpy.ps1` preserve `addons/` on updates.
+    `harpy-docker-proxy`) or `harpy_hermes_data`. Admin may provision isolated per-user add-on
+    instances (e.g. `/addons/whatsapp-primary/` and `/addons/whatsapp-partner/`) with distinct
+    container names, Compose projects, data directories and credentials on `harpy_addons`, and
+    writes a concise usage note with the internal service URL into the partner's workspace (or
+    `/workspaces/shared/`) without exposing `primary` or `admin` credentials. `partner` may
+    consume only its own `*-partner` services and is forbidden from accessing `*-primary` or
+    `admin` add-ons. `install.ps1` and `run-harpy.ps1` preserve `addons/` on updates.
+    `test_partner_addons_config.py` and `test_hermes_seed.py` guard these invariants.
 
 ## Testing
 
@@ -750,7 +821,13 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   - `test_workspaces.py` — telegram_user_id validation/path-traversal rejection, workspace and
     shared casa directory creation, request-context formatting.
   - `test_partner_addons_config.py` — partner env wiring, compose mounts/networks, internal-only
-    least-privilege docker-proxy, Dockerfile Docker CLI/Compose install, host-dir preservation.
+    least-privilege docker-proxy (`BUILD=0`, `VOLUMES=0`, `SWARM=0`), `HERMES_WRITE_SAFE_ROOT`
+    colon-separated allowlist (`/opt/data`, `/workspaces`, `/addons`), Dockerfile Docker
+    CLI/Compose install, host-dir preservation, admin add-on governance prompt invariants
+    (prebuilt images first, `--rm`/zero orphan containers, Compose lifecycle instead of raw
+    `docker rm`, strict Compose standard, plan-before-act in plain Portuguese, per-user isolation
+    and partner usage note) and partner add-on access restrictions (`*-partner` only, no
+    Docker/`/addons/` management).
   - `test_telegram.py` — UTF-16 splitting (newlines, spaces, hard cut, emoji), pacing, 429
     `retry_after`, error safety, token never logged.
   - `test_hermes.py` — request shape, headers, URL prefix, error mapping, response extraction.
@@ -763,7 +840,8 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   - `test_hermes_seed.py` — DeepSeek primary + xAI Grok `fallback_providers` rendering for all
     profiles, DeepSeek-only mode when `XAI_API_KEY` is empty/placeholder, custom model/base URL
     overrides, legacy OpenRouter compatibility and `LLM_PROVIDER` override, per-profile keys
-    (including isolated `partner`), toolset policies, workspace/add-ons prompt isolation, env
+    (including isolated `partner`), toolset policies, workspace/add-ons prompt isolation,
+    `HERMES_WRITE_SAFE_ROOT` seeding for every profile, env
     modes (POSIX), declarative re-seed preserving memory/state, validation-before-write, CLI error
     output.
   - `test_local_proxy_config.py` — Caddyfile route, pinned Caddy image bound to `127.0.0.1:80:80`
