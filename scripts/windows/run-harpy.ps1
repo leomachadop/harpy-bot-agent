@@ -18,7 +18,8 @@
            about other required keys that are still empty/placeholder.
       3. Pulls the released GHCR images and runs
          `docker compose up -d --remove-orphans` (no local build; persistent
-         volumes are never removed).
+         volumes and host data directories state/, logs/, workspaces/ and
+         addons/ are never removed or overwritten).
       4. Registers or updates the Windows Scheduled Tasks idempotently
          (HarpyBotAgent-Stack at boot without login and
          HarpyBotAgent-ShutdownWatchdog), unless -SkipTasks is passed. The
@@ -90,6 +91,7 @@ $requiredEnvKeys = @(
     "HERMES_ADMIN_API_KEY",
     "HERMES_GUEST_API_KEY",
     "HERMES_CASA_API_KEY",
+    "HERMES_PARTNER_API_KEY",
     "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
     "HERMES_DASHBOARD_BASIC_AUTH_SECRET"
 )
@@ -382,6 +384,20 @@ function Get-MissingRequiredEnvKeys {
     return $missing.ToArray()
 }
 
+function Initialize-HostDataDirectories {
+    param([Parameter(Mandatory = $true)][string]$Root)
+    # These host directories are bind-mounted into the containers. Create them
+    # when missing but never touch existing contents (workspaces, add-ons and
+    # state survive every install/update).
+    foreach ($name in @("state", "workspaces", "addons")) {
+        $dir = Join-Path $Root $name
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            Write-Log ("Created host data directory: {0}" -f $dir)
+        }
+    }
+}
+
 function Invoke-Compose {
     param(
         [Parameter(Mandatory = $true)][string[]]$Arguments,
@@ -405,6 +421,9 @@ if (-not (Test-Path -LiteralPath $envExample)) {
     Write-Log (".env.example not found in {0}" -f $RepoRoot) "ERROR"
     exit 1
 }
+
+# Host directories are preserved across updates; create missing ones only.
+Initialize-HostDataDirectories -Root $RepoRoot
 
 # ── 1. Docker Desktop check ──────────────────────────────────────────────────
 Write-Log ("HarpyBot runner started (RepoRoot={0})" -f $RepoRoot)

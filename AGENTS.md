@@ -3,10 +3,10 @@
 Local runtime for the `@harpy_leo_bot` Telegram bot. It is the consumer side of
 [`leomachadop/harpy-iac`](https://github.com/leomachadop/harpy-iac): it long-polls
 `harpy-bot-queue` in AWS `sa-east-1`, validates the versioned `v=1` payload, routes each message
-to an isolated **Hermes Agent** profile (`admin`, `guest` or `casa`), and replies directly to the
-Telegram Bot API. Everything runs with Docker Compose on a Windows 11 host; LLM inference uses
-**DeepSeek** as the primary provider with automatic **xAI Grok** fallback (legacy OpenRouter config
-remains supported).
+to an isolated **Hermes Agent** profile (`admin`, `guest`, `casa` or `partner`), and replies
+directly to the Telegram Bot API. Everything runs with Docker Compose on a Windows 11 host; LLM
+inference uses **DeepSeek** as the primary provider with automatic **xAI Grok** fallback (legacy
+OpenRouter config remains supported).
 
 ## Architecture
 
@@ -32,12 +32,19 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │   command: gateway run (s6-supervised multiplexed gateway)                                  │
 │   /opt/data  ── named volume harpy_hermes_data (config, memory, sessions, state.db)        │
 │     ├─ default  owns API listener :8642, /p/default, safe toolset (not user-facing)        │
-│     ├─ admin    /p/admin  hermes-api-server full toolset ── /state ──► ./state (bind mount) │
+│     ├─ admin    /p/admin  full toolset ── /state, /workspaces, /addons (bind mounts)       │
 │     ├─ guest    /p/guest  web, memory, todo, skills, cronjob                               │
+│     ├─ partner  /p/partner same safe toolset, isolated memory/sessions/API key             │
 │     └─ casa     /p/casa   same safe toolset, shared household memory scope                  │
+│   networks: default, harpy_internal (hermes + docker-proxy), harpy_addons (add-ons)        │
+│   DOCKER_HOST=tcp://docker-proxy:2375 (admin CLI/Compose; no host socket)                  │
 │                              │ DeepSeek primary + xAI Grok fallback (fallback_providers)   │
 │                              │ legacy OpenRouter still supported (LLM_PROVIDER=openrouter) │
 │                              ▼                                                             │
+│ docker-proxy (tecnativa/docker-socket-proxy:v0.5.0, internal-only, no ports)              │
+│   /var/run/docker.sock:ro; CONTAINERS/IMAGES/NETWORKS/POST/EXEC/INFO/PING allowed;         │
+│   VOLUMES=0 and SWARM=0 deny core volume deletion                                           │
+│                                                                                            │
 │ hermes-dashboard (same image, command: dashboard --host 0.0.0.0 --port 9119 --no-open)     │
 │   shares harpy_hermes_data volume, basic auth (HERMES_DASHBOARD_BASIC_AUTH_*), expose 9119  │
 │                              ▲ reverse_proxy (Host + WebSocket preserved)                  │
@@ -47,6 +54,7 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 └──────────────────────────────┼─────────────────────────────────────────────────────────────┘
                                ▼
 Windows host: scripts\windows\shutdown-watchdog.ps1 → shutdown.exe /s /t 15
+Host data dirs: state\ (signals), workspaces\ (per-user files), addons\ (admin services)
 ```
 
 ### Repository structure
@@ -57,23 +65,16 @@ AGENTS.md                          # this document (contracts, invariants and op
 install.ps1                        # self-contained installer/updater (one-liner via irm | iex)
 run-harpy.ps1                      # root entrypoint wrapper → scripts/windows/run-harpy.ps1
 harpy.cmd / harpy.ps1              # lightweight shims for the global `harpy` command
-docker-compose.yml                 # hermes, hermes-dashboard, caddy, watchtower, worker (GHCR images)
-docker-compose.dev.yml             # dev override: local build: for hermes and worker
-Caddyfile                          # http://{$LOCAL_DASHBOARD_HOST:harpy.localhost} → hermes-dashboard:9119
-.env.example                       # complete environment reference (copy to .env)
-.dockerignore                      # worker build allowlist: requirements.txt + src/worker runtime only
-requirements.txt                   # worker runtime deps: boto3, httpx
-requirements-dev.txt               # -r requirements.txt + pytest
-pytest.ini                         # testpaths = src/worker/tests, pythonpath = src
-docker/worker/Dockerfile           # python:3.15-slim, user harpy (10001), CMD python -m worker
+docker-compose.yml                 # hermes, docker-proxy, hermes-dashboard, caddy, watchtower, worker
 docker/hermes/
-  Dockerfile                       # FROM ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.7}
+  Dockerfile                       # FROM ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.7} + docker CLI/Compose
   .dockerignore                    # Hermes build allowlist: Dockerfile, hook, seed.py, templates
   50-harpy-profiles                # s6 cont-init hook: runs seed.py before gateway starts
                                    # (skipped when HARPY_SKIP_PROFILE_SEED=1, e.g. dashboard container)
   seed.py                          # stdlib-only profile seeder (also unit-tested)
   templates/default/               # config.yaml + SOUL.md for the gateway host profile
-  templates/admin/                 # full toolset; SOUL.md documents the shutdown signal contract
+  templates/admin/                 # full toolset; add-ons/Docker autonomy + shutdown contract
+  templates/partner/               # safe toolset; isolated memory/sessions and API key
   templates/guest/                 # safe toolset (web, memory, todo, skills, cronjob)
   templates/casa/                  # safe toolset; shared household memory
 src/worker/
@@ -81,6 +82,7 @@ src/worker/
   config.py                        # Settings.from_env (errors name variables only)
   payload.py                       # parse_payload + IncomingMessage (v=1 contract)
   profiles.py                      # PROFILE_NAMES, session_id_for/session_key_for, ProfileRouter
+  workspaces.py                    # /workspaces/<telegram_user_id> validation + context injection
   telegram.py                      # TelegramClient, split_message, utf16_length
   hermes.py                        # HermesClient, extract_reply_text
   processor.py                     # TypingIndicator, ProcessingHeartbeat, MessageProcessor
@@ -99,7 +101,17 @@ scripts/windows/
   register-tasks.ps1               # registers HarpyBotAgent-Stack + HarpyBotAgent-ShutdownWatchdog
   unregister-tasks.ps1             # removes them
   rollback.ps1                     # pins HARPY_VERSION in .env and recreates containers
+docker-compose.dev.yml             # dev override: local build: for hermes and worker
+Caddyfile                          # http://{$LOCAL_DASHBOARD_HOST:harpy.localhost} → hermes-dashboard:9119
+.env.example                       # complete environment reference (copy to .env)
+.dockerignore                      # worker build allowlist: requirements.txt + src/worker runtime only
+requirements.txt                   # worker runtime deps: boto3, httpx
+requirements-dev.txt               # -r requirements.txt + pytest
+pytest.ini                         # testpaths = src/worker/tests, pythonpath = src
+docker/worker/Dockerfile           # python:3.15-slim, user harpy (10001), CMD python -m worker
 state/.gitkeep                     # host folder bind-mounted at /state (contents gitignored)
+workspaces/.gitkeep                # host per-user workspaces bind-mounted at /workspaces
+addons/.gitkeep                    # host admin add-ons bind-mounted at /addons
 .github/workflows/ci.yml           # pytest (3.15) + docker compose config on PRs to main
 .github/workflows/release.yml      # main: pytest → SemVer tag/release → GHCR images
 ```
@@ -113,7 +125,7 @@ Exact schema produced by `harpy-iac` (`src/worker/payload.py` validates every fi
 ```json
 {
   "v": 1,
-  "profile": "admin | guest | casa",
+  "profile": "admin | guest | casa | partner",
   "chat_id": 123456789,
   "chat_type": "private | group | supergroup",
   "from_id": 123456789,
@@ -123,6 +135,10 @@ Exact schema produced by `harpy-iac` (`src/worker/payload.py` validates every fi
 }
 ```
 
+`telegram_user_id` is derived from `from_id` when absent (and may be supplied
+explicitly by the producer); it is validated as digits/alphanumeric only so it
+can safely name the sender's `/workspaces/<telegram_user_id>/` directory.
+
 Validation rules (`PayloadError.reason` codes; no values are ever included):
 
 | Condition | Reason code |
@@ -131,9 +147,10 @@ Validation rules (`PayloadError.reason` codes; no values are ever included):
 | not valid JSON / invalid UTF-8 | `invalid_json` |
 | JSON value is not an object | `payload_not_object` |
 | `v` missing, not integer `1`, or boolean | `unsupported_version` |
-| `profile` not one of `admin`, `guest`, `casa` | `unknown_profile` |
+| `profile` not one of `admin`, `guest`, `casa`, `partner` | `unknown_profile` |
 | `chat_type` not `private`, `group`, `supergroup` | `invalid_chat_type` |
 | `chat_id` / `from_id` / `message_id` not a non-bool integer | `invalid_chat_id` / `invalid_from_id` / `invalid_message_id` |
+| `telegram_user_id` (or derived `from_id`) not digits/alphanumeric only | `invalid_telegram_user_id` |
 | `text` not a non-blank string | `invalid_text` |
 | `raw_update` missing or not an object | `invalid_raw_update` |
 
@@ -150,19 +167,23 @@ Profiles are isolated Hermes Agent profiles served by one multiplexed gateway:
 | `admin` | `http://hermes:8642/p/admin` | `[hermes-api-server]` / `[hermes-cli]` | `harpy-admin-<chat_id>` | `harpy-admin-<chat_id>` |
 | `guest` | `http://hermes:8642/p/guest` | `[web, memory, todo, skills, cronjob]` (both) | `harpy-guest-<chat_id>` | `harpy-guest-<chat_id>` |
 | `casa` | `http://hermes:8642/p/casa` | `[web, memory, todo, skills, cronjob]` (both) | `harpy-casa-<chat_id>` | `harpy-casa-household` |
+| `partner` | `http://hermes:8642/p/partner` | `[web, memory, todo, skills, cronjob]` (both) | `harpy-partner-<chat_id>` | `harpy-partner-<chat_id>` |
 
 - `X-Hermes-Session-Id` selects the transcript; Hermes loads and persists history in that profile's
   `state.db`, so the worker sends only the new user message (`messages: [{role: "user", ...}]`).
 - `X-Hermes-Session-Key` scopes long-term memory providers independently of the transcript. `casa`
   uses the single `harpy-casa-household` key so every group chat shares the household memory, while
   each group keeps its own transcript session id.
-- `guest` and `casa` configs apply **both** an explicit allowlist (safe toolsets) **and** a global
-  `agent.disabled_toolsets` blocklist (`terminal`, `file`, `browser`, `code_execution`,
-  `delegation`, `computer_use`, `connections`, `catalog`, `kanban`, `session_search`, `image_gen`,
-  `video_gen`, `tts`, `vision`, `x_search`, `video`, `project`, `desktop_ui`, `clarify`). The
-  `cron` platform row exists because cron-fired turns resolve toolsets for the `cron` platform;
-  leaving it on the default would re-enable shell/file tools for scheduled turns. `session_search`
-  is blocked so one guest/casa chat cannot recall another chat's transcripts.
+- `partner`, `guest` and `casa` configs apply **both** an explicit allowlist (safe toolsets)
+  **and** a global `agent.disabled_toolsets` blocklist (`terminal`, `file`, `browser`,
+  `code_execution`, `delegation`, `computer_use`, `connections`, `catalog`, `kanban`,
+  `session_search`, `image_gen`, `video_gen`, `tts`, `vision`, `x_search`, `video`, `project`,
+  `desktop_ui`, `clarify`). The `cron` platform row exists because cron-fired turns resolve
+  toolsets for the `cron` platform; leaving it on the default would re-enable shell/file tools for
+  scheduled turns. `session_search` is blocked so one guest/casa/partner chat cannot recall another
+  chat's transcripts.
+- `partner` is a dedicated profile with its own `API_SERVER_KEY` (`HERMES_PARTNER_API_KEY`),
+  isolated memory/sessions and the same safe toolset as `guest`/`casa`.
 - `ProfileRouter` maps a profile name to its `HermesClient`; unknown profiles raise
   `UnknownProfileError` (unreachable through `parse_payload`, which already rejects them).
 
@@ -176,6 +197,10 @@ Profiles are isolated Hermes Agent profiles served by one multiplexed gateway:
   `HERMES_MODEL_ALIAS` defaults to `hermes-agent`, which matches the host profile's
   `API_SERVER_MODEL_NAME` (the "virtual model" alias) so Hermes runs each profile with the model
   configured in that profile's `config.yaml`.
+- Request context: the worker prepends a `[HarpyBot request context]` block to the user message
+  with `profile`, `telegram_user_id`, the resolved `workspace` path
+  (`/workspaces/<telegram_user_id>`) and, for `casa`, `shared_workspace` (`/workspaces/shared/casa`).
+  `HermesClient.chat(..., context=...)` supports the same prepending directly for API callers.
 - Response: `choices[0].message.content` (string or list of `text`/`output_text` parts), stripped;
   empty content, invalid JSON and non-200 raise `HermesError` with only a safe message and optional
   `status_code`.
@@ -190,18 +215,22 @@ Per SQS message (`MessageProcessor.handle_message`):
 2. Compute attempt: `max(SQS ApproximateReceiveCount, local_failures + 1)`; the local counter is a
    fallback for queues/fakes without the attribute and is cleared whenever the message is deleted.
 3. Touch `ACTIVITY_FILE_PATH` (best effort; reserved for a future idle watchdog).
-4. Start `ProcessingHeartbeat`: every `SQS_VISIBILITY_HEARTBEAT_SECONDS` (default 20 s) it calls
+4. Resolve and create the sender workspace: validate `telegram_user_id` (digits/alphanumeric
+   only, path traversal rejected), `mkdir -p /workspaces/<telegram_user_id>` (plus
+   `/workspaces/shared/casa` for `casa`) and build the workspace request-context block.
+5. Start `ProcessingHeartbeat`: every `SQS_VISIBILITY_HEARTBEAT_SECONDS` (default 20 s) it calls
    `sqs.change_message_visibility(VisibilityTimeout=SQS_PROCESSING_VISIBILITY_SECONDS)` (default
    360 s) and refreshes the worker heartbeat file. This is required because `harpy-iac`'s queue
    visibility timeout is 60 s, shorter than a Hermes turn.
-5. `TypingIndicator`: sends `sendChatAction(chat_id, "typing")` synchronously before calling
+6. `TypingIndicator`: sends `sendChatAction(chat_id, "typing")` synchronously before calling
    Hermes and refreshes every `TYPING_INTERVAL_SECONDS` (default 4 s) from a daemon thread until
    the Hermes call returns; typing errors are swallowed (best effort).
-6. `client.chat(text=..., session_id=..., session_key=...)`.
-7. `telegram.send_message(chat_id, reply)`.
-8. `sqs.delete_message(ReceiptHandle)` — delete failures are logged (`delete_failed`) but the
+7. `client.chat(text=..., session_id=..., session_key=...)` with the workspace context block
+   prepended to the user message.
+8. `telegram.send_message(chat_id, reply)`.
+9. `sqs.delete_message(ReceiptHandle)` — delete failures are logged (`delete_failed`) but the
    outcome stays `replied`; SQS may redeliver (at-least-once semantics, documented).
-9. Any exception in steps 6–7 → `_handle_failure`:
+10. Any exception in steps 4–8 → `_handle_failure`:
    - log `message_failed profile=… attempt=… max_attempts=… error_type=… status_code=…`;
    - if `attempt >= MAX_MESSAGE_ATTEMPTS` (default 3): send `ERROR_REPLY_TEXT` best effort, delete
      the message (even if the error reply fails), log `poison_pill`;
@@ -237,9 +266,9 @@ long Hermes turns, so a stale file means the worker is stuck.
 - Format: `%(asctime)s %(levelname)s %(name)s %(message)s` to stdout.
 - `httpx`, `httpcore`, `h11`, `urllib3`, `botocore`, `boto3`, `s3transfer` are pinned to WARNING so
   request URLs (the Telegram token is part of the URL path) and AWS request headers are never logged.
-- Never log: message text, `chat_id`, `from_id`, `message_id` (Telegram), tokens, API keys,
-  `str(exc)` or tracebacks. Allowed: profile name, attempt counts, SQS/HTTP status codes, exception
-  type names, outcome labels.
+- Never log: message text, `chat_id`, `from_id`, `message_id` (Telegram), workspace user ids,
+  tokens, API keys, `str(exc)` or tracebacks. Allowed: profile name, attempt counts, SQS/HTTP
+  status codes, exception type names, outcome labels.
 - `ConfigError`, `PayloadError`, `HermesError`, `TelegramError` and `SeedError` messages are built
   from variable names, reason codes and status codes only.
 
@@ -251,8 +280,11 @@ builds). The release workflow publishes it to `ghcr.io/leomachadop/harpy-bot-her
 `docker-compose.yml` pulls by `HARPY_VERSION`; `docker-compose.dev.yml` builds it locally. It adds:
 
 - `/opt/harpy/seed.py` — stdlib-only seeder (runs with `/opt/hermes/.venv/bin/python`);
-- `/opt/harpy/profiles/{default,admin,guest,casa}/{config.yaml,SOUL.md}`;
-- `/etc/cont-init.d/50-harpy-profiles` — s6 cont-init hook (`#!/command/with-contenv /bin/sh`).
+- `/opt/harpy/profiles/{default,admin,partner,guest,casa}/{config.yaml,SOUL.md}`;
+- `/etc/cont-init.d/50-harpy-profiles` — s6 cont-init hook (`#!/command/with-contenv /bin/sh`);
+- Docker CLI and Docker Compose plugin (`docker-cli` + `docker-compose` Debian packages) so the
+  `admin` profile can manage add-ons via `DOCKER_HOST=tcp://docker-proxy:2375` (the host socket is
+  never mounted into this container).
 
 The official entrypoint (`entrypoint-dispatch.sh` → s6 `/init` → `main-wrapper.sh`) is untouched.
 
@@ -274,18 +306,19 @@ instead of binding a second port) and authenticates with its own `API_SERVER_KEY
    `hermes-dashboard` container, which shares the volume with the gateway). Otherwise `seed.py`
    validates the container env and atomically rewrites
    `.env` (0600), `config.yaml` (0640) and `SOUL.md` (0640) for `default` and
-   `profiles/{admin,guest,casa}`, chowning created directories/files to `hermes:hermes`. It never
-   deletes or modifies anything else in `/opt/data` (`memories/`, `sessions/`, `state.db`,
+   `profiles/{admin,guest,casa,partner}`, chowning created directories/files to `hermes:hermes`. It
+   never deletes or modifies anything else in `/opt/data` (`memories/`, `sessions/`, `state.db`,
    `skills/`, `logs/` persist). A validation failure aborts the hook (container boot fails visibly).
-4. The gateway starts and serves the four profiles.
+4. The gateway starts and serves the five profiles (`default`, `admin`, `guest`, `casa`,
+   `partner`).
 
 Environment for the seed (compose → `hermes` container): `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`,
 `LLM_PROVIDER` (optional override), `LLM_MODEL`, `XAI_API_KEY` (optional), `XAI_BASE_URL`,
 `LLM_FALLBACK_MODEL`, legacy `OPENROUTER_API_KEY` / `LLM_BASE_URL`, `HERMES_DEFAULT_API_KEY`,
-`HERMES_ADMIN_API_KEY`, `HERMES_GUEST_API_KEY`, `HERMES_CASA_API_KEY`, optional
-`FIRECRAWL_API_KEY`, `TAVILY_API_KEY`. No variable named `API_SERVER_KEY` is passed in the
-container env, which avoids the stage2 duplicate-key warning; the values live in the generated
-`.env` files (Hermes loads `$HERMES_HOME/.env` with override).
+`HERMES_ADMIN_API_KEY`, `HERMES_GUEST_API_KEY`, `HERMES_CASA_API_KEY`,
+`HERMES_PARTNER_API_KEY`, optional `FIRECRAWL_API_KEY`, `TAVILY_API_KEY`. No variable named
+`API_SERVER_KEY` is passed in the container env, which avoids the stage2 duplicate-key warning;
+the values live in the generated `.env` files (Hermes loads `$HERMES_HOME/.env` with override).
 
 **Rendered files (per profile):**
 
@@ -304,8 +337,9 @@ container env, which avoids the stage2 duplicate-key warning; the values live in
   is empty/placeholder; `platforms.api_server.enabled: true`, `platform_toolsets`, optional
   `terminal` (admin: `backend: local`, `cwd: /opt/data`), optional `agent.disabled_toolsets` (safe
   profiles).
-- `SOUL.md`: admin persona with the shutdown-signal procedure; guest/casa safe-scope personas;
-  default host-profile notice.
+- `SOUL.md`: admin persona with the shutdown-signal procedure, workspace rules and admin-only
+  add-ons/Docker autonomy guardrails; partner/guest/casa safe-scope personas with workspace rules
+  and explicit no-add-ons/no-container-management restrictions; default host-profile notice.
 
 **Multi-provider routing (Hermes v1.0.7).** Native failover is configured at the config root with
 `fallback_providers:` (canonical in v1.0.7; the legacy single-dict `fallback_model` is merged by
@@ -323,8 +357,41 @@ set, `seed.py` selects `provider: openrouter` with `LLM_MODEL` / `LLM_BASE_URL`
 (`OPENROUTER_API_KEY` / `OPENROUTER_BASE_URL` in `.env`); `LLM_PROVIDER=deepseek|xai|openrouter`
 forces the primary explicitly. `LLM_MODEL` defaults to `deepseek-flash` for DeepSeek and is
 required for legacy OpenRouter. Verified against `nousresearch/hermes-agent:v1.0.7`: rendered
-configs for all four profiles pass `validate_config_structure` with no issues and
+configs for all five profiles pass `validate_config_structure` with no issues and
 `get_fallback_chain` returns the xAI entry when `XAI_API_KEY` is set (empty otherwise).
+
+**Admin add-ons zone and Docker socket proxy.**
+
+- `docker-proxy` (`tecnativa/docker-socket-proxy:v0.5.0`, container
+  `harpy-docker-proxy`) mounts `/var/run/docker.sock:/var/run/docker.sock:ro`, attaches only to
+  the internal `harpy_internal` network (`internal: true`) and **never publishes ports**. Its
+  environment enables `CONTAINERS=1`, `IMAGES=1`, `NETWORKS=1`, `POST=1`, `EXEC=1`, `INFO=1`,
+  `PING=1`, `VERSION=1`, `ALLOW_START=1`, `ALLOW_STOP=1`, `ALLOW_RESTARTS=1` and denies
+  `VOLUMES=0`, `SWARM=0`, `SECRETS=0`, `CONFIGS=0`, `SERVICES=0`, `TASKS=0`, `NODES=0`,
+  `SYSTEM=0`, `AUTH=0`, `BUILD=0`, `COMMIT=0`, `PLUGINS=0`. Core volumes such as
+  `harpy_hermes_data` are therefore unreachable through the proxy.
+- `hermes` depends on `docker-proxy`, sets `DOCKER_HOST=tcp://docker-proxy:2375`, joins
+  `default`, `harpy_internal` and the shared bridge network `harpy_addons` (pinned
+  `name: harpy_addons`), and bind-mounts `./workspaces:/workspaces` and `./addons:/addons` in
+  addition to `./state:/state`. `docker-proxy` is the only service besides `watchtower` that
+  mounts the host Docker socket (and it does so read-only).
+- `admin` `SOUL.md` instructs the agent to keep every new service under
+  `/addons/<service-name>/` (self-contained `docker-compose.yml` + configs), attach add-on
+  containers to `harpy_addons` so they can reach `harpy-hermes` by name, never stop/remove/modify
+  core containers (`harpy-hermes`, `harpy-hermes-dashboard`, `harpy-worker`, `harpy-caddy`,
+  `harpy-watchtower`, `harpy-docker-proxy`) or touch `harpy_hermes_data`, and summarize/confirm
+  before destructive or heavy/host-exposed actions. `partner`, `guest`, `casa` and `default` have
+  shell/file/code toolsets disabled and are explicitly forbidden from add-ons/container management.
+- Examples of add-on folders: `/addons/whatsapp-primary/`, `/addons/whatsapp-partner/`,
+  `/addons/whisper/`.
+
+**User workspaces.** `./workspaces:/workspaces` is mounted in both `hermes` and `worker`;
+`WORKSPACES_ROOT=/workspaces` (worker). The worker validates `telegram_user_id`
+(`^[A-Za-z0-9]{1,64}$`), creates `/workspaces/<telegram_user_id>/` (and
+`/workspaces/shared/casa/` for `casa`), and passes the resolved path(s) in the request context.
+All profile `SOUL.md` files instruct reading/writing strictly inside the sender's workspace (or
+`/workspaces/shared/casa/` for household files); only `admin` may access another user's folder
+when explicitly requested.
 
 **Healthcheck.** `curl -fsS http://127.0.0.1:8642/health` (no auth required); compose waits for
 `service_healthy` before starting the worker.
@@ -336,13 +403,14 @@ configs for all four profiles pass `validate_config_structure` with no issues an
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | yes | no | no |
 | `TELEGRAM_BOT_TOKEN` | yes | **no** (single Telegram poller/sender) | no |
 | `DEEPSEEK_API_KEY` / `XAI_API_KEY` / `OPENROUTER_API_KEY` | **no** | yes | no (env; the dashboard reads `/opt/data/.env` from the shared volume) |
-| `HERMES_*_API_KEY` | yes (all 4; uses 3) | yes (seed input only) | no |
+| `HERMES_*_API_KEY` | yes (all 5; uses 4) | yes (seed input only) | no |
 | `HERMES_DASHBOARD_BASIC_AUTH_USERNAME` / `_PASSWORD` / `_SECRET` | no | no | yes |
 
 `watchtower` only receives the optional GHCR credentials (`GHCR_USERNAME` / `GHCR_READ_TOKEN`,
 mapped to `REPO_USER` / `REPO_PASS`; empty `GHCR_READ_TOKEN` by default because the packages are
 public) and mounts `/var/run/docker.sock`; it never receives AWS, Telegram, provider LLM keys,
-Hermes or dashboard secrets.
+Hermes or dashboard secrets. `docker-proxy` receives no secrets: it mounts only
+`/var/run/docker.sock:ro` on the internal network with no published ports.
 
 `hermes:8642` and `hermes-dashboard:9119` are reachable only on the compose network (no host port).
 The single host port published by the stack is Caddy on `127.0.0.1:80` (see below).
@@ -452,8 +520,9 @@ release-main` (no cancel) serializes merges so tags and images cannot race.
   `!src/worker/`, `!src/worker/**`, with `src/worker/tests/` and caches excluded afterwards);
   `docker/hermes/.dockerignore` allowlists only `Dockerfile`, `50-harpy-profiles`, `seed.py`,
   `templates/`, `templates/**`. Both also keep an explicit denylist (`.env`, `.env.*`, `**/.env`,
-  `*.env`, `docker-config.json`, `state/`, `logs/`, `.git/`, `.venv/`, `__pycache__/`) so no
-  secrets, env files, local state or personal data can enter the public GHCR images. Dockerfiles
+  `*.env`, `docker-config.json`, `state/`, `logs/`, `workspaces/`, `addons/`, `.git/`, `.venv/`,
+  `__pycache__/`) so no secrets, env files, local state or personal data can enter the public GHCR
+  images. Dockerfiles
   copy only explicit runtime paths (`requirements.txt` + `src/worker`; `seed.py` + `templates/` +
   `50-harpy-profiles`).
 - `docker-compose.yml` pins the Hermes volume at the top level as
@@ -467,12 +536,14 @@ release-main` (no cancel) serializes merges so tags and images cannot race.
 `scripts/windows/run-harpy.ps1`, so `.\run-harpy.ps1` works out-of-the-box from the repository root
 and from the extracted release bundle; the inner script still works when invoked directly.
 Idempotent, re-runnable setup/update entry point: (1) verifies Docker and starts Docker Desktop when the daemon is down (waits
-`-DockerWaitSeconds`, default 300 s); (2) missing `.env` → copies `.env.example`, generates
-`HERMES_DASHBOARD_BASIC_AUTH_SECRET` (32 random bytes hex), lists required keys needing values and
-exits 0 without starting containers; existing `.env` → never overwrites values, appends only keys
-missing from `.env` that exist in `.env.example`, generates the dashboard secret when
-blank/placeholder, warns about other empty/placeholder required keys; (3) runs
-`docker compose pull` then `docker compose up -d --remove-orphans` (no build, no volume removal);
+`-DockerWaitSeconds`, default 300 s); creates missing host data directories `state/`,
+`workspaces/` and `addons/` without touching existing contents; (2) missing `.env` → copies
+`.env.example`, generates `HERMES_DASHBOARD_BASIC_AUTH_SECRET` (32 random bytes hex), lists required
+keys needing values (including `HERMES_PARTNER_API_KEY`) and exits 0 without starting containers;
+existing `.env` → never overwrites values, appends only keys missing from `.env` that exist in
+`.env.example`, generates the dashboard secret when blank/placeholder, warns about other
+empty/placeholder required keys; (3) runs `docker compose pull` then `docker compose up -d
+--remove-orphans` (no build, no volume removal);
 (4) unless `-SkipTasks`, registers/updates `HarpyBotAgent-Stack` (Startup/SYSTEM) and
 `HarpyBotAgent-ShutdownWatchdog` (Logon) through `register-tasks.ps1` (`-Force`, no duplicates;
 skipped with a warning when not elevated); (5) logs `docker compose ps` and the dashboard URL
@@ -501,9 +572,10 @@ still setting OpenRouter keep working while `DEEPSEEK_API_KEY` is empty/placehol
   temp directory, validates required runtime files
   (`docker-compose.yml`, `Caddyfile`, `.env.example`, `run-harpy.ps1`, `install.ps1`, `harpy.cmd`,
   `harpy.ps1`, `scripts/windows/run-harpy.ps1`, `scripts/windows/harpy-cli.ps1`), then copies
-  files into the install directory. `Test-ProtectedRelativePath` refuses `.env`, `state/**` and
-  `logs/**` from the archive, destination files are never deleted (so existing `.env`, `state/`,
-  `logs/` survive), `state/` is created if missing, `.harpy-version` records the installed tag,
+  files into the install directory. `Test-ProtectedRelativePath` refuses `.env`, `state/**`,
+  `logs/**`, `workspaces/**` and `addons/**` from the archive, destination files are never deleted
+  (so existing `.env`, `state/`, `logs/`, `workspaces/` and `addons/` survive), `state/`,
+  `workspaces/` and `addons/` are created if missing, `.harpy-version` records the installed tag,
   extracted scripts are unblocked (`Unblock-File`), and installer logs go to `logs\install.log`.
 - PATH registration: `Merge-PathValue` deduplicates the install directory case-insensitively
   (also collapsing duplicate entries) in the **User** PATH registry value
@@ -567,8 +639,8 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
 4. **Privacy:** never log message text, chat/user/message ids, tokens, API keys, exception strings
    or tracebacks; HTTP clients stay at WARNING.
 5. **Profile isolation:** unique `API_SERVER_KEY` per profile (≥16 chars), separate `.env` and
-   `config.yaml` per profile, safe profiles restricted on both `api_server` and `cron` platforms
-   plus the global `disabled_toolsets` blocklist.
+   `config.yaml` per profile, safe profiles (`partner`, `guest`, `casa`, `default`) restricted on
+   both `api_server` and `cron` platforms plus the global `disabled_toolsets` blocklist.
 6. **Admin is the only shutdown writer:** only the admin `SOUL.md` instructs writing
    `/state/shutdown.signal`, and only for an explicit owner request. The host watchdog reacts only
    to the signal file — no automatic shutdown actions — and must keep the stale-signal safeguard.
@@ -576,12 +648,14 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
    Hermes boot from templates); memory, sessions and `state.db` live in the `harpy_hermes_data`
    volume and must never be touched by seeding.
 8. **Sandbox boundary:** admin's terminal/file tools run inside the Hermes container as the
-   unprivileged `hermes` user; the only host-facing mount is `./state:/state`. The worker gets
-   `./state` only to refresh the best-effort `activity.heartbeat`.
+   unprivileged `hermes` user; host-facing mounts are `./state:/state`, `./workspaces:/workspaces`
+   and admin-only `./addons:/addons`. The worker gets `./state` (best-effort `activity.heartbeat`)
+   and `./workspaces` only. The Hermes container never mounts the host Docker socket; Docker CLI
+   access goes exclusively through the internal `docker-proxy` (`DOCKER_HOST=tcp://docker-proxy:2375`).
 9. **Line endings:** `.gitattributes` forces LF for text (including the extension-less
    `docker/hermes/50-harpy-profiles` hook) and CRLF for `*.ps1` and `*.cmd`.
-10. **No secrets in git:** `.env`, `.env.*` (except `.env.example`), `state/*` (except `.gitkeep`)
-    and `logs/` are ignored.
+10. **No secrets in git:** `.env`, `.env.*` (except `.env.example`), `state/*` (except `.gitkeep`),
+    `workspaces/*` (except `.gitkeep`), `addons/*` (except `.gitkeep`) and `logs/` are ignored.
 11. **Caddy is localhost-only:** the `caddy` service must publish only `127.0.0.1:80:80` (never
     `0.0.0.0`, never a bare `80:80`); `LOCAL_DASHBOARD_HOST` defaults to `harpy.localhost`; the
     `Caddyfile` routes only `http://{$LOCAL_DASHBOARD_HOST:harpy.localhost}` to
@@ -625,8 +699,8 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     `.env`/`state`, then `run-harpy.ps1`), `restart [service]` (`up -d --force-recreate`, no
     volume/env/state changes), `stop` (`compose stop`, no volume removal), `status` (compose ps +
     dashboard URL) and `logs [service]`. `test_windows_setup.py` guards invariants 15–18.
-19. **Multi-provider routing:** every Hermes profile (default, admin, guest, casa) must render
-    DeepSeek as the primary (`provider: deepseek`, default model `deepseek-flash`,
+19. **Multi-provider routing:** every Hermes profile (default, admin, guest, casa, partner) must
+    render DeepSeek as the primary (`provider: deepseek`, default model `deepseek-flash`,
     `DEEPSEEK_BASE_URL`/`https://api.deepseek.com/v1`, `DEEPSEEK_API_KEY`) and, when a non-placeholder
     `XAI_API_KEY` is set, an automatic fallback via Hermes v1.0.7's native `fallback_providers`
     entry (`provider: xai`, model `LLM_FALLBACK_MODEL` default `grok-4.7`, `XAI_BASE_URL` /
@@ -636,6 +710,31 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     with `LLM_PROVIDER=openrouter`), and provider credentials must never be passed to the worker.
     `docker/hermes/seed.py` validates before writing and never echoes secret values;
     `test_hermes_seed.py` and `test_release_config.py` guard these contracts.
+20. **Dedicated partner profile:** `partner` exists alongside `admin`, `guest` and `casa` with its
+    own `HERMES_PARTNER_API_KEY`, isolated memory/sessions, safe toolset and templates under
+    `docker/hermes/templates/partner/`; the worker routes `/p/partner/`, validates
+    `HERMES_PARTNER_API_KEY`, and `seed.py` seeds it with the same DeepSeek + Grok fallback chain.
+    No personal names are used for profile identifiers, env vars or docs examples.
+21. **Per-user workspaces:** `./workspaces:/workspaces` is mounted in `hermes` and `worker`;
+    `telegram_user_id` is derived from `from_id` (or provided explicitly) and strictly validated
+    as digits/alphanumeric only (`^[A-Za-z0-9]{1,64}$`) before path use; the worker creates
+    `/workspaces/<telegram_user_id>/` (plus `/workspaces/shared/casa/` for `casa`) and forwards the
+    resolved paths in the Hermes request context; profile `SOUL.md` prompts require reads/writes
+    only inside the sender's workspace (or shared casa folder), with admin allowed across users
+    only on explicit request; `install.ps1` and `run-harpy.ps1` preserve `workspaces/` on updates.
+22. **Admin-only add-ons and Docker proxy:** only `admin` has shell/file/code tools and add-ons
+    autonomy; `partner`, `casa`, `guest` and `default` forbid `/addons` and Docker/container
+    management and disable those toolsets. `docker-proxy` (`tecnativa/docker-socket-proxy:v0.5.0`)
+    mounts `/var/run/docker.sock:ro`, joins only the internal `harpy_internal` network, publishes
+    no host ports, enables only the endpoints needed for auxiliary containers/images/networks
+    (`CONTAINERS`, `IMAGES`, `NETWORKS`, `POST`, `EXEC`, `INFO`, `PING`, start/stop/restarts) and
+    keeps `VOLUMES=0` and `SWARM=0` so `harpy_hermes_data` cannot be deleted. `hermes` reaches it
+    via `DOCKER_HOST=tcp://docker-proxy:2375`, joins `harpy_addons` (`name: harpy_addons`, bridge)
+    and mounts `./addons:/addons`; admin guardrails require self-contained
+    `/addons/<service-name>/` projects on `harpy_addons`, prohibit modifying core containers
+    (`harpy-hermes`, `harpy-hermes-dashboard`, `harpy-worker`, `harpy-caddy`, `harpy-watchtower`,
+    `harpy-docker-proxy`) or `harpy_hermes_data`, and require confirmation before destructive or
+    heavy/host-exposed actions. `install.ps1` and `run-harpy.ps1` preserve `addons/` on updates.
 
 ## Testing
 
@@ -646,7 +745,12 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
 - Coverage highlights:
   - `test_config.py` — defaults, overrides, bounds, secret-safe error messages.
   - `test_payload.py` — every validation branch and reason code.
-  - `test_profiles.py` — profile URLs, session/memory keys, casa shared memory, router.
+  - `test_profiles.py` — profile URLs, session/memory keys, casa shared memory, partner isolation,
+    router.
+  - `test_workspaces.py` — telegram_user_id validation/path-traversal rejection, workspace and
+    shared casa directory creation, request-context formatting.
+  - `test_partner_addons_config.py` — partner env wiring, compose mounts/networks, internal-only
+    least-privilege docker-proxy, Dockerfile Docker CLI/Compose install, host-dir preservation.
   - `test_telegram.py` — UTF-16 splitting (newlines, spaces, hard cut, emoji), pacing, 429
     `retry_after`, error safety, token never logged.
   - `test_hermes.py` — request shape, headers, URL prefix, error mapping, response extraction.
@@ -658,9 +762,10 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   - `test_healthcheck.py` — fresh/stale/missing heartbeat and env handling.
   - `test_hermes_seed.py` — DeepSeek primary + xAI Grok `fallback_providers` rendering for all
     profiles, DeepSeek-only mode when `XAI_API_KEY` is empty/placeholder, custom model/base URL
-    overrides, legacy OpenRouter compatibility and `LLM_PROVIDER` override, per-profile keys,
-    toolset policies, env modes (POSIX), declarative re-seed preserving memory/state,
-    validation-before-write, CLI error output.
+    overrides, legacy OpenRouter compatibility and `LLM_PROVIDER` override, per-profile keys
+    (including isolated `partner`), toolset policies, workspace/add-ons prompt isolation, env
+    modes (POSIX), declarative re-seed preserving memory/state, validation-before-write, CLI error
+    output.
   - `test_local_proxy_config.py` — Caddyfile route, pinned Caddy image bound to `127.0.0.1:80:80`
     only, dashboard internal-only with basic-auth env vars, `.env.example` dashboard settings,
     seed-hook skip flag/LF endings.
@@ -677,11 +782,12 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     Dockerfile COPY/ENV hygiene, pinned Python 3.15 base image / workflow versions / dependency
     ranges, `run-harpy.ps1` feature checks and root wrapper parameter forwarding, PowerShell syntax
     validation for all scripts, installer static contract (GitHub release download, PATH
-    deduplication/User scope/`WM_SETTINGCHANGE`, protected `.env`/`state`/`logs`), installer
-    behavioral tests with a fake release zip (`.env`/`state` preservation, malicious archive
-    entries ignored, idempotent re-runs, `run-harpy.ps1` invocation/exit code propagation), `harpy`
-    shim/CLI behavior for `start`/`update`/`status`/`logs`/`help` with a fake Docker CLI, and
-    `run-harpy.ps1` first-run/re-run tests with a fake Docker CLI.
+    deduplication/User scope/`WM_SETTINGCHANGE`, protected `.env`/`state`/`logs`/`workspaces`/
+    `addons`), installer behavioral tests with a fake release zip (`.env`/`state`/`workspaces`/
+    `addons` preservation, malicious archive entries ignored, idempotent re-runs,
+    `run-harpy.ps1` invocation/exit code propagation), `harpy` shim/CLI behavior for
+    `start`/`update`/`status`/`logs`/`help` with a fake Docker CLI, and `run-harpy.ps1`
+    first-run/re-run tests with a fake Docker CLI.
 - Run locally: `python -m venv .venv && .venv\Scripts\python -m pip install -r requirements-dev.txt && .venv\Scripts\python -m pytest`.
   Code stays compatible with Python 3.11+ for local runs; CI and the worker image use 3.15.
 
@@ -703,9 +809,9 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   locally; default `%USERPROFILE%\harpy-bot` (override `-InstallDir`, auto-detect existing install
   on PATH); downloads/latest or `-Version vX.Y.Z` GitHub Release `harpy-bot-windows-vX.Y.Z.zip`
   (or local `-ZipPath`), copies runtime files without overwriting `.env` or touching `state/`/
-  `logs/`, writes `.harpy-version`, registers install dir in User PATH idempotently and broadcasts
-  `WM_SETTINGCHANGE`, then runs `run-harpy.ps1` (skip `-SkipRun`, forward `-SkipTasks`); logs to
-  `logs\install.log`.
+  `logs/`/`workspaces/`/`addons/`, writes `.harpy-version`, registers install dir in User PATH
+  idempotently and broadcasts `WM_SETTINGCHANGE`, then runs `run-harpy.ps1` (skip `-SkipRun`,
+  forward `-SkipTasks`); logs to `logs\install.log`.
 - **`harpy.cmd` / `harpy.ps1` + `scripts/windows/harpy-cli.ps1`** — global `harpy` command from any
   working directory: `harpy` / `harpy start [args]` runs `run-harpy.ps1`; `harpy update
   [-Version vX.Y.Z] [-SkipTasks]` updates the Windows bundle in place preserving `.env`/`state`
@@ -713,10 +819,11 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   up -d --force-recreate` (optionally scoped to a service); `harpy stop` stops them with `docker
   compose stop` without removing volumes; `harpy status` shows `docker compose ps`, installed
   release and dashboard URL; `harpy logs [service]` tails container logs; `harpy help`.
-- **`run-harpy.ps1`** (root wrapper and `scripts/windows/run-harpy.ps1`) — idempotent all-in-one runner: Docker Desktop check/start/wait; `.env`
+- **`run-harpy.ps1`** (root wrapper and `scripts/windows/run-harpy.ps1`) — idempotent all-in-one runner: Docker Desktop check/start/wait; creates missing host data directories `state/`, `workspaces/`, `addons/` without touching existing contents; `.env`
   create-or-merge (never overwrites values, appends new template keys such as `DEEPSEEK_API_KEY`,
-  `DEEPSEEK_BASE_URL`, `XAI_API_KEY`, `XAI_BASE_URL`, `LLM_FALLBACK_MODEL`, auto-generates
-  `HERMES_DASHBOARD_BASIC_AUTH_SECRET`, warns on placeholder required keys); `docker compose pull`
+  `DEEPSEEK_BASE_URL`, `XAI_API_KEY`, `XAI_BASE_URL`, `LLM_FALLBACK_MODEL`,
+  `HERMES_PARTNER_API_KEY`, auto-generates `HERMES_DASHBOARD_BASIC_AUTH_SECRET`, warns on
+  placeholder required keys); `docker compose pull`
   + `up -d --remove-orphans`; Task Scheduler register/update via `register-tasks.ps1` unless
   `-SkipTasks`; status table + dashboard URL; logs to `logs\run-harpy.log`.
 - **`shutdown-watchdog.ps1`** — polls `-StateDir` (default `<repo>\state`) every `-PollSeconds`
@@ -796,15 +903,16 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   with `GHCR_READ_TOKEN=` empty. For private packages set `GHCR_USERNAME` / `GHCR_READ_TOKEN`
   (classic PAT with only `read:packages`) or mount a Docker `config.json` at `/config.json`.
 - **Backups:** `harpy_hermes_data` holds memories, sessions, `state.db`, skills and profile config;
-  `.env` (and host `state/`, `logs/`) live on the Windows host. Back up the volume with:
+  `.env` and host `state/`, `logs/`, `workspaces/` and `addons/` live on the Windows host. Back up
+  the volume with:
 
   ```powershell
   docker run --rm -v harpy_hermes_data:/data -v ${PWD}:/backup alpine tar czf /backup/harpy-data.tgz -C /data .
   ```
 
-  Keep a copy of `.env` alongside the archive. Restore by extracting the archive into a fresh
-  `harpy_hermes_data` volume before starting the stack (managed profile files are re-seeded at
-  boot).
+  Keep a copy of `.env`, `workspaces/` and `addons/` alongside the archive. Restore by extracting
+  the archive into a fresh `harpy_hermes_data` volume before starting the stack (managed profile
+  files are re-seeded at boot).
 
 ## Operations quick reference
 
@@ -826,9 +934,10 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build   #
 docker compose ps                                 # health status
 docker compose logs -f worker                     # worker logs
 docker compose logs -f hermes                     # gateway + seed hook logs
+docker compose logs -f docker-proxy               # add-ons Docker socket proxy logs
 docker compose logs -f caddy hermes-dashboard     # reverse proxy + dashboard logs
 docker compose logs -f watchtower                 # auto-updater logs
-docker compose up -d --force-recreate hermes worker            # after rotating HERMES_*_API_KEY
+docker compose up -d --force-recreate hermes worker            # after rotating HERMES_*_API_KEY (all 5 keys)
 docker compose up -d --force-recreate hermes-dashboard caddy   # after changing LOCAL_DASHBOARD_HOST / dashboard credentials
 docker compose up -d --force-recreate caddy                    # after editing Caddyfile
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\rollback.ps1 -Version 1.0.0
@@ -836,9 +945,11 @@ docker compose down                               # stop, keep volume (memory/se
 docker compose down -v                            # stop, erase harpy_hermes_data and caddy volumes
 docker exec harpy-hermes curl -sS http://127.0.0.1:8642/health
 docker exec harpy-hermes curl -sS -H "Authorization: Bearer <key>" http://127.0.0.1:8642/p/guest/v1/toolsets
+docker exec harpy-hermes docker compose version   # admin add-ons CLI (DOCKER_HOST=docker-proxy)
 curl.exe -I http://harpy.localhost                # dashboard via Caddy (expect 302 -> /login)
 docker port harpy-caddy                           # must be 80/tcp -> 127.0.0.1:80
 docker port harpy-hermes-dashboard                # must be empty (no host port)
+docker port harpy-docker-proxy                    # must be empty (internal network only)
 ```
 
 ## Conventions

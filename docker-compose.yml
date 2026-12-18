@@ -14,10 +14,15 @@ name: harpy-bot-agent
 #   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 #
 # One Hermes Agent container (nousresearch/hermes-agent derived image) hosts
-# the default profile plus the isolated admin, guest and casa profiles. Only
-# the worker container talks to SQS and Telegram; Hermes is reachable only on
-# the internal compose network and every /p/<profile>/ route requires that
+# the default profile plus the isolated admin, guest, casa and partner profiles.
+# Only the worker container talks to SQS and Telegram; Hermes is reachable only
+# on the internal compose network and every /p/<profile>/ route requires that
 # profile's own API_SERVER_KEY.
+#
+# Host mounts: ./state (admin shutdown signal), ./workspaces (per-user files
+# under /workspaces/<telegram_user_id>) and ./addons (admin-only auxiliary
+# Docker services managed through docker-proxy, never through the host socket
+# directly).
 #
 # The only host port published by the stack is Caddy on 127.0.0.1:80, a
 # local-only reverse proxy for the Hermes Dashboard at
@@ -33,6 +38,9 @@ services:
       # Watchtower runs in label-only mode: only labeled HarpyBot services update.
       com.centurylinklabs.watchtower.enable: "true"
     command: ["gateway", "run"]
+    depends_on:
+      docker-proxy:
+        condition: service_started
     environment:
       # Primary LLM provider: DeepSeek (https://api.deepseek.com/v1, default model deepseek-flash).
       # Legacy OpenRouter installs keep working: when DEEPSEEK_API_KEY is absent/placeholder,
@@ -52,13 +60,24 @@ services:
       HERMES_ADMIN_API_KEY: ${HERMES_ADMIN_API_KEY:?set HERMES_ADMIN_API_KEY in .env}
       HERMES_GUEST_API_KEY: ${HERMES_GUEST_API_KEY:?set HERMES_GUEST_API_KEY in .env}
       HERMES_CASA_API_KEY: ${HERMES_CASA_API_KEY:?set HERMES_CASA_API_KEY in .env}
+      HERMES_PARTNER_API_KEY: ${HERMES_PARTNER_API_KEY:?set HERMES_PARTNER_API_KEY in .env}
+      # Docker CLI/Compose in the image talks only to the restricted socket proxy.
+      DOCKER_HOST: tcp://docker-proxy:2375
       FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY:-}
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
     volumes:
       # Hermes config, memory, sessions and state.db (WAL-safe native volume)
       - hermes_data:/opt/data
-      # Only host-facing capability: admin writes shutdown.signal here
+      # Admin-only shutdown signal watched by the host watchdog
       - ./state:/state
+      # Per-user persistent workspaces and shared household files
+      - ./workspaces:/workspaces
+      # Admin-only self-contained auxiliary Docker services
+      - ./addons:/addons
+    networks:
+      - default
+      - harpy_internal
+      - harpy_addons
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8642/health"]
       interval: 15s
@@ -67,6 +86,47 @@ services:
       start_period: 90s
     mem_limit: 4g
     stop_grace_period: 30s
+
+  docker-proxy:
+    # Read-only Docker socket proxy for the admin-only add-ons zone. Only the
+    # endpoints needed to manage auxiliary containers/images/networks are
+    # enabled; volume and swarm APIs stay blocked (VOLUMES=0, SWARM=0) so core
+    # volumes such as harpy_hermes_data cannot be deleted. Internal network
+    # only: never publish a host port for this service.
+    image: tecnativa/docker-socket-proxy:v0.5.0
+    container_name: harpy-docker-proxy
+    restart: unless-stopped
+    environment:
+      CONTAINERS: "1"
+      IMAGES: "1"
+      NETWORKS: "1"
+      POST: "1"
+      EXEC: "1"
+      INFO: "1"
+      PING: "1"
+      VERSION: "1"
+      # Required by docker-socket-proxy v0.5+ to start/stop/restart containers.
+      ALLOW_START: "1"
+      ALLOW_STOP: "1"
+      ALLOW_RESTARTS: "1"
+      # Hard-denied endpoints (defense in depth against volume/data deletion).
+      VOLUMES: "0"
+      SWARM: "0"
+      SECRETS: "0"
+      CONFIGS: "0"
+      SERVICES: "0"
+      TASKS: "0"
+      NODES: "0"
+      SYSTEM: "0"
+      AUTH: "0"
+      BUILD: "0"
+      COMMIT: "0"
+      PLUGINS: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - harpy_internal
+    mem_limit: 64m
 
   hermes-dashboard:
     image: ghcr.io/leomachadop/harpy-bot-hermes:${HARPY_VERSION:-latest}
@@ -142,6 +202,7 @@ services:
       HERMES_ADMIN_API_KEY: ${HERMES_ADMIN_API_KEY:?set HERMES_ADMIN_API_KEY in .env}
       HERMES_GUEST_API_KEY: ${HERMES_GUEST_API_KEY:?set HERMES_GUEST_API_KEY in .env}
       HERMES_CASA_API_KEY: ${HERMES_CASA_API_KEY:?set HERMES_CASA_API_KEY in .env}
+      HERMES_PARTNER_API_KEY: ${HERMES_PARTNER_API_KEY:?set HERMES_PARTNER_API_KEY in .env}
       HERMES_MODEL_ALIAS: ${HERMES_MODEL_ALIAS:-hermes-agent}
       SQS_WAIT_TIME_SECONDS: ${SQS_WAIT_TIME_SECONDS:-20}
       SQS_MAX_MESSAGES: ${SQS_MAX_MESSAGES:-1}
@@ -162,9 +223,11 @@ services:
       ERROR_REPLY_TEXT: ${ERROR_REPLY_TEXT:-Sorry, I could not process your message right now. Please try again in a few minutes.}
       # Activity marker for a future host idle watchdog (unused today)
       ACTIVITY_FILE_PATH: /state/activity.heartbeat
+      WORKSPACES_ROOT: /workspaces
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - ./state:/state
+      - ./workspaces:/workspaces
     healthcheck:
       test: ["CMD", "python", "-m", "worker.healthcheck"]
       interval: 30s
@@ -210,3 +273,15 @@ volumes:
     name: harpy_caddy_data
   caddy_config:
     name: harpy_caddy_config
+
+networks:
+  # Internal-only control network shared by hermes and docker-proxy, with no
+  # host or outbound route.
+  harpy_internal:
+    name: harpy_internal
+    internal: true
+  # Shared bridge network for admin-managed add-on containers so they can
+  # reach harpy-hermes by container name.
+  harpy_addons:
+    name: harpy_addons
+    driver: bridge

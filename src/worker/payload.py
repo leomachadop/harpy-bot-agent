@@ -10,8 +10,10 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from worker.workspaces import WorkspaceError, validate_telegram_user_id
+
 PAYLOAD_VERSION = 1
-PROFILES: tuple[str, ...] = ("admin", "guest", "casa")
+PROFILES: tuple[str, ...] = ("admin", "guest", "casa", "partner")
 CHAT_TYPES: tuple[str, ...] = ("private", "group", "supergroup")
 
 
@@ -34,6 +36,11 @@ class IncomingMessage:
     message_id: int
     text: str
     raw_update: dict[str, Any]
+    telegram_user_id: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.telegram_user_id:
+            object.__setattr__(self, "telegram_user_id", str(self.from_id))
 
 
 def parse_payload(body: str | bytes | None) -> IncomingMessage:
@@ -68,6 +75,14 @@ def parse_payload(body: str | bytes | None) -> IncomingMessage:
     from_id = _require_int(data.get("from_id"), "invalid_from_id")
     message_id = _require_int(data.get("message_id"), "invalid_message_id")
 
+    raw_telegram_user_id = data.get("telegram_user_id")
+    if raw_telegram_user_id is None:
+        raw_telegram_user_id = from_id
+    try:
+        telegram_user_id = validate_telegram_user_id(raw_telegram_user_id)
+    except WorkspaceError:
+        raise PayloadError("invalid_telegram_user_id") from None
+
     text = data.get("text")
     if not isinstance(text, str) or not text.strip():
         raise PayloadError("invalid_text")
@@ -84,6 +99,7 @@ def parse_payload(body: str | bytes | None) -> IncomingMessage:
         message_id=message_id,
         text=text,
         raw_update=raw_update,
+        telegram_user_id=telegram_user_id,
     )
 
 

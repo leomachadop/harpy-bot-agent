@@ -16,6 +16,7 @@ BASE_ENV: dict[str, str] = {
     "HERMES_ADMIN_API_KEY": "admin-key-0123456789abcdef",
     "HERMES_GUEST_API_KEY": "guest-key-0123456789abcdef",
     "HERMES_CASA_API_KEY": "casa-key-0123456789abcdef",
+    "HERMES_PARTNER_API_KEY": "partner-key-0123456789abcdef",
 }
 
 ERROR_REPLY_TEXT = "friendly error reply"
@@ -31,6 +32,7 @@ def settings(tmp_path) -> Settings:
             "SQS_VISIBILITY_HEARTBEAT_SECONDS": "0",
             "WORKER_HEARTBEAT_PATH": str(tmp_path / "worker.heartbeat"),
             "ACTIVITY_FILE_PATH": str(tmp_path / "activity.heartbeat"),
+            "WORKSPACES_ROOT": str(tmp_path / "workspaces"),
             "ERROR_REPLY_TEXT": ERROR_REPLY_TEXT,
         }
     )

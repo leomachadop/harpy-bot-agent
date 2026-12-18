@@ -1,8 +1,10 @@
 # HarpyBot admin profile: full Hermes agent capabilities.
 #
 # The terminal and file tools run inside the Hermes container (as the
-# unprivileged `hermes` user), not on the Windows host. The only host-facing
-# capability is the mounted /state directory used for the shutdown signal.
+# unprivileged `hermes` user), not on the Windows host. Host-facing mounts are
+# /state (shutdown signal), /workspaces (per-user files) and /addons
+# (admin-managed auxiliary Docker services reachable through the restricted
+# docker-proxy).
 _config_version: 59
 
 model:

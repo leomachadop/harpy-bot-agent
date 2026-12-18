@@ -2,9 +2,9 @@
 
 HarpyBot is a personal Telegram AI assistant that runs on your Windows 11 PC. Messages sent to
 `@harpy_leo_bot` wake the local Docker stack, which routes each chat to an isolated profile
-(`admin`, `guest` or `casa`), answers with **DeepSeek** (and automatically falls back to **xAI Grok**
-when configured) and replies in Telegram. Everything runs locally: memory and sessions persist
-across updates, and the containers update themselves automatically.
+(`admin`, `guest`, `casa` or `partner`), answers with **DeepSeek** (and automatically falls back to
+**xAI Grok** when configured) and replies in Telegram. Everything runs locally: memory, sessions and
+per-user files persist across updates, and the containers update themselves automatically.
 
 ## Quick Start (Windows)
 
@@ -22,7 +22,8 @@ irm https://raw.githubusercontent.com/leomachadop/harpy-bot-agent/main/install.p
 
 It downloads the latest GitHub Release (`harpy-bot-windows-vX.Y.Z.zip`) into
 `%USERPROFILE%\harpy-bot`, adds the `harpy` command to your User `PATH` and runs the setup. Safe to
-re-run any time: your `.env`, `state/` and Docker data are never overwritten.
+re-run any time: your `.env`, `state/`, `logs/`, `workspaces/`, `addons/` and Docker data are never
+overwritten or deleted.
 
 Prefer a manual install? Download `harpy-bot-windows-vX.Y.Z.zip` from GitHub Releases, extract it,
 then run `.\install.ps1` (or `.\run-harpy.ps1` directly). To pin a version or use a local zip:
@@ -45,7 +46,7 @@ set:
 | `TELEGRAM_BOT_TOKEN` | Bot token from BotFather (`@harpy_leo_bot`) |
 | `DEEPSEEK_API_KEY` | DeepSeek API key (primary model, default `deepseek-flash`) |
 | `XAI_API_KEY` | Optional xAI API key for automatic Grok fallback (`grok-4.7`); leave empty for DeepSeek only |
-| `HERMES_DEFAULT_API_KEY`, `HERMES_ADMIN_API_KEY`, `HERMES_GUEST_API_KEY`, `HERMES_CASA_API_KEY` | Four independent random secrets, 16+ characters each (e.g. run `[guid]::NewGuid().ToString('N')` four times) |
+| `HERMES_DEFAULT_API_KEY`, `HERMES_ADMIN_API_KEY`, `HERMES_GUEST_API_KEY`, `HERMES_CASA_API_KEY`, `HERMES_PARTNER_API_KEY` | Five independent random secrets, 16+ characters each (e.g. run `[guid]::NewGuid().ToString('N')` five times) |
 | `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD` | Password for the local dashboard at `http://harpy.localhost` |
 | `HERMES_DASHBOARD_BASIC_AUTH_SECRET` | Auto-generated on first run; signs dashboard sessions |
 
@@ -84,12 +85,37 @@ from the repo/bundle folder or use `docker compose` directly.
 
 | Profile | Where it's used | What it can do |
 |---|---|---|
-| `admin` | your private chat | Full agent: shell/file tools inside the container, web, memory, todos, schedules — and can request PC shutdown when you ask explicitly |
+| `admin` | your private chat | Full agent: shell/file tools inside the container, web, memory, todos, schedules, per-user workspaces and the admin add-ons zone — and can request PC shutdown when you ask explicitly |
+| `partner` | private chat for the household partner | Safe tools only: web, memory, todos, skills and reminders, with isolated sessions, memory and API key |
 | `guest` | private chats for guests | Safe tools only: web, memory, todos, skills and reminders |
 | `casa` | group / supergroup chats | Same safe tools as `guest`, with one shared household memory |
 
-Each profile keeps its own sessions and credentials; `admin` has no access to another profile's
-transcript. The internal `default` profile only serves the API listener.
+Each profile keeps its own sessions and credentials; profiles never see another profile's
+transcript or memory. The internal `default` profile only serves the API listener.
+
+### User workspaces and admin add-ons
+
+- **Per-user files (`workspaces/`):** every Telegram sender gets a persistent folder under
+  `%USERPROFILE%\harpy-bot\workspaces` (in the install directory). The worker validates the sender
+  ID and creates `workspaces\<telegram_user_id>\`, passing that resolved path to Hermes in the
+  request context; the `casa` profile also gets a shared household folder at
+  `workspaces\shared\casa`. Profiles are instructed to read and write only inside the sender's
+  workspace (and `/workspaces/shared/casa/` for shared household files); only `admin` may access
+  another user's folder when explicitly asked.
+- **Admin add-ons zone (`addons/`):** the `admin` profile can create, configure and run auxiliary
+  Docker services through natural language in Telegram — for example WhatsApp bridges, Whisper
+  transcription or custom MCP servers. Each service lives in its own self-contained folder under
+  `%USERPROFILE%\harpy-bot\addons\<service-name>\` (for example `addons\whatsapp-primary\`,
+  `addons\whatsapp-partner\` or `addons\whisper\`) with its own `docker-compose.yml` and configs,
+  and attaches to the shared `harpy_addons` network so it can reach `harpy-hermes` by container name.
+- **Docker safety:** the Hermes container never mounts the host Docker socket. It reaches Docker
+  only through `docker-proxy` (`tecnativa/docker-socket-proxy`, internal network, no host port,
+  socket mounted read-only, volume and swarm APIs disabled) via `DOCKER_HOST=tcp://docker-proxy:2375`.
+  The `admin` prompt forbids touching core containers (`harpy-hermes`, `harpy-hermes-dashboard`,
+  `harpy-worker`, `harpy-caddy`, `harpy-watchtower`, `harpy-docker-proxy`) or the
+  `harpy_hermes_data` volume, and asks for confirmation before destructive actions or heavy/exposed
+  containers. `partner`, `casa`, `guest` and `default` have no shell/file tools and are explicitly
+  forbidden from the add-ons zone and container-management commands.
 
 ### DeepSeek + Grok fallback
 
@@ -118,16 +144,16 @@ are preserved, and you can force OpenRouter with `LLM_PROVIDER=openrouter`.
   published. `harpy update` refreshes the Windows-side scripts, compose file and CLI.
 - **Your data stays safe:** conversations, memories, skills and profile state live in the Docker
   named volume `harpy_hermes_data`, not inside the containers. Updates and re-runs never delete it,
-  and your `.env`, `state/` (shutdown signal) and `logs/` are preserved as well. Avoid
-  `docker compose down -v` unless you want to erase everything.
+  and your `.env`, `state/` (shutdown signal), `logs/`, `workspaces/` and `addons/` are preserved as
+  well. Avoid `docker compose down -v` unless you want to erase everything.
 - **Backup in one line:**
 
   ```powershell
   docker run --rm -v harpy_hermes_data:/data -v ${PWD}:/backup alpine tar czf /backup/harpy-data.tgz -C /data .
   ```
 
-  This writes `harpy-data.tgz` in the current folder. Keep a copy of `.env` too, since it lives on
-  the host rather than in the volume.
+  This writes `harpy-data.tgz` in the current folder. Keep a copy of `.env` and of the host
+  `workspaces\` and `addons\` folders too, since they live on the host rather than in the volume.
 
 ## Troubleshooting & Advanced
 
@@ -147,6 +173,9 @@ are preserved, and you can force OpenRouter with `LLM_PROVIDER=openrouter`.
   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\rollback.ps1 -Version <previous>`.
 - **Messages not answered** — `harpy logs worker`; check SQS credentials/queue URL and that the
   Telegram webhook is registered in `harpy-iac`.
+- **Add-on container issues** — check `harpy logs hermes` and `harpy logs docker-proxy`; the
+  `admin` profile manages add-ons under `/addons/<service-name>/` on the `harpy_addons` network and
+  cannot touch core HarpyBot containers or volumes.
 
 </details>
 

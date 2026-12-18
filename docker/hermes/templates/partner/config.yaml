@@ -1,0 +1,43 @@
+# HarpyBot partner profile: restricted safe toolset with isolated memory/sessions.
+#
+# Allowed toolsets: web search/extract, persistent memory, todo list, skills
+# and Hermes-side cron/reminders. No terminal, file, browser automation, code
+# execution, delegation or host access. This profile is isolated from admin,
+# guest and casa: its own API key, memory scope and session transcripts.
+_config_version: 59
+
+model:
+  provider: __LLM_PROVIDER__
+  default: __LLM_MODEL__
+  base_url: __LLM_BASE_URL__
+
+__FALLBACK_BLOCK__
+platforms:
+  api_server:
+    enabled: true
+
+platform_toolsets:
+  api_server: [web, memory, todo, skills, cronjob]
+  cron: [web, memory, todo, skills, cronjob]
+
+agent:
+  disabled_toolsets:
+    - terminal
+    - file
+    - browser
+    - code_execution
+    - delegation
+    - computer_use
+    - connections
+    - catalog
+    - kanban
+    - session_search
+    - image_gen
+    - video_gen
+    - tts
+    - vision
+    - x_search
+    - video
+    - project
+    - desktop_ui
+    - clarify

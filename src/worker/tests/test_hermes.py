@@ -64,6 +64,25 @@ def test_chat_posts_openai_payload_with_session_headers():
     }
 
 
+def test_chat_prepends_optional_context_block():
+    client, recorded = _make_client(lambda _r: _completion("Hello"))
+
+    client.chat(
+        text="Oi",
+        session_id="s",
+        session_key="k",
+        context="[HarpyBot request context]\nworkspace: /workspaces/123",
+    )
+
+    body = json.loads(recorded[0].content)
+    assert body["messages"] == [
+        {
+            "role": "user",
+            "content": "[HarpyBot request context]\nworkspace: /workspaces/123\n\nOi",
+        }
+    ]
+
+
 def test_chat_uses_trailing_slash_base_and_custom_alias():
     recorded: list[httpx.Request] = []
 

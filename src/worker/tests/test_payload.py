@@ -29,6 +29,31 @@ def test_parses_valid_v1_payload():
     assert message.message_id == 7
     assert message.text == "olá casa"
     assert message.raw_update == {"update_id": 1}
+    assert message.telegram_user_id == "42"
+
+
+def test_parses_partner_profile_and_explicit_telegram_user_id():
+    message = parse_payload(
+        json.dumps(make_payload(profile="partner", telegram_user_id="User123"))
+    )
+    assert message.profile == "partner"
+    assert message.telegram_user_id == "User123"
+
+
+def test_derives_telegram_user_id_from_from_id():
+    message = parse_payload(json.dumps(make_payload(profile="partner", from_id=987654321)))
+    assert message.profile == "partner"
+    assert message.telegram_user_id == "987654321"
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["../evil", "12/34", "12\\34", "..", "user-1", "user.1", "a b", "", "-5", True, 1.5, []],
+)
+def test_rejects_unsafe_telegram_user_id(value):
+    with pytest.raises(PayloadError) as excinfo:
+        parse_payload(json.dumps(make_payload(telegram_user_id=value)))
+    assert excinfo.value.reason == "invalid_telegram_user_id"
 
 
 def test_accepts_bytes_body():

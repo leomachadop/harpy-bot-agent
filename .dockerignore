@@ -22,6 +22,8 @@
 docker-config.json
 state/
 logs/
+workspaces/
+addons/
 *.log
 .git/
 .github/

@@ -254,6 +254,7 @@ def test_run_harpy_script_has_required_features():
         "HERMES_ADMIN_API_KEY",
         "HERMES_GUEST_API_KEY",
         "HERMES_CASA_API_KEY",
+        "HERMES_PARTNER_API_KEY",
         "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
     ):
         assert key in script
@@ -265,6 +266,9 @@ def test_run_harpy_script_has_required_features():
     assert "@(\"pull\")" in script
     assert '@("up", "-d", "--remove-orphans")' in script
     assert "--build" not in script
+    # Host data directories are created when missing and never deleted.
+    assert "Initialize-HostDataDirectories" in script
+    assert '@("state", "workspaces", "addons")' in script
 
     # 4. Idempotent Task Scheduler setup with -SkipTasks.
     assert "$SkipTasks" in script
@@ -426,6 +430,7 @@ def test_run_harpy_rerun_preserves_env_appends_new_keys_and_updates_stack(tmp_pa
     assert env_text.count("DEEPSEEK_API_KEY=replace-with-deepseek-api-key") == 1
     assert env_text.count("XAI_API_KEY=") == 1
     assert env_text.count("LLM_FALLBACK_MODEL=grok-4.7") == 1
+    assert env_text.count("HERMES_PARTNER_API_KEY=replace-with-a-48-char-hex-secret-partner") == 1
     assert "DEEPSEEK_BASE_URL=https://api.deepseek.com/v1" in env_text
     assert "XAI_BASE_URL=https://api.x.ai/v1" in env_text
     assert env_text.count("NEW_TEMPLATE_SETTING=demo-value") == 1
@@ -445,10 +450,17 @@ def test_run_harpy_rerun_preserves_env_appends_new_keys_and_updates_stack(tmp_pa
 
     log = _read(repo / "logs" / "run-harpy.log")
     assert "Appending new variable from .env.example: DEEPSEEK_API_KEY" in log
+    assert "Appending new variable from .env.example: HERMES_PARTNER_API_KEY" in log
     assert "Appending new variable from .env.example: NEW_TEMPLATE_SETTING" in log
     assert "Generated HERMES_DASHBOARD_BASIC_AUTH_SECRET in .env" in log
     assert "DEEPSEEK_API_KEY" in log
     assert "Dashboard URL: http://custom.localhost" in log
+
+    # Host data directories exist and pre-existing contents are preserved.
+    for dir_name in ("state", "workspaces", "addons"):
+        assert (repo / dir_name).is_dir(), dir_name
+    (repo / "workspaces" / "keep.txt").write_text("keep-workspace\n", encoding="utf-8")
+    (repo / "addons" / "keep.txt").write_text("keep-addon\n", encoding="utf-8")
 
     # Re-running is idempotent: the secret and appended keys stay unchanged.
     second = _run_harpy(repo, fake_bin, docker_log)
@@ -456,6 +468,8 @@ def test_run_harpy_rerun_preserves_env_appends_new_keys_and_updates_stack(tmp_pa
     env_after = _read(repo / ".env")
     assert env_after == env_text
     assert docker_log.read_text(encoding="utf-8").count("--remove-orphans") == 2
+    assert _read(repo / "workspaces" / "keep.txt") == "keep-workspace\n"
+    assert _read(repo / "addons" / "keep.txt") == "keep-addon\n"
 
 
 def test_root_run_harpy_runs_from_bundle_root_and_forwards_parameters(tmp_path):
@@ -479,6 +493,7 @@ def test_root_run_harpy_runs_from_bundle_root_and_forwards_parameters(tmp_path):
         "HERMES_ADMIN_API_KEY=admin-key-0123456789abcdef\n"
         "HERMES_GUEST_API_KEY=guest-key-0123456789abcdef\n"
         "HERMES_CASA_API_KEY=casa-key-0123456789abcdef\n"
+        "HERMES_PARTNER_API_KEY=partner-key-0123456789abcdef\n"
         "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=strong-password\n"
         "HERMES_DASHBOARD_BASIC_AUTH_SECRET=0123456789abcdef0123456789abcdef\n"
         "LOCAL_DASHBOARD_HOST=harpy.localhost\n",
@@ -547,6 +562,10 @@ def test_readme_documents_run_harpy_first_run_and_reruns():
     assert "XAI_API_KEY" in readme
     assert "deepseek-flash" in readme
     assert "grok-4.7" in readme
+    assert "partner" in readme
+    assert "HERMES_PARTNER_API_KEY" in readme
+    assert "workspaces" in readme
+    assert "addons" in readme
 
 
 # ── Windows installer, PATH registration and global harpy CLI ────────────────
@@ -588,6 +607,8 @@ def test_install_script_declares_idempotent_installer_and_path_registration():
     assert 'if ($normalized -eq ".env") { return $true }' in script
     assert 'if ($normalized -eq "state" -or $normalized.StartsWith("state\\")) { return $true }' in script
     assert 'if ($normalized -eq "logs" -or $normalized.StartsWith("logs\\")) { return $true }' in script
+    assert 'if ($normalized -eq "workspaces" -or $normalized.StartsWith("workspaces\\")) { return $true }' in script
+    assert 'if ($normalized -eq "addons" -or $normalized.StartsWith("addons\\")) { return $true }' in script
     for forbidden in (
         "down -v",
         "--volumes",
@@ -673,6 +694,7 @@ Write-Output ("EXISTING|" + $existing)
 $override = Resolve-InstallDirectory -Requested $env:HARPY_FAKE_OVERRIDE -PathValue ('C:\Windows;' + $env:HARPY_FAKE_INSTALL) -UserProfile 'C:\Users\tester'
 Write-Output ("OVERRIDE|" + $override)
 Write-Output ("PROTECTED|" + (Test-ProtectedRelativePath -RelativePath '.ENV') + "|" + (Test-ProtectedRelativePath -RelativePath 'state\keep.txt') + "|" + (Test-ProtectedRelativePath -RelativePath 'logs\a.log') + "|" + (Test-ProtectedRelativePath -RelativePath '.env.example') + "|" + (Test-ProtectedRelativePath -RelativePath 'scripts\windows\run-harpy.ps1'))
+Write-Output ("PROTECTED_EXTRA|" + (Test-ProtectedRelativePath -RelativePath 'workspaces') + "|" + (Test-ProtectedRelativePath -RelativePath 'workspaces\123\file.txt') + "|" + (Test-ProtectedRelativePath -RelativePath 'addons') + "|" + (Test-ProtectedRelativePath -RelativePath 'addons\service\docker-compose.yml') + "|" + (Test-ProtectedRelativePath -RelativePath 'services\addons'))
 """
     env = dict(os.environ)
     env["HARPY_INSTALL_PS"] = str(ROOT_INSTALL)
@@ -689,6 +711,7 @@ Write-Output ("PROTECTED|" + (Test-ProtectedRelativePath -RelativePath '.ENV') +
     assert lines["EXISTING"].lower() == str(fake_install).lower()
     assert lines["OVERRIDE"].lower() == str(override_dir).lower()
     assert lines["PROTECTED"] == "True|True|True|False|False"
+    assert lines["PROTECTED_EXTRA"] == "True|True|True|True|False"
 
 
 def _create_bundle_zip(
@@ -714,6 +737,8 @@ def _create_bundle_zip(
         files[".env"] = b"EVIL=1\ndocker compose down -v\n"
         files["state/evil.txt"] = b"evil-state\n"
         files["logs/evil.log"] = b"evil-log\n"
+        files["workspaces/evil.txt"] = b"evil-workspace\n"
+        files["addons/evil.txt"] = b"evil-addon\n"
     if overrides:
         files.update(overrides)
     with zipfile.ZipFile(zip_path, "w") as archive:
@@ -732,9 +757,15 @@ def test_installer_updates_in_place_preserving_env_state_and_is_idempotent(tmp_p
     install_dir = tmp_path / "harpy-bot"
     (install_dir / "state").mkdir(parents=True)
     (install_dir / "logs").mkdir()
+    (install_dir / "workspaces" / "111").mkdir(parents=True)
+    (install_dir / "addons" / "whatsapp-primary").mkdir(parents=True)
     (install_dir / ".env").write_text("SECRET=keep-me\n", encoding="utf-8")
     (install_dir / "state" / "keep.txt").write_text("keep-state\n", encoding="utf-8")
     (install_dir / "logs" / "old.log").write_text("old-log\n", encoding="utf-8")
+    (install_dir / "workspaces" / "111" / "notes.txt").write_text("keep-workspace\n", encoding="utf-8")
+    (install_dir / "addons" / "whatsapp-primary" / "docker-compose.yml").write_text(
+        "services: {}\n", encoding="utf-8"
+    )
     (install_dir / "README.md").write_text("old readme\n", encoding="utf-8")
 
     args = [
@@ -756,6 +787,10 @@ def test_installer_updates_in_place_preserving_env_state_and_is_idempotent(tmp_p
     assert not (install_dir / "state" / "evil.txt").exists()
     assert _read(install_dir / "logs" / "old.log") == "old-log\n"
     assert not (install_dir / "logs" / "evil.log").exists()
+    assert _read(install_dir / "workspaces" / "111" / "notes.txt") == "keep-workspace\n"
+    assert not (install_dir / "workspaces" / "evil.txt").exists()
+    assert _read(install_dir / "addons" / "whatsapp-primary" / "docker-compose.yml") == "services: {}\n"
+    assert not (install_dir / "addons" / "evil.txt").exists()
     assert _read(install_dir / "README.md") == "# bundle readme\n"
     for relative in (
         "docker-compose.yml",
@@ -774,7 +809,29 @@ def test_installer_updates_in_place_preserving_env_state_and_is_idempotent(tmp_p
     assert _read(install_dir / ".harpy-version").strip() == "v9.9.9"
     log = _read(install_dir / "logs" / "install.log")
     assert "existing .env/state/logs preserved" in log
+    assert "workspaces/addons preserved" in log
     assert "Skipping Windows User PATH registration" in log
+
+    # Missing host data directories are created without touching existing data.
+    fresh_dir = tmp_path / "fresh-install"
+    fresh = _run_powershell(
+        exe,
+        [
+            "-File",
+            str(ROOT_INSTALL),
+            "-InstallDir",
+            str(fresh_dir),
+            "-ZipPath",
+            str(zip_path),
+            "-SkipRun",
+            "-SkipPathRegistration",
+        ],
+    )
+    assert fresh.returncode == 0, fresh.stdout + fresh.stderr
+    for dir_name in ("state", "workspaces", "addons"):
+        assert (fresh_dir / dir_name).is_dir(), dir_name
+    assert not (fresh_dir / "workspaces" / "evil.txt").exists()
+    assert not (fresh_dir / "addons" / "evil.txt").exists()
 
     # Re-running the installer is idempotent and keeps .env/state untouched.
     second = _run_powershell(exe, args)
@@ -782,6 +839,8 @@ def test_installer_updates_in_place_preserving_env_state_and_is_idempotent(tmp_p
     assert _read(install_dir / ".env") == "SECRET=keep-me\n"
     assert _read(install_dir / "state" / "keep.txt") == "keep-state\n"
     assert not (install_dir / "state" / "evil.txt").exists()
+    assert _read(install_dir / "workspaces" / "111" / "notes.txt") == "keep-workspace\n"
+    assert _read(install_dir / "addons" / "whatsapp-primary" / "docker-compose.yml") == "services: {}\n"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows installer behavior only")
@@ -1014,6 +1073,7 @@ _VALID_ENV = (
     "HERMES_ADMIN_API_KEY=admin-key-0123456789abcdef\n"
     "HERMES_GUEST_API_KEY=guest-key-0123456789abcdef\n"
     "HERMES_CASA_API_KEY=casa-key-0123456789abcdef\n"
+    "HERMES_PARTNER_API_KEY=partner-key-0123456789abcdef\n"
     "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=strong-password\n"
     "HERMES_DASHBOARD_BASIC_AUTH_SECRET=0123456789abcdef0123456789abcdef\n"
     "LOCAL_DASHBOARD_HOST=harpy.localhost\n"

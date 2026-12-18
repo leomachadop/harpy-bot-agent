@@ -1,13 +1,22 @@
 # Thin image derived from the official Hermes Agent image.
 #
-# It only adds HarpyBot's declarative profile templates and the s6 cont-init
-# hook that renders them into HERMES_HOME (/opt/data) on every container boot,
-# before `hermes gateway run` starts. The official entrypoint, s6 supervision
-# tree and gateway command are kept untouched. docker/hermes/.dockerignore
-# allowlists only the seeder, hook and templates so no env files, caches or
-# local state can enter the public image.
+# It adds HarpyBot's declarative profile templates, the s6 cont-init hook that
+# renders them into HERMES_HOME (/opt/data) on every container boot, and the
+# Docker CLI + Compose plugin used by the admin profile to manage isolated
+# add-on services through the restricted docker-proxy (never a host socket
+# mount). The official entrypoint, s6 supervision tree and gateway command are
+# kept untouched. docker/hermes/.dockerignore allowlists only the seeder, hook
+# and templates so no env files, caches or local state can enter the public
+# image.
 ARG HERMES_IMAGE=nousresearch/hermes-agent:v1.0.7
 FROM ${HERMES_IMAGE}
+
+# Docker CLI and Compose v2 plugin for the admin add-ons zone. Debian ships
+# docker-compose as a docker CLI plugin with /usr/bin/docker-compose as well.
+RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+        docker-cli docker-compose \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY seed.py /opt/harpy/seed.py
 COPY templates/ /opt/harpy/profiles/

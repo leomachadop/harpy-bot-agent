@@ -10,7 +10,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Mapping
 
-PROFILE_NAMES: tuple[str, ...] = ("admin", "guest", "casa")
+PROFILE_NAMES: tuple[str, ...] = ("admin", "guest", "casa", "partner")
 MIN_HERMES_API_KEY_LENGTH = 16
 
 DEFAULT_AWS_REGION = "sa-east-1"
@@ -18,6 +18,7 @@ DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 DEFAULT_HERMES_BASE_URL = "http://hermes:8642"
 DEFAULT_HERMES_MODEL_ALIAS = "hermes-agent"
 DEFAULT_HEARTBEAT_PATH = "/tmp/worker-heartbeat"
+DEFAULT_WORKSPACES_ROOT = "/workspaces"
 DEFAULT_ERROR_REPLY_TEXT = (
     "Sorry, I could not process your message right now. "
     "Please try again in a few minutes."
@@ -62,6 +63,7 @@ class Settings:
     heartbeat_path: str = DEFAULT_HEARTBEAT_PATH
     heartbeat_max_age_seconds: float = 90.0
     activity_file_path: str = ""
+    workspaces_root: str = DEFAULT_WORKSPACES_ROOT
     log_level: str = "INFO"
 
     @classmethod
@@ -122,6 +124,9 @@ class Settings:
                 source, "WORKER_HEARTBEAT_MAX_AGE_SECONDS", 90.0, minimum=1.0
             ),
             activity_file_path=_optional(source, "ACTIVITY_FILE_PATH", ""),
+            workspaces_root=_optional(
+                source, "WORKSPACES_ROOT", DEFAULT_WORKSPACES_ROOT
+            ),
             log_level=_optional(source, "LOG_LEVEL", "INFO").upper(),
         )
 

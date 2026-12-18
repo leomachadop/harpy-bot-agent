@@ -10,7 +10,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SEED_DIR = REPO_ROOT / "docker" / "hermes" / "templates"
 SEED_SCRIPT = REPO_ROOT / "docker" / "hermes" / "seed.py"
-PROFILES = ("default", "admin", "guest", "casa")
+PROFILES = ("default", "admin", "guest", "casa", "partner")
 
 
 @pytest.fixture(scope="module")
@@ -34,6 +34,7 @@ def _env(**overrides: str) -> dict[str, str]:
         "HERMES_ADMIN_API_KEY": "admin-key-0123456789abcdef",
         "HERMES_GUEST_API_KEY": "guest-key-0123456789abcdef",
         "HERMES_CASA_API_KEY": "casa-key-0123456789abcdef",
+        "HERMES_PARTNER_API_KEY": "partner-key-0123456789abcdef",
     }
     env.update(overrides)
     return env
@@ -48,6 +49,7 @@ def _legacy_openrouter_env(**overrides: str) -> dict[str, str]:
         "HERMES_ADMIN_API_KEY": "admin-key-0123456789abcdef",
         "HERMES_GUEST_API_KEY": "guest-key-0123456789abcdef",
         "HERMES_CASA_API_KEY": "casa-key-0123456789abcdef",
+        "HERMES_PARTNER_API_KEY": "partner-key-0123456789abcdef",
     }
     env.update(overrides)
     return env
@@ -60,7 +62,7 @@ def _profile_dir(home: Path, profile: str) -> Path:
 def test_seed_writes_default_and_named_profiles_with_deepseek_and_grok(seed_module, tmp_path):
     written = seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
 
-    assert len(written) == 12
+    assert len(written) == 15
     for profile in PROFILES:
         directory = _profile_dir(tmp_path, profile)
         for filename in (".env", "config.yaml", "SOUL.md"):
@@ -95,7 +97,7 @@ def test_seed_writes_default_and_named_profiles_with_deepseek_and_grok(seed_modu
     assert "gateway:\n  multiplex_profiles: true" in root_config
 
 
-@pytest.mark.parametrize("profile", ["admin", "guest", "casa"])
+@pytest.mark.parametrize("profile", ["admin", "guest", "casa", "partner"])
 def test_named_profiles_get_isolated_keys_and_shared_provider_config(
     seed_module, tmp_path, profile
 ):
@@ -105,7 +107,7 @@ def test_named_profiles_get_isolated_keys_and_shared_provider_config(
     config = (profile_dir / "config.yaml").read_text(encoding="utf-8")
 
     assert f"API_SERVER_KEY={profile}-key-0123456789abcdef" in profile_env
-    for other in {"admin", "guest", "casa", "default"} - {profile}:
+    for other in {"admin", "guest", "casa", "partner", "default"} - {profile}:
         assert f"{other}-key" not in profile_env
     assert "DEEPSEEK_API_KEY=sk-deepseek-test-key" in profile_env
     assert "DEEPSEEK_BASE_URL=https://api.deepseek.com/v1" in profile_env
@@ -293,7 +295,7 @@ def test_toolset_policies_per_profile(seed_module, tmp_path):
     assert "disabled_toolsets" not in admin_config
     assert "backend: local" in admin_config
 
-    for profile in ("guest", "casa", "default"):
+    for profile in ("guest", "casa", "default", "partner"):
         directory = _profile_dir(tmp_path, profile)
         config = (directory / "config.yaml").read_text(encoding="utf-8")
         assert "api_server: [web, memory, todo, skills" in config
@@ -302,6 +304,73 @@ def test_toolset_policies_per_profile(seed_module, tmp_path):
         for blocked in ("terminal", "file", "browser", "code_execution", "delegation", "session_search"):
             assert f"    - {blocked}\n" in config
         assert "hermes-api-server" not in config
+
+
+def test_partner_profile_is_seeded_with_isolated_key_and_safe_toolset(seed_module, tmp_path):
+    written = seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
+
+    partner_dir = tmp_path / "profiles" / "partner"
+    assert partner_dir / ".env" in written
+    partner_env = (partner_dir / ".env").read_text(encoding="utf-8")
+    assert "API_SERVER_KEY=partner-key-0123456789abcdef" in partner_env
+    for other in ("admin", "guest", "casa", "default"):
+        assert f"{other}-key" not in partner_env
+
+    partner_config = (partner_dir / "config.yaml").read_text(encoding="utf-8")
+    assert 'provider: "deepseek"' in partner_config
+    assert "fallback_providers:" in partner_config
+    assert "api_server: [web, memory, todo, skills" in partner_config
+    assert "disabled_toolsets:" in partner_config
+    assert "hermes-api-server" not in partner_config
+
+    # Re-seeding keeps persistent memory/state untouched for partner like other profiles.
+    memory = partner_dir / "memories" / "MEMORY.md"
+    memory.parent.mkdir(parents=True)
+    memory.write_text("- private note\n", encoding="utf-8")
+    seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
+    assert memory.read_text(encoding="utf-8") == "- private note\n"
+
+
+def test_profile_rules_isolate_workspaces_and_addons(seed_module, tmp_path):
+    seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
+
+    admin_soul = (tmp_path / "profiles" / "admin" / "SOUL.md").read_text(encoding="utf-8")
+    assert "/workspaces/<telegram_user_id>/" in admin_soul
+    assert "/workspaces/shared/casa/" in admin_soul
+    assert "explicitly asks" in admin_soul
+    assert "/addons" in admin_soul
+    assert "harpy_addons" in admin_soul
+    assert "DOCKER_HOST" in admin_soul
+    assert "tcp://docker-proxy:2375" in admin_soul
+    assert "docker compose" in admin_soul
+    assert "harpy_hermes_data" in admin_soul
+    assert "confirm" in admin_soul.lower()
+    for protected in (
+        "harpy-hermes",
+        "harpy-hermes-dashboard",
+        "harpy-worker",
+        "harpy-caddy",
+        "harpy-watchtower",
+        "harpy-docker-proxy",
+    ):
+        assert protected in admin_soul
+
+    for profile in ("partner", "casa", "guest", "default"):
+        directory = _profile_dir(tmp_path, profile)
+        soul = (directory / "SOUL.md").read_text(encoding="utf-8")
+        assert "/workspaces/<telegram_user_id>/" in soul
+        assert "/addons" not in soul
+        assert "harpy_addons" not in soul
+        assert "DOCKER_HOST" not in soul
+        assert "docker" not in soul.lower()
+        if profile == "casa":
+            assert "/workspaces/shared/casa/" in soul
+        else:
+            assert "/workspaces/shared/casa/" not in soul
+        config = (directory / "config.yaml").read_text(encoding="utf-8")
+        assert "disabled_toolsets:" in config
+        for blocked in ("terminal", "file", "code_execution"):
+            assert f"    - {blocked}\n" in config
 
 
 def test_optional_web_keys_are_forwarded_only_when_set(seed_module, tmp_path):
@@ -406,6 +475,7 @@ def test_render_config_quotes_values_and_optional_fallback_safely(seed_module):
         (lambda **kw: _env(**kw), {"HERMES_ADMIN_API_KEY": ""}, "HERMES_ADMIN_API_KEY"),
         (lambda **kw: _env(**kw), {"HERMES_DEFAULT_API_KEY": "short"}, "HERMES_DEFAULT_API_KEY"),
         (lambda **kw: _env(**kw), {"HERMES_CASA_API_KEY": "casa\ninjected=1"}, "HERMES_CASA_API_KEY"),
+        (lambda **kw: _env(**kw), {"HERMES_PARTNER_API_KEY": ""}, "HERMES_PARTNER_API_KEY"),
         (lambda **kw: _env(**kw), {"DEEPSEEK_BASE_URL": "ftp://example.test"}, "DEEPSEEK_BASE_URL"),
         (lambda **kw: _env(**kw), {"XAI_BASE_URL": "ftp://example.test"}, "XAI_BASE_URL"),
         (lambda **kw: _env(**kw), {"LLM_PROVIDER": "xai", "XAI_API_KEY": ""}, "XAI_API_KEY"),
@@ -447,4 +517,4 @@ def test_main_reports_errors_without_secrets(seed_module, tmp_path, capsys):
         ["--seed-dir", str(SEED_DIR), "--hermes-home", str(tmp_path)], env=_env()
     )
     assert code == 0
-    assert "seeded HarpyBot Hermes profiles (12 files)" in capsys.readouterr().out
+    assert "seeded HarpyBot Hermes profiles (15 files)" in capsys.readouterr().out

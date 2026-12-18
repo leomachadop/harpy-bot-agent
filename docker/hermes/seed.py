@@ -6,7 +6,7 @@ cont-init hook) before ``hermes gateway run`` starts. Every boot it rewrites
 the managed files from the templates baked into the image:
 
     /opt/data/.env, config.yaml, SOUL.md                     (default profile)
-    /opt/data/profiles/<admin|guest|casa>/.env, config.yaml, SOUL.md
+    /opt/data/profiles/<admin|guest|casa|partner>/.env, config.yaml, SOUL.md
 
 Persistent state (memories/, sessions/, state.db, skills/, logs/, ...) is
 never touched, so memory and sessions survive restarts and image upgrades.
@@ -49,7 +49,7 @@ MIN_API_KEY_LENGTH = 16
 PRIMARY_PROVIDERS: tuple[str, ...] = ("deepseek", "openrouter", "xai")
 
 DEFAULT_PROFILE = "default"
-NAMED_PROFILES: tuple[str, ...] = ("admin", "guest", "casa")
+NAMED_PROFILES: tuple[str, ...] = ("admin", "guest", "casa", "partner")
 MANAGED_PROFILES: tuple[str, ...] = (DEFAULT_PROFILE,) + NAMED_PROFILES
 
 PROFILE_KEY_ENV: dict[str, str] = {
@@ -57,6 +57,7 @@ PROFILE_KEY_ENV: dict[str, str] = {
     "admin": "HERMES_ADMIN_API_KEY",
     "guest": "HERMES_GUEST_API_KEY",
     "casa": "HERMES_CASA_API_KEY",
+    "partner": "HERMES_PARTNER_API_KEY",
 }
 OPTIONAL_ENV_KEYS: tuple[str, ...] = ("FIRECRAWL_API_KEY", "TAVILY_API_KEY")
 

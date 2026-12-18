@@ -7,8 +7,9 @@
     Installs HarpyBot into %USERPROFILE%\harpy-bot (or updates an existing
     installation in place). It is safe to re-run at any time: existing .env
     values, host state/ (including shutdown signals and activity heartbeats),
-    logs/ and Docker volumes (harpy_hermes_data) are never overwritten or
-    deleted.
+    logs/, workspaces/ (per-user files), addons/ (admin add-ons) and Docker
+    volumes (harpy_hermes_data, including profile memory/sessions) are never
+    overwritten or deleted.
 
     This script is self-contained on purpose so it also works through the
     remote one-liner:
@@ -31,8 +32,8 @@
          managed runtime files into the install directory
          (docker-compose.yml, Caddyfile, .env.example, run-harpy.ps1,
          scripts/windows/, README.md, install.ps1, harpy.cmd, harpy.ps1).
-         `.env`, `state/` and `logs/` are never overwritten or deleted, and no
-         Docker volume is ever removed.
+         `.env`, `state/`, `logs/`, `workspaces/` and `addons/` are never
+         overwritten or deleted, and no Docker volume is ever removed.
       4. Register the install directory in the Windows User PATH idempotently
          (no duplicate entries) and broadcast WM_SETTINGCHANGE so new
          terminals pick up the `harpy` command immediately. The lightweight
@@ -347,6 +348,8 @@ function Test-ProtectedRelativePath {
     if ($normalized -eq ".env") { return $true }
     if ($normalized -eq "state" -or $normalized.StartsWith("state\")) { return $true }
     if ($normalized -eq "logs" -or $normalized.StartsWith("logs\")) { return $true }
+    if ($normalized -eq "workspaces" -or $normalized.StartsWith("workspaces\")) { return $true }
+    if ($normalized -eq "addons" -or $normalized.StartsWith("addons\")) { return $true }
     return $false
 }
 
@@ -396,11 +399,13 @@ function Copy-BundleToInstallDir {
         Copy-Item -LiteralPath $file.FullName -Destination $target -Force
         $copied += 1
     }
-    # The state/ directory is bind-mounted into Hermes/worker; create it when
-    # missing but never touch existing contents.
-    $stateDir = Join-Path $installRoot "state"
-    if (-not (Test-Path -LiteralPath $stateDir -PathType Container)) {
-        New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
+    # Host data directories are bind-mounted into Hermes/worker; create them
+    # when missing but never touch existing contents.
+    foreach ($dirName in @("state", "workspaces", "addons")) {
+        $dataDir = Join-Path $installRoot $dirName
+        if (-not (Test-Path -LiteralPath $dataDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+        }
     }
     return $copied
 }
@@ -472,7 +477,7 @@ function Invoke-HarpyInstall {
         Test-BundleStaging -StagingDir $stagingDir
 
         $copied = Copy-BundleToInstallDir -StagingDir $stagingDir -InstallDir $resolvedInstall
-        Write-InstallLog ("Updated runtime files in {0} ({1} files; existing .env/state/logs preserved)" -f $resolvedInstall, $copied)
+        Write-InstallLog ("Updated runtime files in {0} ({1} files; existing .env/state/logs preserved; workspaces/addons preserved)" -f $resolvedInstall, $copied)
         try {
             [System.IO.File]::WriteAllText(
                 (Join-Path $resolvedInstall ".harpy-version"),

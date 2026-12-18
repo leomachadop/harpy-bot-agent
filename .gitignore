@@ -23,6 +23,12 @@ state/*
 logs/
 *.log
 
+# Per-user workspaces and admin-managed add-ons (host data, never commit)
+workspaces/*
+!workspaces/.gitkeep
+addons/*
+!addons/.gitkeep
+
 # OS / IDE
 .DS_Store
 Thumbs.db
