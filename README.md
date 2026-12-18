@@ -70,6 +70,9 @@ Send a message to `@harpy_leo_bot` on Telegram and watch `harpy logs worker` to 
 | `harpy` or `harpy start` | Syncs `.env`, pulls images and starts/updates the stack |
 | `harpy update` | Downloads the latest Windows release in place (keeping `.env`/`state`) and restarts the stack |
 | `harpy update -Version v1.2.0` | Same, pinned to a release tag |
+| `harpy restart` | Recreates all containers (`docker compose up -d --force-recreate`) so `.env` changes are picked up; keeps `.env`, `state/` and Docker volumes |
+| `harpy restart hermes` | Same, scoped to one service (`hermes`, `worker`, `hermes-dashboard`, `caddy`, `watchtower`) |
+| `harpy stop` | Stops the containers cleanly (`docker compose stop`); data and volumes stay intact |
 | `harpy status` | Shows `docker compose ps` and the dashboard URL |
 | `harpy logs worker` | Tails logs (`worker`, `hermes`, `hermes-dashboard`, `caddy`, `watchtower`, or all services) |
 | `harpy help` | Lists commands |
@@ -99,8 +102,11 @@ To change models, edit `LLM_MODEL` / `LLM_FALLBACK_MODEL` (and optionally `DEEPS
 `XAI_BASE_URL`) in `.env`, then apply them with:
 
 ```powershell
-docker compose up -d --force-recreate hermes
+harpy restart hermes
 ```
+
+(`harpy restart` without a service recreates every container; it is equivalent to
+`docker compose up -d --force-recreate [service]` and never removes volumes or edits `.env`.)
 
 Existing OpenRouter setups keep working: your `OPENROUTER_API_KEY`, `LLM_MODEL` and `LLM_BASE_URL`
 are preserved, and you can force OpenRouter with `LLM_PROVIDER=openrouter`.
@@ -133,7 +139,7 @@ are preserved, and you can force OpenRouter with `LLM_PROVIDER=openrouter`.
 - **Dashboard does not open** — run `harpy status`; port 80 on localhost must be free and Caddy
   listens only on `127.0.0.1:80`.
 - **Provider errors** — check `harpy logs hermes`, confirm `DEEPSEEK_API_KEY` (and `XAI_API_KEY` if
-  used), then recreate Hermes: `docker compose up -d --force-recreate hermes`.
+  used), then recreate Hermes: `harpy restart hermes`.
 - **`harpy update` fails** — read `logs\install.log` in the install folder
   (`%USERPROFILE%\harpy-bot\logs`).
 - **Watchtower is not picking up releases** — check `harpy logs watchtower`; `HARPY_VERSION` in
@@ -177,7 +183,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 ```
 
 For direct Compose commands, use `docker compose ps`, `docker compose logs -f worker`, or
-`docker compose up -d --force-recreate hermes` after changing provider settings in `.env`.
+`harpy restart hermes` after changing provider settings in `.env`.
 </details>
 
 <details>

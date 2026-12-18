@@ -536,6 +536,8 @@ def test_readme_documents_run_harpy_first_run_and_reruns():
     # Global installer/CLI and multi-provider setup are documented.
     assert "irm https://raw.githubusercontent.com/leomachadop/harpy-bot-agent/main/install.ps1 | iex" in readme
     assert "harpy update" in readme
+    assert "harpy restart" in readme
+    assert "harpy stop" in readme
     assert "harpy status" in readme
     assert "harpy logs" in readme
     assert "DEEPSEEK_API_KEY" in readme
@@ -626,10 +628,12 @@ def test_harpy_shims_and_cli_contract():
     assert "& $cli @args" in ps1
     assert "exit $LASTEXITCODE" in ps1
 
-    for command in ("start", "update", "status", "logs", "help"):
+    for command in ("start", "update", "restart", "stop", "status", "logs", "help"):
         assert f'"{command}"' in cli
     assert "install.ps1" in cli
     assert "-Version" in cli
+    assert '"up", "-d", "--force-recreate"' in cli
+    assert '@("stop")' in cli
     assert "Dashboard URL: http://" in cli
     assert "LOCAL_DASHBOARD_HOST" in cli
     assert '"logs", "-f"' in cli
@@ -883,6 +887,57 @@ def test_harpy_cli_and_shims_support_all_subcommands(tmp_path):
     assert re.search(r"compose .* logs -f worker$", calls[1])
     assert "--env-file" in calls[0]
 
+    # restart recreates all containers or one service; stop halts them cleanly.
+    # Neither touches .env, state/ nor Docker volumes.
+    (install_dir / "state").mkdir()
+    (install_dir / "state" / "keep.txt").write_text("keep-state\n", encoding="utf-8")
+    env_before = _read(install_dir / ".env")
+
+    restart_all = _run_powershell(
+        exe, ["-File", str(install_dir / "harpy.ps1"), "restart"], env=env, cwd=other_dir
+    )
+    assert restart_all.returncode == 0, restart_all.stdout + restart_all.stderr
+    restart_one = _run_powershell(
+        exe,
+        ["-File", str(install_dir / "harpy.ps1"), "restart", "hermes"],
+        env=env,
+        cwd=other_dir,
+    )
+    assert restart_one.returncode == 0, restart_one.stdout + restart_one.stderr
+    stop = _run_powershell(
+        exe, ["-File", str(install_dir / "harpy.ps1"), "stop"], env=env, cwd=other_dir
+    )
+    assert stop.returncode == 0, stop.stdout + stop.stderr
+
+    calls = [line.strip() for line in _read(docker_log).splitlines()]
+    assert len(calls) == 5, calls
+    assert re.search(r"compose .* up -d --force-recreate$", calls[2])
+    assert re.search(r"compose .* up -d --force-recreate hermes$", calls[3])
+    assert re.search(r"compose .* stop$", calls[4])
+    for call in calls[2:]:
+        assert "--env-file" in call
+        assert "--project-directory" in call
+        assert "--volumes" not in call
+        assert not re.search(r"\bdown\b", call)
+    assert _read(install_dir / ".env") == env_before
+    assert _read(install_dir / "state" / "keep.txt") == "keep-state\n"
+
+    # Invalid restart/stop arguments are rejected before touching docker.
+    for bad_args in (
+        ["restart", "--remove-orphans"],
+        ["restart", "hermes", "worker"],
+        ["restart", "bad;name"],
+        ["stop", "worker"],
+    ):
+        invalid = _run_powershell(
+            exe,
+            ["-File", str(install_dir / "harpy.ps1"), *bad_args],
+            env=env,
+            cwd=other_dir,
+        )
+        assert invalid.returncode == 2, (bad_args, invalid.stdout + invalid.stderr)
+    assert [line.strip() for line in _read(docker_log).splitlines()] == calls
+
     # Default command and `start` forward arguments to run-harpy.ps1.
     default_start = _run_powershell(
         exe, ["-File", str(install_dir / "harpy.ps1")], env=env, cwd=other_dir
@@ -931,6 +986,8 @@ def test_harpy_cli_and_shims_support_all_subcommands(tmp_path):
     )
     assert help_result.returncode == 0
     assert "Usage:" in help_result.stdout
+    assert "harpy restart" in help_result.stdout
+    assert "harpy stop" in help_result.stdout
 
     unknown = _run_powershell(
         exe, ["-File", str(install_dir / "harpy.ps1"), "nope"], env=env, cwd=other_dir
