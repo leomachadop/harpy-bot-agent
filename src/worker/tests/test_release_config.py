@@ -91,7 +91,14 @@ def test_release_workflow_packages_and_attaches_windows_runtime_bundle():
     assert "steps.version.outputs.should_release == 'true'" in block
     assert 'asset="harpy-bot-windows-${TAG}.zip"' in block
     assert "git archive --format=zip --output=\"$asset\" HEAD --" in block
-    for path in ("docker-compose.yml", "Caddyfile", ".env.example", "scripts/windows", "README.md"):
+    for path in (
+        "docker-compose.yml",
+        "Caddyfile",
+        ".env.example",
+        "run-harpy.ps1",
+        "scripts/windows",
+        "README.md",
+    ):
         assert path in block
     assert 'gh release upload "$TAG" "$asset" --clobber' in block
 
@@ -299,7 +306,7 @@ def test_watchtower_is_label_only_polls_from_env_and_cleans_up():
     compose = _read(COMPOSE)
     watchtower = _compose_section(compose, "watchtower")
 
-    assert "image: containrrr/watchtower:1.7.1" in watchtower
+    assert "image: nickfedor/watchtower:1.25.1" in watchtower
     assert "restart: unless-stopped" in watchtower
     assert 'WATCHTOWER_LABEL_ENABLE: "true"' in watchtower
     assert "WATCHTOWER_POLL_INTERVAL: ${WATCHTOWER_POLL_INTERVAL:-300}" in watchtower
@@ -307,6 +314,17 @@ def test_watchtower_is_label_only_polls_from_env_and_cleans_up():
     assert "REPO_USER: ${GHCR_USERNAME:-}" in watchtower
     assert "REPO_PASS: ${GHCR_READ_TOKEN:-}" in watchtower
     assert "- /var/run/docker.sock:/var/run/docker.sock" in watchtower
+
+
+def test_watchtower_uses_maintained_image_compatible_with_docker_engine_29():
+    compose = _read(COMPOSE)
+    watchtower = _compose_section(compose, "watchtower")
+
+    # containrrr/watchtower:1.7.1 sends Docker API 1.25, which Docker Engine
+    # 29+ rejects (minimum supported API is 1.40). The maintained fork
+    # autonegotiates the API version (>= 1.43).
+    assert "image: containrrr/watchtower" not in compose
+    assert "image: nickfedor/watchtower:1.25.1" in watchtower
 
 
 def test_watchtower_label_is_only_on_harpybot_services():
@@ -339,6 +357,13 @@ def test_env_example_documents_release_and_watchtower_settings():
     # Public packages are the default: no token placeholder, Watchtower pulls anonymously.
     assert "\nGHCR_READ_TOKEN=\n" in env_example
     assert "read:packages" in env_example
+
+
+def test_env_example_default_llm_model_is_a_current_openrouter_id():
+    env_example = _read(ENV_EXAMPLE)
+
+    assert "LLM_MODEL=anthropic/claude-sonnet-5.5" in env_example
+    assert "anthropic/claude-sonnet-4.6" not in env_example
 
 
 def test_rollback_script_pins_version_and_recreates_services():

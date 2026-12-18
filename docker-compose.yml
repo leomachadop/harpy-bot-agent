@@ -94,7 +94,7 @@ services:
     stop_grace_period: 15s
 
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2.11.9-alpine
     container_name: harpy-caddy
     restart: unless-stopped
     depends_on:
@@ -164,7 +164,12 @@ services:
     stop_grace_period: 30s
 
   watchtower:
-    image: containrrr/watchtower:1.7.1
+    # Maintained fork of the unmaintained containrrr/watchtower:1.7.1 image,
+    # which crash-loops on Docker Engine 29+ with "client version 1.25 is too
+    # old" (minimum supported API is 1.40). This fork autonegotiates a
+    # compatible Docker API version (>= 1.43) and keeps the same WATCHTOWER_*
+    # and REPO_USER/REPO_PASS settings.
+    image: nickfedor/watchtower:1.25.1
     container_name: harpy-watchtower
     restart: unless-stopped
     # Label-only mode: only the HarpyBot services labeled with
