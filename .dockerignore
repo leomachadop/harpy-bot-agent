@@ -1,0 +1,35 @@
+# Build context allowlist for docker/worker/Dockerfile (context: repository root).
+#
+# Only requirements.txt and the production worker package enter the build
+# context. Everything else — .env files, host state, logs, VCS data, local
+# environments, tests and any personal files — is excluded so it can never be
+# sent to the daemon or baked into the public GHCR image.
+*
+
+# Files the worker image needs.
+!requirements.txt
+!src/
+!src/worker/
+!src/worker/**
+
+# Explicit denylist kept as defense in depth (and documentation) even though
+# the allowlist above already excludes them. Last matching pattern wins.
+.env
+.env.*
+**/.env
+**/.env.*
+*.env
+docker-config.json
+state/
+logs/
+*.log
+.git/
+.github/
+.venv/
+venv/
+src/worker/tests/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/

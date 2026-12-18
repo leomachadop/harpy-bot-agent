@@ -1,9 +1,17 @@
 name: harpy-bot-agent
 
-# HarpyBot local agent stack.
+# HarpyBot local agent stack (production/compose flow).
 #
 #   cp .env.example .env   # fill in the values
-#   docker compose up -d --build
+#   docker compose up -d   # pulls the released images from GHCR
+#
+# Custom images are published by .github/workflows/release.yml to
+# ghcr.io/leomachadop/harpy-bot-hermes and ghcr.io/leomachadop/harpy-bot-worker
+# and selected with HARPY_VERSION from .env (default: latest). Watchtower
+# polls those images for the labeled HarpyBot services and updates them
+# automatically. For local development from source use the override instead:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 #
 # One Hermes Agent container (nousresearch/hermes-agent derived image) hosts
 # the default profile plus the isolated admin, guest and casa profiles. Only
@@ -18,13 +26,12 @@ name: harpy-bot-agent
 
 services:
   hermes:
-    build:
-      context: ./docker/hermes
-      args:
-        HERMES_IMAGE: ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.7}
-    image: harpy-bot-hermes:local
+    image: ghcr.io/leomachadop/harpy-bot-hermes:${HARPY_VERSION:-latest}
     container_name: harpy-hermes
     restart: unless-stopped
+    labels:
+      # Watchtower runs in label-only mode: only labeled HarpyBot services update.
+      com.centurylinklabs.watchtower.enable: "true"
     command: ["gateway", "run"]
     environment:
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:?set OPENROUTER_API_KEY in .env}
@@ -51,13 +58,11 @@ services:
     stop_grace_period: 30s
 
   hermes-dashboard:
-    build:
-      context: ./docker/hermes
-      args:
-        HERMES_IMAGE: ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.7}
-    image: harpy-bot-hermes:local
+    image: ghcr.io/leomachadop/harpy-bot-hermes:${HARPY_VERSION:-latest}
     container_name: harpy-hermes-dashboard
     restart: unless-stopped
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
     depends_on:
       hermes:
         condition: service_healthy
@@ -108,12 +113,11 @@ services:
     mem_limit: 128m
 
   worker:
-    build:
-      context: .
-      dockerfile: docker/worker/Dockerfile
-    image: harpy-bot-worker:local
+    image: ghcr.io/leomachadop/harpy-bot-worker:${HARPY_VERSION:-latest}
     container_name: harpy-worker
     restart: unless-stopped
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
     depends_on:
       hermes:
         condition: service_healthy
@@ -158,6 +162,30 @@ services:
       start_period: 40s
     mem_limit: 512m
     stop_grace_period: 30s
+
+  watchtower:
+    image: containrrr/watchtower:1.7.1
+    container_name: harpy-watchtower
+    restart: unless-stopped
+    # Label-only mode: only the HarpyBot services labeled with
+    # com.centurylinklabs.watchtower.enable=true are watched (never caddy or
+    # watchtower itself). Old images are pruned after an update.
+    environment:
+      WATCHTOWER_LABEL_ENABLE: "true"
+      WATCHTOWER_POLL_INTERVAL: ${WATCHTOWER_POLL_INTERVAL:-300}
+      WATCHTOWER_CLEANUP: "true"
+      # Optional GHCR auth for private packages. The released packages are
+      # meant to be public: with GHCR_READ_TOKEN empty Watchtower pulls
+      # anonymously (REPO_USER/REPO_PASS are only used when both are set).
+      REPO_USER: ${GHCR_USERNAME:-}
+      REPO_PASS: ${GHCR_READ_TOKEN:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Optional alternative to REPO_USER/REPO_PASS: mount a Docker
+      # config.json (for example from `docker login ghcr.io`) at /config.json
+      # and leave GHCR_USERNAME/GHCR_READ_TOKEN empty in .env:
+      # - "./docker-config.json:/config.json:ro"
+    mem_limit: 128m
 
 volumes:
   hermes_data:

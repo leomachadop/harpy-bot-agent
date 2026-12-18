@@ -1,0 +1,27 @@
+# Build context allowlist for docker/hermes/Dockerfile (context: docker/hermes).
+#
+# Only the seeder, the s6 hook, the profile templates and the Dockerfile itself
+# are part of the image build. Caches, env files, logs and local state are
+# excluded so nothing private can be baked into the public GHCR image.
+*
+
+!Dockerfile
+!50-harpy-profiles
+!seed.py
+!templates/
+!templates/**
+
+# Explicit denylist kept as defense in depth (last matching pattern wins).
+.env
+.env.*
+**/.env
+**/.env.*
+*.env
+docker-config.json
+state/
+logs/
+*.log
+.git/
+__pycache__/
+**/__pycache__/
+**/*.py[cod]

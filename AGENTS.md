@@ -27,7 +27,7 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │   ProcessingHeartbeat thread: change_message_visibility(360s) + worker heartbeat / 20s     │
 │                              │ compose network, hermes:8642                                │
 │                              ▼                                                             │
-│ hermes (harpy-bot-hermes:local ← nousresearch/hermes-agent:v1.0.7)                         │
+│ hermes (ghcr.io/leomachadop/harpy-bot-hermes:$HARPY_VERSION ← hermes-agent:v1.0.7)         │
 │   command: gateway run (s6-supervised multiplexed gateway)                                  │
 │   /opt/data  ── named volume harpy_hermes_data (config, memory, sessions, state.db)        │
 │     ├─ default  owns API listener :8642, /p/default, safe toolset (not user-facing)        │
@@ -40,6 +40,8 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │   shares harpy_hermes_data volume, basic auth (HERMES_DASHBOARD_BASIC_AUTH_*), expose 9119  │
 │                              ▲ reverse_proxy (Host + WebSocket preserved)                  │
 │   caddy (caddy:2-alpine) ── published ONLY on 127.0.0.1:80 ──► http://harpy.localhost      │
+│   watchtower (containrrr/watchtower) ── label-only auto-updates of the three HarpyBot      │
+│                                          services from GHCR (docker.sock mount, no ports)   │
 └──────────────────────────────┼─────────────────────────────────────────────────────────────┘
                                ▼
 Windows host: scripts\windows\shutdown-watchdog.ps1 → shutdown.exe /s /t 15
@@ -50,15 +52,18 @@ Windows host: scripts\windows\shutdown-watchdog.ps1 → shutdown.exe /s /t 15
 ```
 README.md                          # user-facing overview and quick start
 AGENTS.md                          # this document (contracts, invariants and operations)
-docker-compose.yml                 # services hermes, hermes-dashboard, caddy, worker
+docker-compose.yml                 # hermes, hermes-dashboard, caddy, watchtower, worker (GHCR images)
+docker-compose.dev.yml             # dev override: local build: for hermes and worker
 Caddyfile                          # http://{$LOCAL_DASHBOARD_HOST:harpy.localhost} → hermes-dashboard:9119
 .env.example                       # complete environment reference (copy to .env)
+.dockerignore                      # worker build allowlist: requirements.txt + src/worker runtime only
 requirements.txt                   # worker runtime deps: boto3, httpx
 requirements-dev.txt               # -r requirements.txt + pytest
 pytest.ini                         # testpaths = src/worker/tests, pythonpath = src
 docker/worker/Dockerfile           # python:3.13-slim, user harpy (10001), CMD python -m worker
 docker/hermes/
   Dockerfile                       # FROM ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.7}
+  .dockerignore                    # Hermes build allowlist: Dockerfile, hook, seed.py, templates
   50-harpy-profiles                # s6 cont-init hook: runs seed.py before gateway starts
                                    # (skipped when HARPY_SKIP_PROFILE_SEED=1, e.g. dashboard container)
   seed.py                          # stdlib-only profile seeder (also unit-tested)
@@ -78,13 +83,18 @@ src/worker/
   healthcheck.py                   # python -m worker.healthcheck
   logging_setup.py                 # root logging + noisy-logger suppression
   tests/                           # pytest suite (fakes + httpx.MockTransport, no network)
+scripts/ci/
+  next_version.py                  # Conventional Commits → next SemVer (release.yml)
 scripts/windows/
+  run-harpy.ps1                    # idempotent all-in-one setup/update runner
   shutdown-watchdog.ps1            # watches state\shutdown.signal → shutdown /s /t <delay>
   start-stack.ps1                  # waits for docker info → docker compose up -d
   register-tasks.ps1               # registers HarpyBotAgent-Stack + HarpyBotAgent-ShutdownWatchdog
   unregister-tasks.ps1             # removes them
+  rollback.ps1                     # pins HARPY_VERSION in .env and recreates containers
 state/.gitkeep                     # host folder bind-mounted at /state (contents gitignored)
 .github/workflows/ci.yml           # pytest (3.13) + docker compose config on PRs to main
+.github/workflows/release.yml      # main: pytest → SemVer tag/release → GHCR images
 ```
 
 ## Component contracts
@@ -229,7 +239,9 @@ long Hermes turns, so a stale file means the worker is stuck.
 ## Hermes Agent inside Docker
 
 **Installation.** `docker/hermes/Dockerfile` is a thin layer over the official image
-`nousresearch/hermes-agent:v1.0.7` (`ARG HERMES_IMAGE`, overridable from `.env`). It adds:
+`nousresearch/hermes-agent:v1.0.7` (`ARG HERMES_IMAGE`, overridable via `HERMES_IMAGE` for dev
+builds). The release workflow publishes it to `ghcr.io/leomachadop/harpy-bot-hermes`, which
+`docker-compose.yml` pulls by `HARPY_VERSION`; `docker-compose.dev.yml` builds it locally. It adds:
 
 - `/opt/harpy/seed.py` — stdlib-only seeder (runs with `/opt/hermes/.venv/bin/python`);
 - `/opt/harpy/profiles/{default,admin,guest,casa}/{config.yaml,SOUL.md}`;
@@ -302,6 +314,11 @@ requests arrive at `<LLM_BASE_URL>/chat/completions` with `model=<LLM_MODEL>` an
 | `HERMES_*_API_KEY` | yes (all 4; uses 3) | yes (seed input only) | no |
 | `HERMES_DASHBOARD_BASIC_AUTH_USERNAME` / `_PASSWORD` / `_SECRET` | no | no | yes |
 
+`watchtower` only receives the optional GHCR credentials (`GHCR_USERNAME` / `GHCR_READ_TOKEN`,
+mapped to `REPO_USER` / `REPO_PASS`; empty `GHCR_READ_TOKEN` by default because the packages are
+public) and mounts `/var/run/docker.sock`; it never receives AWS, Telegram, OpenRouter, Hermes or
+dashboard secrets.
+
 `hermes:8642` and `hermes-dashboard:9119` are reachable only on the compose network (no host port).
 The single host port published by the stack is Caddy on `127.0.0.1:80` (see below).
 
@@ -365,6 +382,95 @@ default.
 - Dashboard logs: `basic` password provider registered in launch scope `/opt/data`; seed hook logged
   `[harpy] profile seeding skipped (HARPY_SKIP_PROFILE_SEED=1)`; `caddy validate` → valid config.
 
+## Automated releases, GHCR and Watchtower
+
+**Release workflow (`.github/workflows/release.yml`).** Runs on every push to `main`; `concurrency:
+release-main` (no cancel) serializes merges so tags and images cannot race.
+
+1. `test` job: Python 3.13 `pytest` plus `docker compose config --quiet` for the base file and the dev
+   override. `release` has `needs: test`, so failures abort before anything is published.
+2. `scripts/ci/next_version.py` computes the next SemVer from Conventional Commits since the latest
+   reachable `vX.Y.Z` tag (non-semver/prerelease tags ignored): breaking (`!` before `:` or
+   `BREAKING CHANGE:`/`BREAKING-CHANGE:` footer) → major; `feat` → minor; `fix`/`perf` → patch;
+   other types (`docs`, `chore`, `ci`, `refactor`, `test`, `build`, `style`) do not release. With no
+   tags the first release is `v1.0.0`; with no releasable commits the outputs are
+   `should_release=false` and all release steps are skipped cleanly.
+3. With `should_release=true`: lightweight tag `vX.Y.Z` at `GITHUB_SHA` is pushed and
+   `gh release create --generate-notes --verify-tag` creates the GitHub Release using
+   `GITHUB_TOKEN` (`contents: write`). The workflow then builds
+   `harpy-bot-windows-${TAG}.zip` with `git archive --format=zip` containing only
+   `docker-compose.yml`, `Caddyfile`, `.env.example`, `scripts/windows/` and `README.md`, and
+   uploads it with `gh release upload "$TAG" ... --clobber`.
+4. `docker/login-action@v3` logs in to `ghcr.io` with `GITHUB_TOKEN` (`packages: write`);
+   `docker/setup-buildx-action@v3` enables the GHA cache; `docker/build-push-action@v6` builds and
+   pushes `ghcr.io/leomachadop/harpy-bot-worker` (context `.`, `docker/worker/Dockerfile`) and
+   `ghcr.io/leomachadop/harpy-bot-hermes` (context `./docker/hermes`, Dockerfile default base
+   `nousresearch/hermes-agent:v1.0.7`), each tagged `X.Y.Z`, `X.Y` and `latest`, with
+   `cache-from/cache-to: type=gha` scoped per image. Publishing in the same workflow avoids needing
+   a PAT to trigger a second workflow.
+
+**Compose images and dev override.**
+
+- `docker-compose.yml` has **no `build:`**: `hermes` and `hermes-dashboard` use
+  `ghcr.io/leomachadop/harpy-bot-hermes:${HARPY_VERSION:-latest}`, `worker` uses
+  `ghcr.io/leomachadop/harpy-bot-worker:${HARPY_VERSION:-latest}` (`HARPY_VERSION` from `.env`,
+  default `latest`).
+- `docker-compose.dev.yml` overrides those services with local `build:` contexts, local image names
+  (`harpy-bot-hermes:local`, `harpy-bot-worker:local`) and `watchtower.enable: "false"` so Watchtower
+  never replaces a local build. Usage:
+  `docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build`.
+
+**Public image hygiene and persistent volume.**
+
+- The root `.dockerignore` is an allowlist (`*` then `!requirements.txt`, `!src/`,
+  `!src/worker/`, `!src/worker/**`, with `src/worker/tests/` and caches excluded afterwards);
+  `docker/hermes/.dockerignore` allowlists only `Dockerfile`, `50-harpy-profiles`, `seed.py`,
+  `templates/`, `templates/**`. Both also keep an explicit denylist (`.env`, `.env.*`, `**/.env`,
+  `*.env`, `docker-config.json`, `state/`, `logs/`, `.git/`, `.venv/`, `__pycache__/`) so no
+  secrets, env files, local state or personal data can enter the public GHCR images. Dockerfiles
+  copy only explicit runtime paths (`requirements.txt` + `src/worker`; `seed.py` + `templates/` +
+  `50-harpy-profiles`).
+- `docker-compose.yml` pins the Hermes volume at the top level as
+  `volumes: hermes_data: name: harpy_hermes_data`, so the same volume is reused regardless of the
+  working directory. No script under `scripts/windows/` calls `docker compose down` with volume
+  removal or removes/prunes Docker volumes.
+
+**Windows runner (`scripts/windows/run-harpy.ps1`).** Idempotent, re-runnable setup/update entry
+point: (1) verifies Docker and starts Docker Desktop when the daemon is down (waits
+`-DockerWaitSeconds`, default 300 s); (2) missing `.env` → copies `.env.example`, generates
+`HERMES_DASHBOARD_BASIC_AUTH_SECRET` (32 random bytes hex), lists required keys needing values and
+exits 0 without starting containers; existing `.env` → never overwrites values, appends only keys
+missing from `.env` that exist in `.env.example`, generates the dashboard secret when
+blank/placeholder, warns about other empty/placeholder required keys; (3) runs
+`docker compose pull` then `docker compose up -d --remove-orphans` (no build, no volume removal);
+(4) unless `-SkipTasks`, registers/updates `HarpyBotAgent-Stack` (Startup/SYSTEM) and
+`HarpyBotAgent-ShutdownWatchdog` (Logon) through `register-tasks.ps1` (`-Force`, no duplicates;
+skipped with a warning when not elevated); (5) logs `docker compose ps` and the dashboard URL
+(`http://${LOCAL_DASHBOARD_HOST:-harpy.localhost}`); logs to `logs\run-harpy.log`.
+
+**Watchtower (`container_name: harpy-watchtower`).**
+
+- `image: containrrr/watchtower:1.7.1`, `restart: unless-stopped`, mounts
+  `/var/run/docker.sock:/var/run/docker.sock`, no published ports, `mem_limit: 128m`.
+- Label-only mode: `WATCHTOWER_LABEL_ENABLE=true`; only `hermes`, `hermes-dashboard` and `worker`
+  carry `com.centurylinklabs.watchtower.enable: "true"`. `caddy` and `watchtower` are never labeled.
+- `WATCHTOWER_POLL_INTERVAL` comes from `.env` (default `300` s); `WATCHTOWER_CLEANUP=true` prunes
+  replaced images.
+- GHCR auth: the published packages are intended to be public (set visibility to Public once
+  after the first release), so Watchtower pulls anonymously with `GHCR_READ_TOKEN=` empty in
+  `.env`. If the packages are kept private instead, `REPO_USER` / `REPO_PASS` are populated from
+  `GHCR_USERNAME` / `GHCR_READ_TOKEN` (read-only classic PAT with only `read:packages`; Watchtower
+  uses them only when both are non-empty). Alternatively, leave both empty and mount a Docker
+  `config.json` at `/config.json` (commented template line in `docker-compose.yml`;
+  `docker-config.json` is gitignored).
+
+**Rollback (`scripts/windows/rollback.ps1`).** `-Version X.Y.Z` (or `vX.Y.Z`) rewrites
+`HARPY_VERSION` in `.env` (UTF-8, preserving other lines), pulls `hermes`, `hermes-dashboard` and
+`worker` for the pinned tag, then runs `docker compose up -d --force-recreate hermes
+hermes-dashboard worker`; logs to `logs\rollback.log`, supports `-WhatIf`. Immutable release tags
+keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest` and run
+`docker compose pull ... && docker compose up -d` to resume auto-updates.
+
 ## Invariants
 
 1. **Delete-after-reply:** an SQS message is deleted only after `sendMessage` succeeded (or after
@@ -399,6 +505,29 @@ default.
     `expose: 9119`), shares `hermes_data` without seeding profiles (`HARPY_SKIP_PROFILE_SEED=1`),
     and must keep a Hermes sign-in provider (`HERMES_DASHBOARD_BASIC_AUTH_*`); never rely on
     `--insecure` (deprecated no-op) and never bind the dashboard without an auth provider.
+13. **Release pipeline:** `release.yml` must run tests before releasing, derive the version from
+    Conventional Commits via `scripts/ci/next_version.py`, create the tag/release and push both
+    GHCR images with `X.Y.Z`, `X.Y` and `latest` tags using `GITHUB_TOKEN` and the GHA cache;
+    `docker-compose.yml` pulls GHCR images selected by `HARPY_VERSION` and contains no `build:`
+    (local builds only in `docker-compose.dev.yml`).
+14. **Watchtower stays scoped:** label-only (`WATCHTOWER_LABEL_ENABLE=true`), labels only on
+    `hermes`, `hermes-dashboard` and `worker`, poll interval from `WATCHTOWER_POLL_INTERVAL`
+    (default 300), `WATCHTOWER_CLEANUP=true`, anonymous pulls of the public GHCR packages by
+    default (optional read-only `GHCR_USERNAME`/`GHCR_READ_TOKEN` mapped to
+    `REPO_USER`/`REPO_PASS`, or mounted Docker config, only for private packages), and no published
+    ports. `test_release_config.py` guards invariants 13–14.
+15. **Public image hygiene:** `.dockerignore` (root and `docker/hermes/`) must stay allowlist-based
+    and exclude `.env*`, `state/`, `logs/`, `.git/`, `.venv/`, `docker-config.json`, tests and
+    caches; Dockerfiles may only copy explicit runtime files, never the build context root or
+    secret-like `ENV` values.
+16. **Persistent volume safety:** `docker-compose.yml` must keep the top-level
+    `hermes_data: name: harpy_hermes_data` pin; no script under `scripts/windows/` may remove Docker
+    volumes or run compose down with volume deletion.
+17. **Idempotent Windows runner:** `run-harpy.ps1` must never overwrite existing `.env` values,
+    only append newly introduced template keys, never use `--build`, never remove volumes, skip
+    task registration with `-SkipTasks`, and print status + dashboard URL; `release.yml` must attach
+    `harpy-bot-windows-vX.Y.Z.zip` with the minimal Windows runtime files.
+    `test_windows_setup.py` guards invariants 15–17.
 
 ## Testing
 
@@ -424,18 +553,34 @@ default.
   - `test_local_proxy_config.py` — Caddyfile route, Caddy bound to `127.0.0.1:80:80` only,
     dashboard internal-only with basic-auth env vars, `.env.example` dashboard settings, seed-hook
     skip flag/LF endings.
+  - `test_release_config.py` — `next_version.py` bump rules (breaking/minor/patch/ignored/no tags) and
+    git tag-range behavior; release workflow order/permissions/tags/GHA cache; Windows runtime zip
+    asset packaging; GHCR compose images without `build:`; dev override; Watchtower label-only
+    settings; `.env.example` and rollback script wiring.
+  - `test_windows_setup.py` — pinned `harpy_hermes_data` volume, no volume-removal commands in any
+    Windows script, `.dockerignore` allowlists and Dockerfile COPY/ENV hygiene, `run-harpy.ps1`
+    feature checks, PowerShell syntax validation, and (when PowerShell is available) behavioral
+    first-run/re-run tests with a fake Docker CLI.
 - Run locally: `python -m venv .venv && .venv\Scripts\python -m pip install -r requirements-dev.txt && .venv\Scripts\python -m pytest`.
   Code stays compatible with Python 3.11+ for local runs; CI and the worker image use 3.13.
 
 ## CI/CD
 
-`.github/workflows/ci.yml` runs on `pull_request` to `main`:
-
-- **Pytest** — Python 3.13, `pip install -r requirements-dev.txt`, `python -m pytest`.
-- **Docker Compose config** — `cp .env.example .env && docker compose config --quiet`.
+- `.github/workflows/ci.yml` runs on `pull_request` to `main`:
+  - **Pytest** — Python 3.13, `pip install -r requirements-dev.txt`, `python -m pytest`.
+  - **Docker Compose config** — `cp .env.example .env && docker compose config --quiet` and the same
+    with `-f docker-compose.yml -f docker-compose.dev.yml`.
+- `.github/workflows/release.yml` runs on `push` to `main`: tests → SemVer computation from
+  Conventional Commits → Git tag + GitHub Release (generated notes) + Windows runtime bundle →
+  GHCR images (see [Automated releases, GHCR and Watchtower](#automated-releases-ghcr-and-watchtower)).
 
 ## Windows host integration (`scripts/windows/`)
 
+- **`run-harpy.ps1`** — idempotent all-in-one runner: Docker Desktop check/start/wait; `.env`
+  create-or-merge (never overwrites values, appends new template keys, auto-generates
+  `HERMES_DASHBOARD_BASIC_AUTH_SECRET`, warns on placeholder required keys); `docker compose pull`
+  + `up -d --remove-orphans`; Task Scheduler register/update via `register-tasks.ps1` unless
+  `-SkipTasks`; status table + dashboard URL; logs to `logs\run-harpy.log`.
 - **`shutdown-watchdog.ps1`** — polls `-StateDir` (default `<repo>\state`) every `-PollSeconds`
   for `shutdown.signal`. On signal: reads reason (sanitized, ≤200 chars), archives to
   `shutdown.signal.triggered-<timestamp>`, logs to `logs\shutdown-watchdog.log`, runs
@@ -456,6 +601,9 @@ default.
   - Flags: `-RepoRoot`, `-TaskUser`, `-ShutdownDelaySeconds`, `-SkipStackTask`, `-SkipWatchdogTask`,
     `-WhatIf` (`SupportsShouldProcess`).
 - **`unregister-tasks.ps1`** — stops and removes both tasks.
+- **`rollback.ps1`** — manual rollback helper: `-Version` (`X.Y.Z` or `vX.Y.Z`, validated) rewrites
+  `HARPY_VERSION` in `.env`, pulls and force-recreates `hermes`, `hermes-dashboard` and `worker`;
+  logs to `logs\rollback.log`, supports `-WhatIf`.
 - **Docker Desktop caveat:** an `AtStartup`/SYSTEM task only succeeds if the Docker engine is up
   without a user session. Docker Desktop starts its engine with the user session, so either enable
   start-at-sign-in and use `-StackTrigger Logon`, or run a Docker engine that starts as a system
@@ -469,14 +617,18 @@ default.
 ## Operations quick reference
 
 ```powershell
-docker compose up -d --build                      # start / rebuild after template changes
+.\scripts\windows\run-harpy.ps1                   # idempotent setup/update (add -SkipTasks to skip tasks)
+docker compose up -d                              # start (pulls GHCR images per HARPY_VERSION)
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build   # local dev build
 docker compose ps                                 # health status
 docker compose logs -f worker                     # worker logs
 docker compose logs -f hermes                     # gateway + seed hook logs
 docker compose logs -f caddy hermes-dashboard     # reverse proxy + dashboard logs
+docker compose logs -f watchtower                 # auto-updater logs
 docker compose up -d --force-recreate hermes worker            # after rotating HERMES_*_API_KEY
 docker compose up -d --force-recreate hermes-dashboard caddy   # after changing LOCAL_DASHBOARD_HOST / dashboard credentials
 docker compose up -d --force-recreate caddy                    # after editing Caddyfile
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\rollback.ps1 -Version 1.0.0
 docker compose down                               # stop, keep volume (memory/sessions)
 docker compose down -v                            # stop, erase harpy_hermes_data and caddy volumes
 docker exec harpy-hermes curl -sS http://127.0.0.1:8642/health

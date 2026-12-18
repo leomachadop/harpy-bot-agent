@@ -1,0 +1,150 @@
+name: Release
+
+# Fully automated release pipeline for pushes/merges to main:
+#   1. run the unit tests (and Docker Compose validation);
+#   2. compute the next SemVer version from Conventional Commits since the
+#      last vX.Y.Z tag (first release: v1.0.0; no releasable commits: skip);
+#   3. create the Git tag and GitHub Release with auto-generated notes and
+#      attach the lightweight harpy-bot-windows-vX.Y.Z.zip runtime bundle;
+#   4. build and push the custom images to GHCR with version, major.minor
+#      and latest tags, using the GHA build cache.
+#
+# Tagging, releasing and image publishing happen in the same workflow so the
+# default GITHUB_TOKEN is enough (a tag pushed with GITHUB_TOKEN would not
+# trigger a separate workflow).
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+# Serialize releases so two quick merges cannot race on tags or images.
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_OWNER: leomachadop
+  WORKER_IMAGE: harpy-bot-worker
+  HERMES_IMAGE_NAME: harpy-bot-hermes
+
+jobs:
+  test:
+    name: Pytest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Run unit tests
+        run: python -m pytest
+
+      - name: Validate Docker Compose files
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml config --quiet
+
+  release:
+    name: Release and publish images
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Full history and tags are needed to find the last vX.Y.Z tag and
+          # inspect the Conventional Commits since then.
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Compute next version
+        id: version
+        run: python scripts/ci/next_version.py --github-output "$GITHUB_OUTPUT"
+
+      - name: Create Git tag and GitHub Release
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "$TAG"
+          gh release create "$TAG" \
+            --title "$TAG" \
+            --generate-notes \
+            --verify-tag
+
+      - name: Package and attach Windows runtime bundle
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          asset="harpy-bot-windows-${TAG}.zip"
+          # Only the files needed to run the stack on Windows, at the zip root.
+          git archive --format=zip --output="$asset" HEAD -- \
+            docker-compose.yml Caddyfile .env.example scripts/windows README.md
+          gh release upload "$TAG" "$asset" --clobber
+
+      - name: Log in to GitHub Container Registry
+        if: steps.version.outputs.should_release == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        if: steps.version.outputs.should_release == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push worker image
+        if: steps.version.outputs.should_release == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/worker/Dockerfile
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ env.WORKER_IMAGE }}:${{ steps.version.outputs.version }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ env.WORKER_IMAGE }}:${{ steps.version.outputs.major_minor }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ env.WORKER_IMAGE }}:latest
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,mode=max,scope=worker
+
+      - name: Build and push Hermes image
+        if: steps.version.outputs.should_release == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: ./docker/hermes
+          file: docker/hermes/Dockerfile
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ env.HERMES_IMAGE_NAME }}:${{ steps.version.outputs.version }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ env.HERMES_IMAGE_NAME }}:${{ steps.version.outputs.major_minor }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ env.HERMES_IMAGE_NAME }}:latest
+          cache-from: type=gha,scope=hermes
+          cache-to: type=gha,mode=max,scope=hermes
