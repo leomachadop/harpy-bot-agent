@@ -163,11 +163,12 @@ def seed(
     for profile in NAMED_PROFILES:
         profile_homes.append((profile, home / "profiles" / profile))
 
-    for profile, profile_home in profile_homes:
+    _ensure_dir(home, owner)
+    _ensure_dir(home / "profiles", owner)
+    for _profile, profile_home in profile_homes[1:]:
         _ensure_dir(profile_home, owner)
-        if profile != DEFAULT_PROFILE:
-            _ensure_dir(profile_home.parent, owner)
 
+    for profile, profile_home in profile_homes:
         template_dir = templates / profile
         config_template = (template_dir / "config.yaml").read_text(encoding="utf-8")
         config_text = render_config(
@@ -211,8 +212,6 @@ def _chown(path: Path, owner: tuple[int, int] | None) -> None:
 
 
 def _ensure_dir(path: Path, owner: tuple[int, int] | None) -> None:
-    if path.is_dir():
-        return
     path.mkdir(parents=True, exist_ok=True)
     _chown(path, owner)
 
