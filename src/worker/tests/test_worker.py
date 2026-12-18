@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+import logging
+import os
+import time
+
+from worker.processor import MessageProcessor
+from worker.profiles import ProfileRouter
+from worker.tests.conftest import make_sqs_message
+from worker.worker import Worker
+
+
+class FakeSqsLoop:
+    def __init__(self, responses=None, *, error_times: int = 0):
+        self.responses = list(responses or [])
+        self.error_times = error_times
+        self.receive_calls: list[dict] = []
+        self.deleted: list[str] = []
+        self.on_receive = None
+
+    def receive_message(self, **kwargs):
+        self.receive_calls.append(kwargs)
+        if self.on_receive is not None:
+            self.on_receive(len(self.receive_calls))
+        if self.error_times > 0:
+            self.error_times -= 1
+            raise RuntimeError("throttled")
+        if self.responses:
+            return self.responses.pop(0)
+        return {"Messages": []}
+
+    def delete_message(self, *, QueueUrl, ReceiptHandle):
+        self.deleted.append(ReceiptHandle)
+
+    def change_message_visibility(self, *, QueueUrl, ReceiptHandle, VisibilityTimeout):
+        pass
+
+
+class FakeTelegram:
+    def __init__(self):
+        self.messages = []
+        self.closed = False
+
+    def send_chat_action(self, chat_id, action="typing"):
+        pass
+
+    def send_message(self, chat_id, text):
+        self.messages.append((chat_id, text))
+        return 1
+
+    def close(self):
+        self.closed = True
+
+
+class FakeClient:
+    def __init__(self, reply="reply"):
+        self.reply = reply
+        self.closed = False
+
+    def chat(self, *, text, session_id, session_key):
+        return self.reply
+
+    def close(self):
+        self.closed = True
+
+
+class FakeRouter(ProfileRouter):
+    def __init__(self):
+        super().__init__({name: FakeClient() for name in ("admin", "guest", "casa")})
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+        for client in self._clients.values():
+            client.close()
+
+
+def _worker(settings, sqs, telegram=None):
+    telegram = telegram or FakeTelegram()
+    router = FakeRouter()
+    return Worker(settings, sqs=sqs, telegram=telegram, router=router), telegram, router
+
+
+def test_poll_once_uses_long_polling_contract(settings):
+    sqs = FakeSqsLoop([{"Messages": [make_sqs_message(receipt_handle="rh-1")]}])
+    worker, telegram, _router = _worker(settings, sqs)
+
+    processed = worker.poll_once()
+
+    assert processed == 1
+    assert sqs.receive_calls == [
+        {
+            "QueueUrl": settings.sqs_queue_url,
+            "MaxNumberOfMessages": 1,
+            "WaitTimeSeconds": 20,
+            "MessageSystemAttributeNames": ["ApproximateReceiveCount"],
+        }
+    ]
+    assert telegram.messages == [(123456789, "reply")]
+    assert sqs.deleted == ["rh-1"]
+
+
+def test_poll_once_with_no_messages_refreshes_heartbeat(settings, tmp_path):
+    sqs = FakeSqsLoop([{"Messages": []}])
+    worker, _telegram, _router = _worker(settings, sqs)
+    heartbeat = tmp_path / "worker.heartbeat"
+
+    assert worker.poll_once() == 0
+    assert heartbeat.exists()
+
+
+def test_poll_once_processes_batch_serially(settings):
+    sqs = FakeSqsLoop(
+        [
+            {
+                "Messages": [
+                    make_sqs_message(receipt_handle="rh-1", message_id="m-1"),
+                    make_sqs_message(receipt_handle="rh-2", message_id="m-2"),
+                ]
+            }
+        ]
+    )
+    worker, telegram, _router = _worker(settings, sqs)
+
+    assert worker.poll_once() == 2
+    assert sqs.deleted == ["rh-1", "rh-2"]
+    assert len(telegram.messages) == 2
+
+
+def test_run_recovers_from_poll_errors_and_stops(settings):
+    tuned = settings.__class__(
+        **{**settings.__dict__, "poll_error_backoff_seconds": 0.0}
+    )
+    sqs = FakeSqsLoop(error_times=1)
+    worker, _telegram, _router = _worker(tuned, sqs)
+    sqs.on_receive = lambda calls: worker.stop() if calls >= 2 else None
+
+    worker.run(install_signal_handlers=False)
+
+    assert len(sqs.receive_calls) == 2
+
+
+def test_stop_event_ends_loop_before_first_poll(settings):
+    sqs = FakeSqsLoop()
+    worker, _telegram, _router = _worker(settings, sqs)
+
+    worker.stop()
+    worker.run(install_signal_handlers=False)
+
+    assert sqs.receive_calls == []
+
+
+def test_signal_handler_requests_stop(settings):
+    worker, _telegram, _router = _worker(settings, FakeSqsLoop())
+
+    worker._handle_signal(15, None)
+
+    assert worker._stop_event.is_set()
+
+
+def test_close_closes_clients(settings):
+    worker, telegram, router = _worker(settings, FakeSqsLoop())
+
+    worker.close()
+
+    assert telegram.closed is True
+    assert router.closed is True
+    for client in router._clients.values():
+        assert client.closed is True
+
+
+def test_heartbeat_write_failure_is_logged_once(settings, tmp_path, caplog):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    broken = settings.__class__(
+        **{**settings.__dict__, "heartbeat_path": str(blocker / "heartbeat")}
+    )
+    worker, _telegram, _router = _worker(broken, FakeSqsLoop())
+
+    with caplog.at_level(logging.WARNING):
+        worker.touch_heartbeat()
+        worker.touch_heartbeat()
+
+    assert caplog.text.count("heartbeat_write_failed") == 1
+
+
+def test_worker_uses_processor_with_heartbeat_on_beat(settings, tmp_path):
+    sqs = FakeSqsLoop()
+    worker, _telegram, _router = _worker(settings, sqs)
+
+    assert isinstance(worker.processor, MessageProcessor)
+    worker.processor._on_beat is not None
+    worker.processor._on_beat()
+    assert (tmp_path / "worker.heartbeat").exists()
+
+
+def test_run_processes_messages_then_stops(settings):
+    sqs = FakeSqsLoop(
+        [{"Messages": [make_sqs_message(receipt_handle="rh-run")]}, {"Messages": []}]
+    )
+    worker, telegram, _router = _worker(settings, sqs)
+    sqs.on_receive = lambda calls: worker.stop() if calls >= 2 else None
+
+    worker.run(install_signal_handlers=False)
+
+    assert sqs.deleted == ["rh-run"]
+    assert len(telegram.messages) == 1
+    assert time.time() - os.path.getmtime(worker.settings.heartbeat_path) < 5
