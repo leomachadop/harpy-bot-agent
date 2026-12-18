@@ -1,0 +1,42 @@
+# HarpyBot guest profile: restricted safe toolset.
+#
+# Allowed toolsets: web search/extract, persistent memory, todo list, skills
+# and Hermes-side cron/reminders. No terminal, file, browser automation, code
+# execution, delegation or host access. The same allowlist is applied to the
+# `cron` platform because cron-fired turns resolve toolsets per platform.
+_config_version: 59
+
+model:
+  provider: openrouter
+  default: __LLM_MODEL__
+  base_url: __LLM_BASE_URL__
+
+platforms:
+  api_server:
+    enabled: true
+
+platform_toolsets:
+  api_server: [web, memory, todo, skills, cronjob]
+  cron: [web, memory, todo, skills, cronjob]
+
+agent:
+  disabled_toolsets:
+    - terminal
+    - file
+    - browser
+    - code_execution
+    - delegation
+    - computer_use
+    - connections
+    - catalog
+    - kanban
+    - session_search
+    - image_gen
+    - video_gen
+    - tts
+    - vision
+    - x_search
+    - video
+    - project
+    - desktop_ui
+    - clarify

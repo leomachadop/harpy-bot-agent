@@ -1,0 +1,23 @@
+# HarpyBot admin profile: full Hermes agent capabilities.
+#
+# The terminal and file tools run inside the Hermes container (as the
+# unprivileged `hermes` user), not on the Windows host. The only host-facing
+# capability is the mounted /state directory used for the shutdown signal.
+_config_version: 59
+
+model:
+  provider: openrouter
+  default: __LLM_MODEL__
+  base_url: __LLM_BASE_URL__
+
+platforms:
+  api_server:
+    enabled: true
+
+terminal:
+  backend: local
+  cwd: /opt/data
+
+platform_toolsets:
+  api_server: [hermes-api-server]
+  cron: [hermes-cli]

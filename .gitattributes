@@ -1,0 +1,7 @@
+# Normalize text files to LF in the repository so shell scripts copied into
+# Linux containers never end up with CRLF line endings on Windows checkouts.
+* text=auto eol=lf
+docker/hermes/50-harpy-profiles text eol=lf
+
+# Windows PowerShell scripts keep native CRLF endings.
+*.ps1 text eol=crlf

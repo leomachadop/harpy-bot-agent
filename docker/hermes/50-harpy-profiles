@@ -1,0 +1,11 @@
+#!/command/with-contenv /bin/sh
+# HarpyBot profile seeding hook (s6-overlay cont-init).
+#
+# Runs as root after the official stage2 setup and before the gateway (the
+# container CMD) starts. It renders the `default` profile and the `admin`,
+# `guest` and `casa` profiles from the templates baked into /opt/harpy.
+set -eu
+
+exec /opt/hermes/.venv/bin/python /opt/harpy/seed.py \
+    --seed-dir /opt/harpy/profiles \
+    --hermes-home "${HERMES_HOME:-/opt/data}"
