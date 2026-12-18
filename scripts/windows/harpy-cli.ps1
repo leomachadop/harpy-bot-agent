@@ -16,6 +16,12 @@
                             release bundle in place preserving .env/state and
                             runs run-harpy.ps1. Options: -Version vX.Y.Z,
                             -SkipTasks.
+      harpy restart [svc]   Recreates containers with `docker compose up -d
+                            --force-recreate` (optionally only [service]) so
+                            .env changes are picked up. Keeps .env, state and
+                            Docker volumes.
+      harpy stop            Stops containers with `docker compose stop`
+                            (keeps .env, state and Docker volumes).
       harpy status          Shows `docker compose ps` and the dashboard URL.
       harpy logs [service]  Tails container logs (all services by default).
       harpy help            Shows this help.
@@ -24,6 +30,9 @@
     harpy
     harpy update
     harpy update -Version v1.2.0
+    harpy restart
+    harpy restart hermes
+    harpy stop
     harpy status
     harpy logs worker
 #>
@@ -47,6 +56,9 @@ Usage:
   harpy start [args]    Run run-harpy.ps1 (forward -SkipTasks, -DockerWaitSeconds, ...)
   harpy update [opts]   Download the latest Windows release bundle in place and run it
                         Options: -Version vX.Y.Z, -SkipTasks
+  harpy restart [svc]   Recreate containers (docker compose up -d --force-recreate),
+                        optionally scoping to one service; keeps volumes and data
+  harpy stop            Stop containers (docker compose stop); keeps volumes and data
   harpy status          Show docker compose ps and the dashboard URL
   harpy logs [service]  Tail container logs (all services when omitted)
   harpy help            Show this help
@@ -91,6 +103,37 @@ function Test-DockerCli {
         return $false
     }
     return $true
+}
+
+function Invoke-DockerCli {
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
+    # Windows PowerShell 5.1 wraps native stderr output in ErrorRecords that
+    # terminate when $ErrorActionPreference is Stop (for example `docker compose
+    # up` progress lines). Run docker with Continue, disable the PS 7+ native
+    # error preference when present, and use $LASTEXITCODE as the source of truth.
+    $previousErrorAction = $ErrorActionPreference
+    $nativePreference = Get-Variable -Name "PSNativeCommandUseErrorActionPreference" -ErrorAction SilentlyContinue
+    $hadNativePreference = $null -ne $nativePreference
+    $previousNativePreference = $null
+    if ($hadNativePreference) { $previousNativePreference = $nativePreference.Value }
+    $exitCode = 1
+    try {
+        $ErrorActionPreference = "Continue"
+        if ($hadNativePreference) {
+            Set-Variable -Name "PSNativeCommandUseErrorActionPreference" -Value $false -Scope Local
+        }
+        & docker @Arguments
+        $exitCode = [int]$LASTEXITCODE
+    } catch {
+        Write-CliError ("docker failed: {0}" -f $_.Exception.Message)
+        $exitCode = 1
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+        if ($hadNativePreference) {
+            Set-Variable -Name "PSNativeCommandUseErrorActionPreference" -Value $previousNativePreference -Scope Local
+        }
+    }
+    $script:ExitCode = $exitCode
 }
 
 function Get-WindowsPowerShellPath {
@@ -181,6 +224,68 @@ function Invoke-Update {
     Invoke-ScriptFile -ScriptPath $installer -ScriptArgs $callArgs
 }
 
+function Test-ComposeFile {
+    $composeFile = Join-Path $script:InstallDir "docker-compose.yml"
+    if (-not (Test-Path -LiteralPath $composeFile -PathType Leaf)) {
+        Write-CliError ("docker-compose.yml not found in {0}" -f $script:InstallDir)
+        $script:ExitCode = 1
+        return $false
+    }
+    return $true
+}
+
+function Invoke-Restart {
+    param([string[]]$RestArgs = @())
+    $arguments = @($RestArgs)
+    $service = ""
+    if ($arguments.Count -gt 1) {
+        Write-CliError "harpy restart accepts at most one service name"
+        $script:ExitCode = 2
+        return
+    }
+    if ($arguments.Count -eq 1) {
+        $value = [string]$arguments[0]
+        if ($value -match '^-') {
+            Write-CliError ("unknown restart option: {0}" -f $value)
+            $script:ExitCode = 2
+            return
+        }
+        if ($value -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') {
+            Write-CliError ("invalid service name: {0}" -f $value)
+            $script:ExitCode = 2
+            return
+        }
+        $service = $value
+    }
+    if (-not (Test-ComposeFile)) { return }
+    if (-not (Test-DockerCli)) {
+        $script:ExitCode = 1
+        return
+    }
+    $composeArgs = @(Get-ComposeArgumentPrefix)
+    $composeArgs += @("up", "-d", "--force-recreate")
+    if ($service) { $composeArgs += $service }
+    Invoke-DockerCli -Arguments $composeArgs
+}
+
+function Invoke-Stop {
+    param([string[]]$RestArgs = @())
+    $arguments = @($RestArgs)
+    if ($arguments.Count -gt 0) {
+        Write-CliError ("unexpected stop argument: {0}" -f $arguments[0])
+        $script:ExitCode = 2
+        return
+    }
+    if (-not (Test-ComposeFile)) { return }
+    if (-not (Test-DockerCli)) {
+        $script:ExitCode = 1
+        return
+    }
+    $composeArgs = @(Get-ComposeArgumentPrefix)
+    $composeArgs += @("stop")
+    Invoke-DockerCli -Arguments $composeArgs
+}
+
 function Invoke-Status {
     $composeFile = Join-Path $script:InstallDir "docker-compose.yml"
     $envFile = Join-Path $script:InstallDir ".env"
@@ -204,8 +309,7 @@ function Invoke-Status {
     if (Test-DockerCli) {
         $composeArgs = @(Get-ComposeArgumentPrefix)
         $composeArgs += "ps"
-        & docker @composeArgs
-        $script:ExitCode = $LASTEXITCODE
+        Invoke-DockerCli -Arguments $composeArgs
     } else {
         $script:ExitCode = 1
     }
@@ -230,8 +334,7 @@ function Invoke-Logs {
     if ($arguments.Count -gt 0) {
         $composeArgs += $arguments
     }
-    & docker @composeArgs
-    $script:ExitCode = $LASTEXITCODE
+    Invoke-DockerCli -Arguments $composeArgs
 }
 
 $cliArgs = @($args)
@@ -246,6 +349,8 @@ if ($cliArgs.Count -eq 0) {
     switch ($command) {
         "start" { Invoke-Start -RestArgs $rest }
         "update" { Invoke-Update -RestArgs $rest }
+        "restart" { Invoke-Restart -RestArgs $rest }
+        "stop" { Invoke-Stop -RestArgs $rest }
         "status" { Invoke-Status }
         "logs" { Invoke-Logs -RestArgs $rest }
         "help" { Show-Usage; $script:ExitCode = 0 }

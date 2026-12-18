@@ -232,7 +232,7 @@ def test_run_harpy_script_has_required_features():
     assert "Docker Desktop.exe" in script
     assert "Start-Process" in script
     assert "Test-DockerReady" in script
-    assert "docker info" in script
+    assert '-FilePath "docker" -Arguments @("info")' in script
     assert "DockerWaitSeconds" in script
 
     # 2. Idempotent .env management.
@@ -273,7 +273,9 @@ def test_run_harpy_script_has_required_features():
     assert "-WatchdogTrigger Logon" in script
 
     # 5. Status summary.
-    assert "ps 2>&1" in script
+    assert "Invoke-NativeCommand" in script
+    assert "PSNativeCommandUseErrorActionPreference" in script
+    assert '"ps"' in script
     assert "Dashboard URL: http://" in script
     assert "LOCAL_DASHBOARD_HOST" in script
 
@@ -293,8 +295,8 @@ def test_root_run_harpy_wrapper_forwards_to_scripts_windows_runner():
 
 
 def test_run_harpy_powershell_syntax_is_valid():
-    exe = _powershell_executable()
-    if exe is None:
+    shells = _available_powershells()
+    if not shells:
         pytest.skip("PowerShell is not installed")
 
     command = (
@@ -307,10 +309,11 @@ def test_run_harpy_powershell_syntax_is_valid():
         ROOT_INSTALL,
         ROOT_HARPY_PS1,
     ]
-    for script in scripts:
-        env = dict(os.environ, HARPY_PS_FILE=str(script))
-        result = _run_powershell(exe, ["-Command", command], env=env)
-        assert result.returncode == 0, f"{script.name}: {result.stdout}{result.stderr}"
+    for shell_name, exe in shells:
+        for script in scripts:
+            env = dict(os.environ, HARPY_PS_FILE=str(script))
+            result = _run_powershell(exe, ["-Command", command], env=env)
+            assert result.returncode == 0, f"{shell_name} {script.name}: {result.stdout}{result.stderr}"
 
 
 def _install_fake_docker(bin_dir: Path) -> None:
@@ -536,6 +539,8 @@ def test_readme_documents_run_harpy_first_run_and_reruns():
     # Global installer/CLI and multi-provider setup are documented.
     assert "irm https://raw.githubusercontent.com/leomachadop/harpy-bot-agent/main/install.ps1 | iex" in readme
     assert "harpy update" in readme
+    assert "harpy restart" in readme
+    assert "harpy stop" in readme
     assert "harpy status" in readme
     assert "harpy logs" in readme
     assert "DEEPSEEK_API_KEY" in readme
@@ -626,10 +631,14 @@ def test_harpy_shims_and_cli_contract():
     assert "& $cli @args" in ps1
     assert "exit $LASTEXITCODE" in ps1
 
-    for command in ("start", "update", "status", "logs", "help"):
+    for command in ("start", "update", "restart", "stop", "status", "logs", "help"):
         assert f'"{command}"' in cli
     assert "install.ps1" in cli
     assert "-Version" in cli
+    assert "Invoke-DockerCli" in cli
+    assert "PSNativeCommandUseErrorActionPreference" in cli
+    assert '"up", "-d", "--force-recreate"' in cli
+    assert '@("stop")' in cli
     assert "Dashboard URL: http://" in cli
     assert "LOCAL_DASHBOARD_HOST" in cli
     assert '"logs", "-f"' in cli
@@ -883,6 +892,57 @@ def test_harpy_cli_and_shims_support_all_subcommands(tmp_path):
     assert re.search(r"compose .* logs -f worker$", calls[1])
     assert "--env-file" in calls[0]
 
+    # restart recreates all containers or one service; stop halts them cleanly.
+    # Neither touches .env, state/ nor Docker volumes.
+    (install_dir / "state").mkdir()
+    (install_dir / "state" / "keep.txt").write_text("keep-state\n", encoding="utf-8")
+    env_before = _read(install_dir / ".env")
+
+    restart_all = _run_powershell(
+        exe, ["-File", str(install_dir / "harpy.ps1"), "restart"], env=env, cwd=other_dir
+    )
+    assert restart_all.returncode == 0, restart_all.stdout + restart_all.stderr
+    restart_one = _run_powershell(
+        exe,
+        ["-File", str(install_dir / "harpy.ps1"), "restart", "hermes"],
+        env=env,
+        cwd=other_dir,
+    )
+    assert restart_one.returncode == 0, restart_one.stdout + restart_one.stderr
+    stop = _run_powershell(
+        exe, ["-File", str(install_dir / "harpy.ps1"), "stop"], env=env, cwd=other_dir
+    )
+    assert stop.returncode == 0, stop.stdout + stop.stderr
+
+    calls = [line.strip() for line in _read(docker_log).splitlines()]
+    assert len(calls) == 5, calls
+    assert re.search(r"compose .* up -d --force-recreate$", calls[2])
+    assert re.search(r"compose .* up -d --force-recreate hermes$", calls[3])
+    assert re.search(r"compose .* stop$", calls[4])
+    for call in calls[2:]:
+        assert "--env-file" in call
+        assert "--project-directory" in call
+        assert "--volumes" not in call
+        assert not re.search(r"\bdown\b", call)
+    assert _read(install_dir / ".env") == env_before
+    assert _read(install_dir / "state" / "keep.txt") == "keep-state\n"
+
+    # Invalid restart/stop arguments are rejected before touching docker.
+    for bad_args in (
+        ["restart", "--remove-orphans"],
+        ["restart", "hermes", "worker"],
+        ["restart", "bad;name"],
+        ["stop", "worker"],
+    ):
+        invalid = _run_powershell(
+            exe,
+            ["-File", str(install_dir / "harpy.ps1"), *bad_args],
+            env=env,
+            cwd=other_dir,
+        )
+        assert invalid.returncode == 2, (bad_args, invalid.stdout + invalid.stderr)
+    assert [line.strip() for line in _read(docker_log).splitlines()] == calls
+
     # Default command and `start` forward arguments to run-harpy.ps1.
     default_start = _run_powershell(
         exe, ["-File", str(install_dir / "harpy.ps1")], env=env, cwd=other_dir
@@ -931,9 +991,257 @@ def test_harpy_cli_and_shims_support_all_subcommands(tmp_path):
     )
     assert help_result.returncode == 0
     assert "Usage:" in help_result.stdout
+    assert "harpy restart" in help_result.stdout
+    assert "harpy stop" in help_result.stdout
 
     unknown = _run_powershell(
         exe, ["-File", str(install_dir / "harpy.ps1"), "nope"], env=env, cwd=other_dir
     )
     assert unknown.returncode == 2
     assert "unknown command" in (unknown.stdout + unknown.stderr)
+
+
+# ── Windows PowerShell 5.1 native stderr handling ────────────────────────────
+
+_VALID_ENV = (
+    "AWS_ACCESS_KEY_ID=real-aws-key\n"
+    "AWS_SECRET_ACCESS_KEY=real-aws-secret\n"
+    "SQS_QUEUE_URL=https://sqs.sa-east-1.amazonaws.com/111122223333/harpy-bot-queue\n"
+    "TELEGRAM_BOT_TOKEN=123456:real-token\n"
+    "DEEPSEEK_API_KEY=sk-real-deepseek-key\n"
+    "LLM_MODEL=deepseek-flash\n"
+    "HERMES_DEFAULT_API_KEY=default-key-0123456789abcdef\n"
+    "HERMES_ADMIN_API_KEY=admin-key-0123456789abcdef\n"
+    "HERMES_GUEST_API_KEY=guest-key-0123456789abcdef\n"
+    "HERMES_CASA_API_KEY=casa-key-0123456789abcdef\n"
+    "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=strong-password\n"
+    "HERMES_DASHBOARD_BASIC_AUTH_SECRET=0123456789abcdef0123456789abcdef\n"
+    "LOCAL_DASHBOARD_HOST=harpy.localhost\n"
+)
+
+
+def _available_powershells() -> list[tuple[str, str]]:
+    shells: list[tuple[str, str]] = []
+    if os.name == "nt":
+        ps51 = shutil.which("powershell")
+        if ps51:
+            shells.append(("Windows PowerShell 5.1", ps51))
+    pwsh = shutil.which("pwsh")
+    if pwsh:
+        shells.append(("PowerShell 7+", pwsh))
+    return shells
+
+
+_POWERSHELL_SHELLS = _available_powershells() or [("none", "")]
+
+
+def _install_fake_docker_with_stderr(bin_dir: Path) -> None:
+    """Fake docker that writes compose progress to stderr like the real CLI."""
+    if os.name == "nt":
+        content = (
+            b"@echo off\r\n"
+            b"if \"%1\"==\"info\" exit /b 0\r\n"
+            b"echo FAKE-DOCKER %*>>\"%HARPY_FAKE_DOCKER_LOG%\"\r\n"
+            b"echo Image harness Pulling 1>&2\r\n"
+            b"echo Container harness Started 1>&2\r\n"
+            b"if \"%HARPY_FAKE_DOCKER_EXIT%\"==\"\" exit /b 0\r\n"
+            b"exit /b %HARPY_FAKE_DOCKER_EXIT%\r\n"
+        )
+        (bin_dir / "docker.cmd").write_bytes(content)
+    else:
+        content = (
+            "#!/bin/sh\n"
+            'if [ "$1" = "info" ]; then exit 0; fi\n'
+            "printf 'FAKE-DOCKER %s\\n' \"$*\" >> \"$HARPY_FAKE_DOCKER_LOG\"\n"
+            'echo "Image harness Pulling" >&2\n'
+            'echo "Container harness Started" >&2\n'
+            'exit "${HARPY_FAKE_DOCKER_EXIT:-0}"\n'
+        )
+        path = bin_dir / "docker"
+        path.write_text(content, encoding="ascii")
+        path.chmod(0o755)
+
+
+def _stderr_env(fake_bin: Path, docker_log: Path, exit_code: str = "0") -> dict[str, str]:
+    env = dict(os.environ)
+    env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+    env["HARPY_FAKE_DOCKER_LOG"] = str(docker_log)
+    env["HARPY_FAKE_DOCKER_EXIT"] = exit_code
+    return env
+
+
+@pytest.mark.parametrize(
+    "shell_name,exe", _POWERSHELL_SHELLS, ids=[name for name, _ in _POWERSHELL_SHELLS]
+)
+def test_run_harpy_handles_docker_stderr_under_stop_preference(tmp_path, shell_name, exe):
+    if not exe:
+        pytest.skip("PowerShell is not installed")
+    repo, fake_bin, docker_log = _setup_runner_repo(tmp_path)
+    (repo / ".env").write_text(_VALID_ENV, encoding="utf-8")
+    _install_fake_docker_with_stderr(fake_bin)
+    run_log = tmp_path / "run-harpy.log"
+    env = _stderr_env(fake_bin, docker_log)
+
+    result = _run_powershell(
+        exe,
+        ["-File", str(RUN_HARPY), "-RepoRoot", str(repo), "-SkipTasks", "-LogFile", str(run_log)],
+        env=env,
+    )
+
+    assert result.returncode == 0, f"{shell_name}: {result.stdout}{result.stderr}"
+    combined = result.stdout + result.stderr
+    assert "NativeCommandError" not in combined
+    log = _read(run_log)
+    assert "docker: Image harness Pulling" in log
+    assert "docker: Container harness Started" in log
+    assert "Dashboard URL: http://harpy.localhost" in log
+    calls = [line.strip() for line in _read(docker_log).splitlines()]
+    assert len(calls) == 3, calls
+    assert re.search(r"compose .* pull$", calls[0])
+    assert re.search(r"compose .* up -d --remove-orphans$", calls[1])
+    assert re.search(r"compose .* ps$", calls[2])
+
+
+@pytest.mark.parametrize(
+    "shell_name,exe", _POWERSHELL_SHELLS, ids=[name for name, _ in _POWERSHELL_SHELLS]
+)
+def test_run_harpy_detects_docker_failure_from_exit_code_with_stderr(tmp_path, shell_name, exe):
+    if not exe:
+        pytest.skip("PowerShell is not installed")
+    repo, fake_bin, docker_log = _setup_runner_repo(tmp_path)
+    (repo / ".env").write_text(_VALID_ENV, encoding="utf-8")
+    _install_fake_docker_with_stderr(fake_bin)
+    run_log = tmp_path / "run-harpy.log"
+    env = _stderr_env(fake_bin, docker_log, exit_code="1")
+
+    result = _run_powershell(
+        exe,
+        ["-File", str(RUN_HARPY), "-RepoRoot", str(repo), "-SkipTasks", "-LogFile", str(run_log)],
+        env=env,
+    )
+
+    assert result.returncode == 1, f"{shell_name}: {result.stdout}{result.stderr}"
+    combined = result.stdout + result.stderr
+    assert "NativeCommandError" not in combined
+    log = _read(run_log)
+    assert "docker: Image harness Pulling" in log
+    assert "docker compose pull failed (exit code 1)" in log
+    calls = [line.strip() for line in _read(docker_log).splitlines()]
+    assert len(calls) == 1, calls
+    assert re.search(r"compose .* pull$", calls[0])
+
+
+@pytest.mark.parametrize(
+    "shell_name,exe", _POWERSHELL_SHELLS, ids=[name for name, _ in _POWERSHELL_SHELLS]
+)
+def test_harpy_cli_handles_docker_stderr_under_stop_preference(tmp_path, shell_name, exe):
+    if not exe:
+        pytest.skip("PowerShell is not installed")
+    install_dir = tmp_path / "install"
+    (install_dir / "scripts" / "windows").mkdir(parents=True)
+    shutil.copyfile(HARPY_CLI, install_dir / "scripts" / "windows" / "harpy-cli.ps1")
+    shutil.copyfile(ROOT_HARPY_PS1, install_dir / "harpy.ps1")
+    (install_dir / "docker-compose.yml").write_text("name: test\n", encoding="utf-8")
+    (install_dir / ".env").write_text("LOCAL_DASHBOARD_HOST=harpy.localhost\n", encoding="utf-8")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _install_fake_docker_with_stderr(fake_bin)
+    docker_log = tmp_path / "docker-calls.log"
+    env = _stderr_env(fake_bin, docker_log)
+
+    for args in (["status"], ["restart"], ["restart", "hermes"], ["stop"], ["logs", "worker"]):
+        result = _run_powershell(
+            exe, ["-File", str(install_dir / "harpy.ps1"), *args], env=env
+        )
+        assert result.returncode == 0, (shell_name, args, result.stdout + result.stderr)
+        assert "NativeCommandError" not in (result.stdout + result.stderr)
+        assert "Image harness Pulling" in result.stderr
+
+    calls = [line.strip() for line in _read(docker_log).splitlines()]
+    assert len(calls) == 5, calls
+    assert re.search(r"compose .* ps$", calls[0])
+    assert re.search(r"compose .* up -d --force-recreate$", calls[1])
+    assert re.search(r"compose .* up -d --force-recreate hermes$", calls[2])
+    assert re.search(r"compose .* stop$", calls[3])
+    assert re.search(r"compose .* logs -f worker$", calls[4])
+
+    # Non-zero exit codes propagate instead of surfacing NativeCommandError.
+    env = _stderr_env(fake_bin, docker_log, exit_code="3")
+    failed = _run_powershell(
+        exe, ["-File", str(install_dir / "harpy.ps1"), "restart"], env=env
+    )
+    assert failed.returncode == 3, f"{shell_name}: {failed.stdout}{failed.stderr}"
+    assert "NativeCommandError" not in (failed.stdout + failed.stderr)
+
+
+@pytest.mark.parametrize(
+    "shell_name,exe", _POWERSHELL_SHELLS, ids=[name for name, _ in _POWERSHELL_SHELLS]
+)
+def test_start_stack_and_rollback_handle_docker_stderr_under_stop_preference(
+    tmp_path, shell_name, exe
+):
+    if not exe:
+        pytest.skip("PowerShell is not installed")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _install_fake_docker_with_stderr(fake_bin)
+    docker_log = tmp_path / "docker-calls.log"
+    env = _stderr_env(fake_bin, docker_log)
+
+    stack_repo = tmp_path / "stack"
+    stack_repo.mkdir()
+    shutil.copyfile(COMPOSE, stack_repo / "docker-compose.yml")
+    (stack_repo / ".env").write_text(_VALID_ENV, encoding="utf-8")
+    stack_log = tmp_path / "stack.log"
+    stack = _run_powershell(
+        exe,
+        [
+            "-File",
+            str(WINDOWS_SCRIPTS / "start-stack.ps1"),
+            "-RepoRoot",
+            str(stack_repo),
+            "-DockerWaitSeconds",
+            "5",
+            "-PollSeconds",
+            "1",
+            "-LogFile",
+            str(stack_log),
+        ],
+        env=env,
+    )
+    assert stack.returncode == 0, f"{shell_name}: {stack.stdout}{stack.stderr}"
+    assert "NativeCommandError" not in (stack.stdout + stack.stderr)
+    assert "docker: Image harness Pulling" in _read(stack_log)
+
+    rollback_repo = tmp_path / "rollback"
+    rollback_repo.mkdir()
+    shutil.copyfile(COMPOSE, rollback_repo / "docker-compose.yml")
+    (rollback_repo / ".env").write_text(_VALID_ENV + "HARPY_VERSION=latest\n", encoding="utf-8")
+    rollback_log = tmp_path / "rollback.log"
+    rollback = _run_powershell(
+        exe,
+        [
+            "-File",
+            str(WINDOWS_SCRIPTS / "rollback.ps1"),
+            "-Version",
+            "1.2.3",
+            "-RepoRoot",
+            str(rollback_repo),
+            "-LogFile",
+            str(rollback_log),
+        ],
+        env=env,
+    )
+    assert rollback.returncode == 0, f"{shell_name}: {rollback.stdout}{rollback.stderr}"
+    assert "NativeCommandError" not in (rollback.stdout + rollback.stderr)
+    rollback_text = _read(rollback_log)
+    assert "docker: Image harness Pulling" in rollback_text
+    assert "HARPY_VERSION=1.2.3" in _read(rollback_repo / ".env")
+    calls = [line.strip() for line in _read(docker_log).splitlines()]
+    assert any(re.search(r"compose .* pull hermes hermes-dashboard worker$", call) for call in calls)
+    assert any(
+        re.search(
+            r"compose .* up -d --force-recreate hermes hermes-dashboard worker$", call
+        )
+        for call in calls
+    )

@@ -521,6 +521,11 @@ still setting OpenRouter keep working while `DEEPSEEK_API_KEY` is empty/placehol
     `-SkipTasks` parse as named parameters (plain array splatting would pass them positionally);
   - `update [-Version vX.Y.Z] [-SkipTasks]` → `<install>\install.ps1 -InstallDir <install>` (which
     downloads/updates in place and runs `run-harpy.ps1`);
+  - `restart [service]` → `docker compose ... up -d --force-recreate [service]` (recreates all
+    containers, or just the named service, so `.env` changes are picked up; never removes volumes
+    or touches `.env`/`state`; validates the optional service name, exit 2 on invalid args);
+  - `stop` → `docker compose ... stop` (stops containers cleanly, keeps volumes/data; exit 2 on
+    unexpected args);
   - `status` → `docker compose ... ps`, installed release and `Dashboard URL: http://<host>`;
   - `logs [service...]` → `docker compose ... logs -f [service...]`;
   - `help` / `-h` / `--help`; unknown commands exit 2.
@@ -617,8 +622,9 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     Docker volumes, register the install directory in the **User** PATH without duplicates, and
     broadcast `WM_SETTINGCHANGE`. `harpy.cmd` / `harpy.ps1` must dispatch to
     `scripts/windows/harpy-cli.ps1` supporting `harpy`/`start`, `update` (in place, preserving
-    `.env`/`state`, then `run-harpy.ps1`), `status` (compose ps + dashboard URL) and `logs
-    [service]`. `test_windows_setup.py` guards invariants 15–18.
+    `.env`/`state`, then `run-harpy.ps1`), `restart [service]` (`up -d --force-recreate`, no
+    volume/env/state changes), `stop` (`compose stop`, no volume removal), `status` (compose ps +
+    dashboard URL) and `logs [service]`. `test_windows_setup.py` guards invariants 15–18.
 19. **Multi-provider routing:** every Hermes profile (default, admin, guest, casa) must render
     DeepSeek as the primary (`provider: deepseek`, default model `deepseek-flash`,
     `DEEPSEEK_BASE_URL`/`https://api.deepseek.com/v1`, `DEEPSEEK_API_KEY`) and, when a non-placeholder
@@ -703,8 +709,10 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
 - **`harpy.cmd` / `harpy.ps1` + `scripts/windows/harpy-cli.ps1`** — global `harpy` command from any
   working directory: `harpy` / `harpy start [args]` runs `run-harpy.ps1`; `harpy update
   [-Version vX.Y.Z] [-SkipTasks]` updates the Windows bundle in place preserving `.env`/`state`
-  and runs `run-harpy.ps1`; `harpy status` shows `docker compose ps`, installed release and
-  dashboard URL; `harpy logs [service]` tails container logs; `harpy help`.
+  and runs `run-harpy.ps1`; `harpy restart [service]` recreates containers with `docker compose
+  up -d --force-recreate` (optionally scoped to a service); `harpy stop` stops them with `docker
+  compose stop` without removing volumes; `harpy status` shows `docker compose ps`, installed
+  release and dashboard URL; `harpy logs [service]` tails container logs; `harpy help`.
 - **`run-harpy.ps1`** (root wrapper and `scripts/windows/run-harpy.ps1`) — idempotent all-in-one runner: Docker Desktop check/start/wait; `.env`
   create-or-merge (never overwrites values, appends new template keys such as `DEEPSEEK_API_KEY`,
   `DEEPSEEK_BASE_URL`, `XAI_API_KEY`, `XAI_BASE_URL`, `LLM_FALLBACK_MODEL`, auto-generates
@@ -807,6 +815,9 @@ harpy                                             # idempotent setup/update (run
 harpy start -SkipTasks                            # run-harpy.ps1 forwarding -SkipTasks
 harpy update                                      # download latest Windows bundle in place + run-harpy.ps1
 harpy update -Version v1.2.0                      # pinned bundle update
+harpy restart                                     # recreate all containers (picks up .env)
+harpy restart hermes                              # recreate one service only
+harpy stop                                        # stop containers cleanly (keeps volumes)
 harpy status                                      # docker compose ps + dashboard URL
 harpy logs worker                                 # tail container logs
 .\run-harpy.ps1                                   # idempotent setup/update (add -SkipTasks to skip tasks)
