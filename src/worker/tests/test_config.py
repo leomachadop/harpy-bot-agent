@@ -22,10 +22,12 @@ def test_from_env_applies_defaults():
     assert settings.telegram_send_interval_seconds == 1.0
     assert settings.typing_interval_seconds == 4.0
     assert settings.heartbeat_path == "/tmp/worker-heartbeat"
+    assert settings.workspaces_root == "/workspaces"
     assert settings.hermes_api_keys == {
         "admin": BASE_ENV["HERMES_ADMIN_API_KEY"],
         "guest": BASE_ENV["HERMES_GUEST_API_KEY"],
         "casa": BASE_ENV["HERMES_CASA_API_KEY"],
+        "partner": BASE_ENV["HERMES_PARTNER_API_KEY"],
     }
 
 
@@ -39,6 +41,7 @@ def test_from_env_parses_overrides():
             "MAX_MESSAGE_ATTEMPTS": "5",
             "HERMES_TIMEOUT_SECONDS": "120.5",
             "ACTIVITY_FILE_PATH": "/state/activity.heartbeat",
+            "WORKSPACES_ROOT": "/custom/workspaces",
             "LOG_LEVEL": "debug",
         }
     )
@@ -50,6 +53,7 @@ def test_from_env_parses_overrides():
     assert settings.max_message_attempts == 5
     assert settings.hermes_timeout_seconds == 120.5
     assert settings.activity_file_path == "/state/activity.heartbeat"
+    assert settings.workspaces_root == "/custom/workspaces"
     assert settings.log_level == "DEBUG"
 
 
@@ -63,6 +67,7 @@ def test_from_env_parses_overrides():
         "HERMES_ADMIN_API_KEY",
         "HERMES_GUEST_API_KEY",
         "HERMES_CASA_API_KEY",
+        "HERMES_PARTNER_API_KEY",
     ],
 )
 def test_missing_required_variable_names_only_the_variable(missing):

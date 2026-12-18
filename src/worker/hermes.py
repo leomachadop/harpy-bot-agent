@@ -53,11 +53,23 @@ class HermesClient:
     def close(self) -> None:
         self._client.close()
 
-    def chat(self, *, text: str, session_id: str, session_key: str) -> str:
-        """Send one user turn and return the assistant's final text reply."""
+    def chat(
+        self,
+        *,
+        text: str,
+        session_id: str,
+        session_key: str,
+        context: str | None = None,
+    ) -> str:
+        """Send one user turn and return the assistant's final text reply.
+
+        ``context`` is an optional request-context block (for example the
+        resolved per-user workspace path) prepended to the user message.
+        """
+        content = f"{context}\n\n{text}" if context else text
         payload = {
             "model": self._model_alias,
-            "messages": [{"role": "user", "content": text}],
+            "messages": [{"role": "user", "content": content}],
             "stream": False,
         }
         headers = {

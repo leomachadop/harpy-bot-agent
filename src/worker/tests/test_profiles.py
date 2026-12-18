@@ -14,10 +14,10 @@ from worker.profiles import (
 
 
 def test_profile_names_match_payload_contract():
-    assert PROFILE_NAMES == ("admin", "guest", "casa")
+    assert PROFILE_NAMES == ("admin", "guest", "casa", "partner")
 
 
-@pytest.mark.parametrize("profile", ["admin", "guest", "casa"])
+@pytest.mark.parametrize("profile", ["admin", "guest", "casa", "partner"])
 def test_profile_base_url_uses_multiplex_prefix(profile):
     assert profile_base_url("http://hermes:8642/", profile) == f"http://hermes:8642/p/{profile}"
     assert profile_base_url("http://hermes:8642", profile) == f"http://hermes:8642/p/{profile}"
@@ -32,13 +32,18 @@ def test_session_id_is_per_profile_and_chat():
     assert session_id_for("admin", 111) == "harpy-admin-111"
     assert session_id_for("guest", 111) == "harpy-guest-111"
     assert session_id_for("casa", -100999) == "harpy-casa--100999"
+    assert session_id_for("partner", 111) == "harpy-partner-111"
     assert session_id_for("admin", 111) != session_id_for("admin", 222)
+    assert session_id_for("partner", 111) != session_id_for("admin", 111)
 
 
-def test_session_key_per_chat_for_admin_and_guest():
+def test_session_key_per_chat_for_admin_guest_and_partner():
     assert session_key_for("admin", 111) == "harpy-admin-111"
     assert session_key_for("guest", 222) == "harpy-guest-222"
+    assert session_key_for("partner", 333) == "harpy-partner-333"
     assert session_key_for("guest", 222) != session_key_for("guest", 333)
+    assert session_key_for("partner", 333) != session_key_for("partner", 444)
+    assert session_key_for("partner", 333) != session_key_for("admin", 333)
 
 
 def test_casa_shares_household_memory_across_group_chats():

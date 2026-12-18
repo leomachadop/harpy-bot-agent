@@ -66,7 +66,9 @@ class FakeClient:
 
 class FakeRouter(ProfileRouter):
     def __init__(self):
-        super().__init__({name: FakeClient() for name in ("admin", "guest", "casa")})
+        super().__init__(
+            {name: FakeClient() for name in ("admin", "guest", "casa", "partner")}
+        )
         self.closed = False
 
     def close(self):

@@ -3,7 +3,7 @@
 #
 # Runs as root after the official stage2 setup and before the gateway (the
 # container CMD) starts. It renders the `default` profile and the `admin`,
-# `guest` and `casa` profiles from the templates baked into /opt/harpy.
+# `guest`, `casa` and `partner` profiles from the templates baked into /opt/harpy.
 set -eu
 
 # Secondary containers that share the data volume with the gateway (for example

@@ -26,6 +26,12 @@ from typing import Any, Callable
 from worker.logging_setup import error_status_code
 from worker.payload import IncomingMessage, PayloadError, parse_payload
 from worker.profiles import session_id_for, session_key_for
+from worker.workspaces import (
+    DEFAULT_WORKSPACES_ROOT,
+    build_prompt_with_context,
+    ensure_workspace,
+    format_workspace_context,
+)
 
 logger = logging.getLogger("worker.processor")
 
@@ -188,6 +194,16 @@ class MessageProcessor:
             client = self.router.client_for(profile)
             session_id = session_id_for(profile, incoming.chat_id)
             session_key = session_key_for(profile, incoming.chat_id)
+            workspace = ensure_workspace(
+                profile,
+                incoming.telegram_user_id,
+                workspaces_root=getattr(
+                    self.settings, "workspaces_root", DEFAULT_WORKSPACES_ROOT
+                ),
+            )
+            prompt_text = build_prompt_with_context(
+                incoming.text, format_workspace_context(workspace)
+            )
             with ProcessingHeartbeat(
                 self.sqs,
                 queue_url=self.settings.sqs_queue_url,
@@ -200,7 +216,7 @@ class MessageProcessor:
                     self.telegram, incoming.chat_id, self.settings.typing_interval_seconds
                 ):
                     reply_text = client.chat(
-                        text=incoming.text, session_id=session_id, session_key=session_key
+                        text=prompt_text, session_id=session_id, session_key=session_key
                     )
                 self._touch_activity()
                 self.telegram.send_message(incoming.chat_id, reply_text)

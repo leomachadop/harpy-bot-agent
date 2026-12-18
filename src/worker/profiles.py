@@ -1,20 +1,21 @@
 """Profile routing and Hermes session/memory identity rules.
 
-Profiles (``admin``, ``guest``, ``casa``) are isolated Hermes Agent profiles
-served by a single multiplexed Hermes gateway under ``/p/<profile>/...``.
+Profiles (``admin``, ``guest``, ``casa``, ``partner``) are isolated Hermes Agent
+profiles served by a single multiplexed Hermes gateway under
+``/p/<profile>/...``.
 
 - Session transcript (``X-Hermes-Session-Id``) is always per chat:
   ``harpy-<profile>-<chat_id>``.
-- Long-term memory scope (``X-Hermes-Session-Key``) is per chat for ``admin``
-  and ``guest``, and a single shared household scope for ``casa`` so every
-  group chat shares the same household memory.
+- Long-term memory scope (``X-Hermes-Session-Key``) is per chat for ``admin``,
+  ``guest`` and ``partner``, and a single shared household scope for ``casa`` so
+  every group chat shares the same household memory.
 """
 
 from __future__ import annotations
 
 from typing import Any, Mapping
 
-PROFILE_NAMES: tuple[str, ...] = ("admin", "guest", "casa")
+PROFILE_NAMES: tuple[str, ...] = ("admin", "guest", "casa", "partner")
 CASA_MEMORY_KEY = "harpy-casa-household"
 
 

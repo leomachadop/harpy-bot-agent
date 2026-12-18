@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -95,7 +96,7 @@ def _build(settings, *, hermes_error=None, on_chat=None, reply="Hermes reply", s
     sqs = sqs or FakeSqs(events)
     clients = {
         name: FakeHermesClient(events, name, reply=reply, error=hermes_error, on_chat=on_chat)
-        for name in ("admin", "guest", "casa")
+        for name in ("admin", "guest", "casa", "partner")
     }
     router = ProfileRouter(clients)
     processor = MessageProcessor(settings, sqs, telegram, router)
@@ -115,15 +116,78 @@ def test_success_flow_order_and_routing(settings):
         ("telegram", "sendMessage"),
         ("sqs", "delete"),
     ]
-    assert clients["admin"].calls == [
-        (SECRET_TEXT, f"harpy-admin-{CHAT_ID}", f"harpy-admin-{CHAT_ID}")
-    ]
+    assert len(clients["admin"].calls) == 1
+    prompt_text, session_id, session_key = clients["admin"].calls[0]
+    assert prompt_text.endswith(SECRET_TEXT)
+    assert f"profile: admin" in prompt_text
+    assert f"workspace: {settings.workspaces_root}" in prompt_text
+    assert session_id == f"harpy-admin-{CHAT_ID}"
+    assert session_key == f"harpy-admin-{CHAT_ID}"
     assert clients["guest"].calls == []
     assert clients["casa"].calls == []
+    assert clients["partner"].calls == []
     assert telegram.messages == [(CHAT_ID, "Hermes reply")]
     assert telegram.typing_calls == [(CHAT_ID, "typing")]
     assert sqs.deleted == ["receipt-handle-1"]
     assert sqs.visibility_calls == []
+
+
+def test_partner_profile_routes_to_partner_client(settings):
+    processor, _sqs, _telegram, clients, _events = _build(settings)
+    message = make_sqs_message(make_payload(profile="partner", chat_id=777, from_id=777))
+
+    assert processor.handle_message(message) == "replied"
+    assert len(clients["partner"].calls) == 1
+    prompt_text, session_id, session_key = clients["partner"].calls[0]
+    assert "profile: partner" in prompt_text
+    assert session_id == "harpy-partner-777"
+    assert session_key == "harpy-partner-777"
+    assert all(clients[name].calls == [] for name in ("admin", "guest", "casa"))
+
+
+def test_workspace_directory_is_created_and_injected(settings):
+    processor, _sqs, _telegram, clients, _events = _build(settings)
+    message = make_sqs_message(
+        make_payload(profile="admin", from_id=424242, chat_id=424242)
+    )
+
+    assert processor.handle_message(message) == "replied"
+    workspace = Path(settings.workspaces_root) / "424242"
+    assert workspace.is_dir()
+    prompt_text = clients["admin"].calls[0][0]
+    assert f"workspace: {workspace}" in prompt_text
+    assert "telegram_user_id: 424242" in prompt_text
+
+
+def test_casa_creates_shared_workspace_and_injects_both_paths(settings):
+    processor, _sqs, _telegram, clients, _events = _build(settings)
+    message = make_sqs_message(
+        make_payload(profile="casa", from_id=555, chat_id=-100555)
+    )
+
+    assert processor.handle_message(message) == "replied"
+    assert (Path(settings.workspaces_root) / "555").is_dir()
+    assert (Path(settings.workspaces_root) / "shared" / "casa").is_dir()
+    prompt_text = clients["casa"].calls[0][0]
+    assert f"workspace: {Path(settings.workspaces_root) / '555'}" in prompt_text
+    assert (
+        f"shared_workspace: {Path(settings.workspaces_root) / 'shared' / 'casa'}"
+        in prompt_text
+    )
+
+
+def test_path_traversal_telegram_user_id_is_discarded(settings):
+    processor, sqs, _telegram, clients, _events = _build(settings)
+    message = make_sqs_message(
+        make_payload(profile="admin", telegram_user_id="../escape")
+    )
+
+    outcome = processor.handle_message(message)
+
+    assert outcome == "discarded_invalid"
+    assert sqs.deleted == ["receipt-handle-1"]
+    assert all(client.calls == [] for client in clients.values())
+    assert not (Path(settings.workspaces_root).parent / "escape").exists()
 
 
 def test_casa_uses_shared_memory_key_and_per_chat_session(settings):
@@ -139,9 +203,19 @@ def test_casa_uses_shared_memory_key_and_per_chat_session(settings):
     processor.handle_message(group_b)
 
     assert clients["casa"].calls == [
-        ("user instruction here", "harpy-casa--100111", "harpy-casa-household"),
-        ("user instruction here", "harpy-casa--100222", "harpy-casa-household"),
+        (
+            clients["casa"].calls[0][0],
+            "harpy-casa--100111",
+            "harpy-casa-household",
+        ),
+        (
+            clients["casa"].calls[1][0],
+            "harpy-casa--100222",
+            "harpy-casa-household",
+        ),
     ]
+    assert clients["casa"].calls[0][0].endswith("user instruction here")
+    assert clients["casa"].calls[1][0].endswith("user instruction here")
 
 
 def test_guest_profile_routes_to_guest_client(settings):
@@ -149,9 +223,11 @@ def test_guest_profile_routes_to_guest_client(settings):
     message = make_sqs_message(make_payload(profile="guest", chat_id=555))
 
     assert processor.handle_message(message) == "replied"
-    assert clients["guest"].calls == [
-        ("user instruction here", "harpy-guest-555", "harpy-guest-555")
-    ]
+    assert len(clients["guest"].calls) == 1
+    prompt_text, session_id, session_key = clients["guest"].calls[0]
+    assert prompt_text.endswith("user instruction here")
+    assert session_id == "harpy-guest-555"
+    assert session_key == "harpy-guest-555"
     assert clients["admin"].calls == []
 
 
@@ -243,7 +319,9 @@ def test_success_resets_local_failure_counter(settings):
                 raise RuntimeError("temporary")
             return "ok"
 
-    router = ProfileRouter({name: FlakyHermes(name) for name in ("admin", "guest", "casa")})
+    router = ProfileRouter(
+        {name: FlakyHermes(name) for name in ("admin", "guest", "casa", "partner")}
+    )
     processor = MessageProcessor(settings, sqs, telegram, router)
 
     assert processor.handle_message(make_sqs_message(receive_count=1)) == "retry_scheduled"
