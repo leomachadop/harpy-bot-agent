@@ -1,0 +1,31 @@
+# Development override: build the custom images locally from source instead
+# of pulling the released GHCR images. Usage:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+#
+# The local images are tagged harpy-bot-hermes:local and harpy-bot-worker:local
+# and are excluded from Watchtower (the label is overridden to "false") so
+# auto-updates never replace a local build.
+
+services:
+  hermes:
+    image: harpy-bot-hermes:local
+    build:
+      context: ./docker/hermes
+      args:
+        HERMES_IMAGE: ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.7}
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+
+  hermes-dashboard:
+    image: harpy-bot-hermes:local
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+
+  worker:
+    image: harpy-bot-worker:local
+    build:
+      context: .
+      dockerfile: docker/worker/Dockerfile
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
