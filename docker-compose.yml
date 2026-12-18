@@ -63,6 +63,10 @@ services:
       HERMES_PARTNER_API_KEY: ${HERMES_PARTNER_API_KEY:?set HERMES_PARTNER_API_KEY in .env}
       # Docker CLI/Compose in the image talks only to the restricted socket proxy.
       DOCKER_HOST: tcp://docker-proxy:2375
+      # write_file/patch safe roots (os.pathsep-separated list, ":" on Linux):
+      # Hermes data, per-user workspaces and admin add-ons stay writable while
+      # the rest of the filesystem remains protected by Hermes' file safety.
+      HERMES_WRITE_SAFE_ROOT: "/opt/data:/workspaces:/addons"
       FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY:-}
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
     volumes:
@@ -90,8 +94,9 @@ services:
   docker-proxy:
     # Read-only Docker socket proxy for the admin-only add-ons zone. Only the
     # endpoints needed to manage auxiliary containers/images/networks are
-    # enabled; volume and swarm APIs stay blocked (VOLUMES=0, SWARM=0) so core
-    # volumes such as harpy_hermes_data cannot be deleted. Internal network
+    # enabled; volume, swarm and build APIs stay blocked (VOLUMES=0, SWARM=0,
+    # BUILD=0) so core volumes such as harpy_hermes_data cannot be deleted and
+    # accidental docker build / buildx calls are rejected. Internal network
     # only: never publish a host port for this service.
     image: tecnativa/docker-socket-proxy:v0.5.0
     container_name: harpy-docker-proxy
@@ -109,7 +114,8 @@ services:
       ALLOW_START: "1"
       ALLOW_STOP: "1"
       ALLOW_RESTARTS: "1"
-      # Hard-denied endpoints (defense in depth against volume/data deletion).
+      # Hard-denied endpoints (defense in depth against volume/data deletion
+      # and accidental custom builds: BUILD=0 blocks docker build / buildx).
       VOLUMES: "0"
       SWARM: "0"
       SECRETS: "0"

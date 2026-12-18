@@ -306,6 +306,14 @@ def test_toolset_policies_per_profile(seed_module, tmp_path):
         assert "hermes-api-server" not in config
 
 
+def test_write_safe_root_is_seeded_for_every_profile(seed_module, tmp_path):
+    seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
+    expected = "HERMES_WRITE_SAFE_ROOT=/opt/data:/workspaces:/addons"
+    for profile in PROFILES:
+        env_text = (_profile_dir(tmp_path, profile) / ".env").read_text(encoding="utf-8")
+        assert expected in env_text
+
+
 def test_partner_profile_is_seeded_with_isolated_key_and_safe_toolset(seed_module, tmp_path):
     written = seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
 
@@ -355,7 +363,7 @@ def test_profile_rules_isolate_workspaces_and_addons(seed_module, tmp_path):
     ):
         assert protected in admin_soul
 
-    for profile in ("partner", "casa", "guest", "default"):
+    for profile in ("casa", "guest", "default"):
         directory = _profile_dir(tmp_path, profile)
         soul = (directory / "SOUL.md").read_text(encoding="utf-8")
         assert "/workspaces/<telegram_user_id>/" in soul
@@ -367,7 +375,22 @@ def test_profile_rules_isolate_workspaces_and_addons(seed_module, tmp_path):
             assert "/workspaces/shared/casa/" in soul
         else:
             assert "/workspaces/shared/casa/" not in soul
-        config = (directory / "config.yaml").read_text(encoding="utf-8")
+
+    partner_soul = (tmp_path / "profiles" / "partner" / "SOUL.md").read_text(encoding="utf-8")
+    assert "/workspaces/<telegram_user_id>/" in partner_soul
+    assert "/workspaces/shared/casa/" not in partner_soul
+    assert "DOCKER_HOST" not in partner_soul
+    assert "docker" in partner_soul.lower()
+    assert "container" in partner_soul.lower()
+    assert "/addons/" in partner_soul
+    assert "forbidden" in partner_soul.lower()
+    assert "*-partner" in partner_soul
+    assert "harpy_addons" in partner_soul
+    assert "*-primary" in partner_soul
+    assert "admin" in partner_soul
+
+    for profile in ("partner", "casa", "guest", "default"):
+        config = (_profile_dir(tmp_path, profile) / "config.yaml").read_text(encoding="utf-8")
         assert "disabled_toolsets:" in config
         for blocked in ("terminal", "file", "code_execution"):
             assert f"    - {blocked}\n" in config

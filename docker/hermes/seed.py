@@ -45,6 +45,10 @@ DEFAULT_XAI_MODEL = "grok-4.7"
 DEFAULT_API_SERVER_PORT = "8642"
 DEFAULT_MODEL_ALIAS = "hermes-agent"
 MIN_API_KEY_LENGTH = 16
+# Hermes parses HERMES_WRITE_SAFE_ROOT as an os.pathsep-separated list of
+# directory prefixes (":" on Linux). Container paths only; the rest of the
+# filesystem stays protected by Hermes' file safety checks.
+WRITE_SAFE_ROOT = "/opt/data:/workspaces:/addons"
 
 PRIMARY_PROVIDERS: tuple[str, ...] = ("deepseek", "openrouter", "xai")
 
@@ -301,6 +305,7 @@ def build_root_env(values: Mapping[str, Any]) -> str:
         "API_SERVER_HOST=0.0.0.0",
         f"API_SERVER_MODEL_NAME={DEFAULT_MODEL_ALIAS}",
         f"API_SERVER_KEY={values['api_keys'][DEFAULT_PROFILE]}",
+        f"HERMES_WRITE_SAFE_ROOT={WRITE_SAFE_ROOT}",
     ]
     lines.extend(_provider_env_lines(values))
     lines.extend(f"{key}={value}" for key, value in values["optional"].items())
@@ -311,6 +316,7 @@ def build_profile_env(values: Mapping[str, Any], profile: str) -> str:
     lines = [
         "API_SERVER_ENABLED=true",
         f"API_SERVER_KEY={values['api_keys'][profile]}",
+        f"HERMES_WRITE_SAFE_ROOT={WRITE_SAFE_ROOT}",
     ]
     lines.extend(_provider_env_lines(values))
     lines.extend(f"{key}={value}" for key, value in values["optional"].items())

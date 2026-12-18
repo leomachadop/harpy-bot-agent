@@ -85,8 +85,8 @@ from the repo/bundle folder or use `docker compose` directly.
 
 | Profile | Where it's used | What it can do |
 |---|---|---|
-| `admin` | your private chat | Full agent: shell/file tools inside the container, web, memory, todos, schedules, per-user workspaces and the admin add-ons zone — and can request PC shutdown when you ask explicitly |
-| `partner` | private chat for the household partner | Safe tools only: web, memory, todos, skills and reminders, with isolated sessions, memory and API key |
+| `admin` | your private chat | Full agent: shell/file tools inside the container, web, memory, todos, schedules, per-user workspaces and the admin add-ons zone (prebuilt images, Compose standard and plan-before-act governance) — and can request PC shutdown when you ask explicitly |
+| `partner` | private chat for the household partner | Safe tools only: web, memory, todos, skills and reminders, with isolated sessions, memory and API key; may consume only `*-partner` add-on services provisioned by `admin` (never Docker or `/addons/` management) |
 | `guest` | private chats for guests | Safe tools only: web, memory, todos, skills and reminders |
 | `casa` | group / supergroup chats | Same safe tools as `guest`, with one shared household memory |
 
@@ -105,17 +105,46 @@ transcript or memory. The internal `default` profile only serves the API listene
 - **Admin add-ons zone (`addons/`):** the `admin` profile can create, configure and run auxiliary
   Docker services through natural language in Telegram — for example WhatsApp bridges, Whisper
   transcription or custom MCP servers. Each service lives in its own self-contained folder under
-  `%USERPROFILE%\harpy-bot\addons\<service-name>\` (for example `addons\whatsapp-primary\`,
-  `addons\whatsapp-partner\` or `addons\whisper\`) with its own `docker-compose.yml` and configs,
-  and attaches to the shared `harpy_addons` network so it can reach `harpy-hermes` by container name.
+  `%USERPROFILE%\harpy-bot\addons\<name>\` (for example `addons\whatsapp-primary\`,
+  `addons\whatsapp-partner\` or `addons\whisper\`) managed by its own `docker-compose.yml` with an
+  explicit Compose project and container name, `restart: unless-stopped`, persistent data stored
+  inside the add-on folder, JSON log rotation (`max-size: "10m"`, `max-file: "3"`), a sensible
+  memory limit (`mem_limit`, e.g. `512m`–`1g` for lightweight services) and no host ports by
+  default (`127.0.0.1:<port>` only when you explicitly need local browser access). Every add-on
+  attaches to the shared `harpy_addons` network so it can reach `harpy-hermes` by container name.
+- **Add-on governance:** `admin` always prefers well-maintained prebuilt images and never runs
+  `docker build` / `docker buildx` unless no prebuilt image fits and you explicitly approve a
+  custom build (any temporary builder is cleaned up afterwards). Ephemeral test, probe or
+  inspection containers always use `--rm`, and leftover temporary containers are removed before
+  finishing without touching core `harpy-*` containers. Before creating or starting a new add-on,
+  `admin` sends a short summary in plain Brazilian Portuguese (image/tool, prebuilt vs. custom
+  build, approximate RAM/disk footprint and data path) and waits for your explicit approval; it
+  also talks to you in natural, non-technical Portuguese unless you ask for technical details or
+  logs. Because unattended `api_server` turns block raw `docker rm` as container destruction,
+  `admin` manages add-on lifecycle through Compose (`docker compose up -d --force-recreate`,
+  `docker compose up -d --remove-orphans` and `docker compose down --remove-orphans`) and never
+  relies on raw `docker rm`.
+- **Per-user add-on isolation:** you can ask `admin` for separate add-on instances per profile —
+  for example `addons\whatsapp-primary\` for `admin` and `addons\whatsapp-partner\` for `partner`,
+  each with its own container name, Compose project, data directory and credentials on
+  `harpy_addons`. When provisioning an add-on for `partner`, `admin` writes a short note with the
+  internal service URL and usage instructions in the partner workspace (or `/workspaces/shared/`
+  when appropriate) and never exposes `primary` or `admin` credentials. `partner` may consume only
+  its own `*-partner` services and is strictly forbidden from accessing `*-primary` or `admin`
+  add-ons.
 - **Docker safety:** the Hermes container never mounts the host Docker socket. It reaches Docker
   only through `docker-proxy` (`tecnativa/docker-socket-proxy`, internal network, no host port,
-  socket mounted read-only, volume and swarm APIs disabled) via `DOCKER_HOST=tcp://docker-proxy:2375`.
-  The `admin` prompt forbids touching core containers (`harpy-hermes`, `harpy-hermes-dashboard`,
+  socket mounted read-only, volume and swarm APIs disabled, and `BUILD=0` so `docker build` /
+  `buildx` calls are rejected by the proxy) via `DOCKER_HOST=tcp://docker-proxy:2375`. The `admin`
+  prompt forbids touching core containers (`harpy-hermes`, `harpy-hermes-dashboard`,
   `harpy-worker`, `harpy-caddy`, `harpy-watchtower`, `harpy-docker-proxy`) or the
   `harpy_hermes_data` volume, and asks for confirmation before destructive actions or heavy/exposed
-  containers. `partner`, `casa`, `guest` and `default` have no shell/file tools and are explicitly
-  forbidden from the add-ons zone and container-management commands.
+  containers. `HERMES_WRITE_SAFE_ROOT` is set to `/opt/data:/workspaces:/addons` (colon-separated
+  prefixes parsed by Hermes, also seeded in every profile `.env`), so `write_file`/`patch` work in
+  the Hermes data volume, per-user workspaces and add-ons while the rest of the container
+  filesystem stays protected. `partner`, `casa`, `guest` and `default` have no shell/file tools and
+  are explicitly forbidden from Docker, container management and the `/addons/` directory;
+  `partner` can only consume the `*-partner` services provisioned for it.
 
 ### DeepSeek + Grok fallback
 
@@ -174,8 +203,12 @@ are preserved, and you can force OpenRouter with `LLM_PROVIDER=openrouter`.
 - **Messages not answered** — `harpy logs worker`; check SQS credentials/queue URL and that the
   Telegram webhook is registered in `harpy-iac`.
 - **Add-on container issues** — check `harpy logs hermes` and `harpy logs docker-proxy`; the
-  `admin` profile manages add-ons under `/addons/<service-name>/` on the `harpy_addons` network and
-  cannot touch core HarpyBot containers or volumes.
+  `admin` profile manages add-ons under `/addons/<name>/` using the strict Compose standard on the
+  `harpy_addons` network, cannot run `docker build`/`buildx` through the proxy (`BUILD=0`) and
+  cannot touch core HarpyBot containers or volumes. It can write under `/opt/data`, `/workspaces`
+  and `/addons` (`HERMES_WRITE_SAFE_ROOT`), uses Compose lifecycle commands instead of raw
+  `docker rm`, and per-user add-ons stay isolated: `partner` only uses its own `*-partner`
+  services and never gets Docker or `/addons/` access.
 
 </details>
 
