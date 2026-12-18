@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from typing import Any
 
 NOISY_LOGGERS: tuple[str, ...] = (
     "httpx",
@@ -18,6 +19,19 @@ NOISY_LOGGERS: tuple[str, ...] = (
     "boto3",
     "s3transfer",
 )
+
+
+def error_status_code(exc: BaseException) -> Any:
+    """Safe status code for logs: HTTP status from our errors or botocore ClientError."""
+    value = getattr(exc, "status_code", None)
+    if value is not None:
+        return value
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        metadata = response.get("ResponseMetadata")
+        if isinstance(metadata, dict) and metadata.get("HTTPStatusCode") is not None:
+            return metadata["HTTPStatusCode"]
+    return "-"
 
 
 def configure_logging(level: str = "INFO") -> None:

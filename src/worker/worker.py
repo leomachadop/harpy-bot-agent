@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from worker.logging_setup import error_status_code
 from worker.processor import MessageProcessor
 
 logger = logging.getLogger("worker.loop")
@@ -90,10 +91,12 @@ class Worker:
                 except Exception as exc:  # noqa: BLE001 - keep polling after transient AWS errors
                     if self._stop_event.is_set():
                         break
+                    # Liveness: the loop is still running, even if SQS is unreachable.
+                    self.touch_heartbeat()
                     logger.warning(
                         "poll_failed error_type=%s status_code=%s",
                         type(exc).__name__,
-                        getattr(exc, "status_code", "-"),
+                        error_status_code(exc),
                     )
                     self._stop_event.wait(self.settings.poll_error_backoff_seconds)
         finally:

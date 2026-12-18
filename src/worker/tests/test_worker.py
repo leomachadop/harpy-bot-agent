@@ -127,7 +127,7 @@ def test_poll_once_processes_batch_serially(settings):
     assert len(telegram.messages) == 2
 
 
-def test_run_recovers_from_poll_errors_and_stops(settings):
+def test_run_recovers_from_poll_errors_and_stops(settings, tmp_path):
     tuned = settings.__class__(
         **{**settings.__dict__, "poll_error_backoff_seconds": 0.0}
     )
@@ -138,6 +138,8 @@ def test_run_recovers_from_poll_errors_and_stops(settings):
     worker.run(install_signal_handlers=False)
 
     assert len(sqs.receive_calls) == 2
+    # The poll error path still refreshes the liveness heartbeat.
+    assert (tmp_path / "worker.heartbeat").exists()
 
 
 def test_stop_event_ends_loop_before_first_poll(settings):

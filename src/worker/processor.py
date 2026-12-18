@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from worker.logging_setup import error_status_code
 from worker.payload import IncomingMessage, PayloadError, parse_payload
 from worker.profiles import session_id_for, session_key_for
 
@@ -30,8 +31,7 @@ logger = logging.getLogger("worker.processor")
 
 
 def _status_code(exc: BaseException) -> Any:
-    value = getattr(exc, "status_code", None)
-    return value if value is not None else "-"
+    return error_status_code(exc)
 
 
 class TypingIndicator:
