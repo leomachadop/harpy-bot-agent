@@ -40,10 +40,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python 3.13
+      - name: Setup Python 3.15
         uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.15"
 
       - name: Install test dependencies
         run: |
@@ -75,10 +75,10 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Setup Python 3.13
+      - name: Setup Python 3.15
         uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.15"
 
       - name: Compute next version
         id: version
@@ -106,7 +106,7 @@ jobs:
           asset="harpy-bot-windows-${TAG}.zip"
           # Only the files needed to run the stack on Windows, at the zip root.
           git archive --format=zip --output="$asset" HEAD -- \
-            docker-compose.yml Caddyfile .env.example scripts/windows README.md
+            docker-compose.yml Caddyfile .env.example run-harpy.ps1 scripts/windows README.md
           gh release upload "$TAG" "$asset" --clobber
 
       - name: Log in to GitHub Container Registry

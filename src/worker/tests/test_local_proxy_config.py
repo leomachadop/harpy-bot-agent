@@ -35,7 +35,7 @@ def test_caddy_binds_localhost_port_80_only_and_depends_on_dashboard():
     compose = _read("docker-compose.yml")
     caddy = _compose_section(compose, "caddy")
 
-    assert "image: caddy:2-alpine" in caddy
+    assert "image: caddy:2.11.9-alpine" in caddy
     assert "restart: unless-stopped" in caddy
     assert '- "127.0.0.1:80:80"' in caddy
     assert '- "./Caddyfile:/etc/caddy/Caddyfile:ro"' in caddy

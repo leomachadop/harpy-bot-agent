@@ -18,7 +18,10 @@ WORKER_DOCKERFILE = REPO_ROOT / "docker" / "worker" / "Dockerfile"
 HERMES_DOCKERFILE = REPO_ROOT / "docker" / "hermes" / "Dockerfile"
 WINDOWS_SCRIPTS = REPO_ROOT / "scripts" / "windows"
 RUN_HARPY = WINDOWS_SCRIPTS / "run-harpy.ps1"
+ROOT_RUN_HARPY = REPO_ROOT / "run-harpy.ps1"
 README = REPO_ROOT / "README.md"
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
 
 
 def _read(path: Path) -> str:
@@ -58,6 +61,9 @@ def test_hermes_volume_is_pinned_with_explicit_name():
 def test_no_windows_script_ever_removes_docker_volumes():
     scripts = sorted(WINDOWS_SCRIPTS.glob("*.ps1"))
     assert scripts, "expected scripts under scripts/windows"
+    # The root-level entrypoint wrapper must keep the same guarantees.
+    assert ROOT_RUN_HARPY.is_file()
+    scripts.append(ROOT_RUN_HARPY)
 
     forbidden = [
         re.compile(r"\bdown\b[^\r\n]*(?:-v\b|--volumes\b)", re.I),
@@ -182,6 +188,22 @@ def test_dockerfiles_only_copy_expected_runtime_files_and_no_secrets():
                 ), f"{dockerfile.name} embeds a secret-like ENV: {line}"
 
 
+def test_dockerfile_and_workflows_use_current_python_and_pinned_dependencies():
+    worker_dockerfile = _read(WORKER_DOCKERFILE)
+    assert worker_dockerfile.splitlines()[0].strip() == "FROM python:3.15-slim"
+
+    requirements = _read(REPO_ROOT / "requirements.txt")
+    assert "boto3>=1.45,<2" in requirements
+    assert "httpx>=0.29,<1" in requirements
+    dev_requirements = _read(REPO_ROOT / "requirements-dev.txt")
+    assert "pytest>=9,<10" in dev_requirements
+
+    for workflow_path in (CI_WORKFLOW, RELEASE_WORKFLOW):
+        workflow = _read(workflow_path)
+        assert 'python-version: "3.15"' in workflow
+        assert 'python-version: "3.13"' not in workflow
+
+
 # ── Windows runner (run-harpy.ps1) ───────────────────────────────────────────
 
 
@@ -235,6 +257,20 @@ def test_run_harpy_script_has_required_features():
     assert "LOCAL_DASHBOARD_HOST" in script
 
 
+def test_root_run_harpy_wrapper_forwards_to_scripts_windows_runner():
+    assert ROOT_RUN_HARPY.is_file()
+    wrapper = _read(ROOT_RUN_HARPY)
+
+    assert 'Join-Path' in wrapper
+    assert '"scripts"' in wrapper
+    assert '"windows"' in wrapper
+    assert '"run-harpy.ps1"' in wrapper
+    for parameter in ("$RepoRoot", "$DockerWaitSeconds", "$PollSeconds", "$SkipTasks", "$LogFile"):
+        assert parameter in wrapper
+    assert "& $runner @PSBoundParameters" in wrapper
+    assert "exit $LASTEXITCODE" in wrapper
+
+
 def test_run_harpy_powershell_syntax_is_valid():
     exe = _powershell_executable()
     if exe is None:
@@ -245,7 +281,8 @@ def test_run_harpy_powershell_syntax_is_valid():
         "[System.Management.Automation.Language.Parser]::ParseFile($env:HARPY_PS_FILE, [ref]$tokens, [ref]$errors) | Out-Null; "
         "if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { Write-Output $_.Message }; exit 1 }"
     )
-    for script in sorted(WINDOWS_SCRIPTS.glob("*.ps1")):
+    scripts = sorted(WINDOWS_SCRIPTS.glob("*.ps1")) + [ROOT_RUN_HARPY]
+    for script in scripts:
         env = dict(os.environ, HARPY_PS_FILE=str(script))
         result = _run_powershell(exe, ["-Command", command], env=env)
         assert result.returncode == 0, f"{script.name}: {result.stdout}{result.stderr}"
@@ -335,7 +372,7 @@ def test_run_harpy_rerun_preserves_env_appends_new_keys_and_updates_stack(tmp_pa
         "SQS_QUEUE_URL=https://sqs.sa-east-1.amazonaws.com/111122223333/harpy-bot-queue\n"
         "TELEGRAM_BOT_TOKEN=123456:real-token\n"
         "OPENROUTER_API_KEY=sk-or-real-key\n"
-        "LLM_MODEL=anthropic/claude-sonnet-4.6\n"
+        "LLM_MODEL=anthropic/claude-sonnet-5.5\n"
         "HERMES_DEFAULT_API_KEY=default-key-0123456789abcdef\n"
         "HERMES_ADMIN_API_KEY=admin-key-0123456789abcdef\n"
         "HERMES_GUEST_API_KEY=guest-key-0123456789abcdef\n"
@@ -381,9 +418,81 @@ def test_run_harpy_rerun_preserves_env_appends_new_keys_and_updates_stack(tmp_pa
     assert docker_log.read_text(encoding="utf-8").count("--remove-orphans") == 2
 
 
+def test_root_run_harpy_runs_from_bundle_root_and_forwards_parameters(tmp_path):
+    if _powershell_executable() is None:
+        pytest.skip("PowerShell is not installed")
+
+    bundle = tmp_path / "bundle"
+    (bundle / "scripts" / "windows").mkdir(parents=True)
+    shutil.copyfile(COMPOSE, bundle / "docker-compose.yml")
+    shutil.copyfile(REPO_ROOT / ".env.example", bundle / ".env.example")
+    shutil.copyfile(ROOT_RUN_HARPY, bundle / "run-harpy.ps1")
+    shutil.copyfile(RUN_HARPY, bundle / "scripts" / "windows" / "run-harpy.ps1")
+    (bundle / ".env").write_text(
+        "AWS_ACCESS_KEY_ID=real-aws-key\n"
+        "AWS_SECRET_ACCESS_KEY=real-aws-secret\n"
+        "SQS_QUEUE_URL=https://sqs.sa-east-1.amazonaws.com/111122223333/harpy-bot-queue\n"
+        "TELEGRAM_BOT_TOKEN=123456:real-token\n"
+        "OPENROUTER_API_KEY=sk-or-real-key\n"
+        "LLM_MODEL=anthropic/claude-sonnet-5.5\n"
+        "HERMES_DEFAULT_API_KEY=default-key-0123456789abcdef\n"
+        "HERMES_ADMIN_API_KEY=admin-key-0123456789abcdef\n"
+        "HERMES_GUEST_API_KEY=guest-key-0123456789abcdef\n"
+        "HERMES_CASA_API_KEY=casa-key-0123456789abcdef\n"
+        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=strong-password\n"
+        "HERMES_DASHBOARD_BASIC_AUTH_SECRET=0123456789abcdef0123456789abcdef\n"
+        "LOCAL_DASHBOARD_HOST=harpy.localhost\n",
+        encoding="utf-8",
+    )
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _install_fake_docker(fake_bin)
+    docker_log = tmp_path / "docker-calls.log"
+    custom_log = tmp_path / "custom-run.log"
+
+    exe = _powershell_executable()
+    assert exe is not None
+    env = dict(os.environ)
+    env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+    env["HARPY_FAKE_DOCKER_LOG"] = str(docker_log)
+    result = _run_powershell(
+        exe,
+        [
+            "-File",
+            str(bundle / "run-harpy.ps1"),
+            "-SkipTasks",
+            "-DockerWaitSeconds",
+            "42",
+            "-PollSeconds",
+            "1",
+            "-LogFile",
+            str(custom_log),
+        ],
+        env=env,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = [line.strip() for line in docker_log.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 3, calls
+    assert re.search(r"compose .* pull$", calls[0])
+    assert re.search(r"compose .* up -d --remove-orphans$", calls[1])
+    assert re.search(r"compose .* ps$", calls[2])
+    assert not any(re.search(r"\bdown\b", call) for call in calls)
+
+    log = _read(custom_log)
+    assert f"HarpyBot runner started (RepoRoot={bundle.resolve()})" in log
+    assert "Skipping Windows Task Scheduler setup (-SkipTasks)" in log
+    assert "Dashboard URL: http://harpy.localhost" in log
+    env_text = _read(bundle / ".env")
+    assert "AWS_ACCESS_KEY_ID=real-aws-key" in env_text
+    assert "LLM_MODEL=anthropic/claude-sonnet-5.5" in env_text
+
+
 def test_readme_documents_run_harpy_first_run_and_reruns():
     readme = _read(README)
 
     assert "run-harpy.ps1" in readme
+    assert ".\\run-harpy.ps1" in readme
     assert "harpy-bot-windows-vX.Y.Z.zip" in readme
     assert "re-run" in readme.lower() or "rerun" in readme.lower()

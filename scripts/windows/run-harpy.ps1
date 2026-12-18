@@ -27,7 +27,8 @@
       5. Prints the `docker compose ps` status table and the local dashboard
          URL (http://<LOCAL_DASHBOARD_HOST>, default http://harpy.localhost).
 
-    Logs go to <repo>\logs\run-harpy.log.
+    Logs go to <repo>\logs\run-harpy.log. The root-level .\run-harpy.ps1 is a
+    thin wrapper that forwards all parameters to this script.
 
 .PARAMETER RepoRoot
     Repository (or runtime bundle) root containing docker-compose.yml and
@@ -47,7 +48,10 @@
     Log file path. Defaults to <repo>\logs\run-harpy.log.
 
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\run-harpy.ps1
+    .\run-harpy.ps1
+
+.EXAMPLE
+    .\run-harpy.ps1 -SkipTasks
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\run-harpy.ps1 -SkipTasks
