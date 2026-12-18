@@ -95,7 +95,10 @@ def test_release_workflow_packages_and_attaches_windows_runtime_bundle():
         "docker-compose.yml",
         "Caddyfile",
         ".env.example",
+        "install.ps1",
         "run-harpy.ps1",
+        "harpy.cmd",
+        "harpy.ps1",
         "scripts/windows",
         "README.md",
     ):
@@ -359,11 +362,38 @@ def test_env_example_documents_release_and_watchtower_settings():
     assert "read:packages" in env_example
 
 
-def test_env_example_default_llm_model_is_a_current_openrouter_id():
+def test_env_example_documents_multi_provider_settings():
     env_example = _read(ENV_EXAMPLE)
 
-    assert "LLM_MODEL=anthropic/claude-sonnet-5.5" in env_example
+    assert "DEEPSEEK_API_KEY=replace-with-deepseek-api-key" in env_example
+    assert "DEEPSEEK_BASE_URL=https://api.deepseek.com/v1" in env_example
+    assert "LLM_MODEL=deepseek-flash" in env_example
+    assert "\nXAI_API_KEY=\n" in env_example
+    assert "XAI_BASE_URL=https://api.x.ai/v1" in env_example
+    assert "LLM_FALLBACK_MODEL=grok-4.7" in env_example
+    # Legacy OpenRouter settings stay documented as optional/backward compatible.
+    assert "\nOPENROUTER_API_KEY=\n" in env_example
+    assert "LLM_BASE_URL=https://openrouter.ai/api/v1" in env_example
     assert "anthropic/claude-sonnet-4.6" not in env_example
+    assert "openrouter" in env_example.lower()
+
+
+def test_compose_wires_deepseek_primary_and_xai_fallback_to_hermes_only():
+    compose = _read(COMPOSE)
+    hermes = _compose_section(compose, "hermes")
+    worker = _compose_section(compose, "worker")
+
+    assert "DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}" in hermes
+    assert "DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com/v1}" in hermes
+    assert "XAI_API_KEY: ${XAI_API_KEY:-}" in hermes
+    assert "XAI_BASE_URL: ${XAI_BASE_URL:-https://api.x.ai/v1}" in hermes
+    assert "LLM_MODEL: ${LLM_MODEL:-deepseek-flash}" in hermes
+    assert "LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-grok-4.7}" in hermes
+    assert "OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}" in hermes
+    assert "LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}" in hermes
+    # Provider credentials never reach the worker; only Hermes talks to the LLM APIs.
+    for key in ("DEEPSEEK_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY", "LLM_MODEL"):
+        assert key not in worker
 
 
 def test_rollback_script_pins_version_and_recreates_services():

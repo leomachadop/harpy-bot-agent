@@ -11,6 +11,15 @@ the managed files from the templates baked into the image:
 Persistent state (memories/, sessions/, state.db, skills/, logs/, ...) is
 never touched, so memory and sessions survive restarts and image upgrades.
 
+Model routing: DeepSeek is the primary provider (``deepseek-flash`` by
+default) and xAI Grok (``grok-4.7`` by default) is the automatic fallback via
+Hermes' native ``fallback_providers`` chain (triggered on rate limits, 5xx,
+overload or connection errors). When ``XAI_API_KEY`` is empty the profile is
+seeded with DeepSeek only (no fallback). Legacy OpenRouter installs keep
+working: when ``DEEPSEEK_API_KEY`` is empty/placeholder and
+``OPENROUTER_API_KEY`` is set, OpenRouter is selected as the primary provider
+using ``LLM_MODEL`` / ``LLM_BASE_URL``.
+
 Only the Python standard library is used (the script runs with the Python
 shipped in the Hermes image). Error messages name environment variables or
 paths only, never values.
@@ -21,16 +30,23 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Mapping
 
 DEFAULT_HERMES_HOME = "/opt/data"
 DEFAULT_SEED_DIR = "/opt/harpy/profiles"
-DEFAULT_LLM_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+DEFAULT_XAI_BASE_URL = "https://api.x.ai/v1"
+DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
+DEFAULT_XAI_MODEL = "grok-4.7"
 DEFAULT_API_SERVER_PORT = "8642"
 DEFAULT_MODEL_ALIAS = "hermes-agent"
 MIN_API_KEY_LENGTH = 16
+
+PRIMARY_PROVIDERS: tuple[str, ...] = ("deepseek", "openrouter", "xai")
 
 DEFAULT_PROFILE = "default"
 NAMED_PROFILES: tuple[str, ...] = ("admin", "guest", "casa")
@@ -44,8 +60,41 @@ PROFILE_KEY_ENV: dict[str, str] = {
 }
 OPTIONAL_ENV_KEYS: tuple[str, ...] = ("FIRECRAWL_API_KEY", "TAVILY_API_KEY")
 
+PROVIDER_KEY_ENV: dict[str, str] = {
+    "deepseek": "DEEPSEEK_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "xai": "XAI_API_KEY",
+}
+PROVIDER_BASE_URL_ENV: dict[str, str] = {
+    "deepseek": "DEEPSEEK_BASE_URL",
+    "openrouter": "LLM_BASE_URL",
+    "xai": "XAI_BASE_URL",
+}
+PROVIDER_HERMES_BASE_URL_ENV: dict[str, str] = {
+    "deepseek": "DEEPSEEK_BASE_URL",
+    "openrouter": "OPENROUTER_BASE_URL",
+    "xai": "XAI_BASE_URL",
+}
+PROVIDER_DEFAULT_BASE_URL: dict[str, str] = {
+    "deepseek": DEFAULT_DEEPSEEK_BASE_URL,
+    "openrouter": DEFAULT_OPENROUTER_BASE_URL,
+    "xai": DEFAULT_XAI_BASE_URL,
+}
+PROVIDER_DEFAULT_MODEL: dict[str, str] = {
+    "deepseek": DEFAULT_DEEPSEEK_MODEL,
+    "openrouter": "",
+    "xai": DEFAULT_XAI_MODEL,
+}
+
+PROVIDER_PLACEHOLDER = "__LLM_PROVIDER__"
 MODEL_PLACEHOLDER = "__LLM_MODEL__"
 BASE_URL_PLACEHOLDER = "__LLM_BASE_URL__"
+FALLBACK_BLOCK_PLACEHOLDER = "__FALLBACK_BLOCK__"
+
+# Values copied verbatim from .env.example are treated as unset so an existing
+# install updated with newly appended template keys keeps working until the
+# operator fills in the real key.
+_PLACEHOLDER_RE = re.compile(r"(?i)replace[-_ ]?(?:with|me)|change[-_ ]?me|your[-_]")
 
 
 class SeedError(Exception):
@@ -57,19 +106,91 @@ def validate_env(env: Mapping[str, str]) -> dict[str, Any]:
     api_keys = {
         profile: _required_key(env, PROFILE_KEY_ENV[profile]) for profile in MANAGED_PROFILES
     }
-    openrouter_key = _required_key(env, "OPENROUTER_API_KEY")
-    model = _required_value(env, "LLM_MODEL")
-    base_url = _optional_value(env, "LLM_BASE_URL") or DEFAULT_LLM_BASE_URL
-    if not (base_url.startswith("https://") or base_url.startswith("http://")):
-        raise SeedError("LLM_BASE_URL must start with http:// or https://")
+
+    provider_keys = {
+        provider: _provider_key(env, PROVIDER_KEY_ENV[provider])
+        for provider in PRIMARY_PROVIDERS
+    }
+    provider_base_urls = {
+        provider: _optional_value(env, PROVIDER_BASE_URL_ENV[provider])
+        for provider in PRIMARY_PROVIDERS
+    }
+    for provider, base_url in provider_base_urls.items():
+        if base_url:
+            _validate_base_url(base_url, PROVIDER_BASE_URL_ENV[provider])
+
+    requested_provider = _optional_value(env, "LLM_PROVIDER").lower()
+    if requested_provider:
+        if requested_provider not in PRIMARY_PROVIDERS:
+            raise SeedError("LLM_PROVIDER must be one of: deepseek, openrouter, xai")
+        provider = requested_provider
+        if not provider_keys[provider]:
+            raise SeedError(
+                f"missing required environment variable: {PROVIDER_KEY_ENV[provider]}"
+            )
+    elif provider_keys["deepseek"]:
+        provider = "deepseek"
+    elif provider_keys["openrouter"]:
+        # Backward compatibility: existing installs that still set
+        # OPENROUTER_API_KEY keep working without DEEPSEEK_API_KEY.
+        provider = "openrouter"
+    else:
+        raise SeedError(
+            "missing primary provider API key: set DEEPSEEK_API_KEY "
+            "(or OPENROUTER_API_KEY for legacy OpenRouter)"
+        )
+
+    raw_model = _optional_value(env, "LLM_MODEL")
+    if raw_model:
+        model = raw_model
+    elif PROVIDER_DEFAULT_MODEL[provider]:
+        model = PROVIDER_DEFAULT_MODEL[provider]
+    else:
+        raise SeedError("missing required environment variable: LLM_MODEL")
+
+    base_url = provider_base_urls[provider] or PROVIDER_DEFAULT_BASE_URL[provider]
+
+    fallback: dict[str, str] | None = None
+    if provider != "xai" and provider_keys["xai"]:
+        fallback_model = _optional_value(env, "LLM_FALLBACK_MODEL") or DEFAULT_XAI_MODEL
+        fallback_base_url = provider_base_urls["xai"] or DEFAULT_XAI_BASE_URL
+        fallback = {
+            "provider": "xai",
+            "model": fallback_model,
+            "base_url": fallback_base_url,
+        }
+
+    provider_credentials: dict[str, dict[str, str] | None] = {
+        "deepseek": _credential_entry(
+            provider_keys["deepseek"],
+            provider_base_urls["deepseek"] or DEFAULT_DEEPSEEK_BASE_URL,
+        ),
+        "openrouter": _credential_entry(
+            provider_keys["openrouter"],
+            provider_base_urls["openrouter"] or DEFAULT_OPENROUTER_BASE_URL,
+        ),
+        "xai": _credential_entry(
+            provider_keys["xai"],
+            provider_base_urls["xai"] or DEFAULT_XAI_BASE_URL,
+        ),
+    }
+
     optional = {key: _optional_value(env, key) for key in OPTIONAL_ENV_KEYS}
     return {
         "api_keys": api_keys,
-        "openrouter_key": openrouter_key,
+        "provider": provider,
         "model": model,
         "base_url": base_url,
+        "fallback": fallback,
+        "provider_credentials": provider_credentials,
         "optional": {key: value for key, value in optional.items() if value},
     }
+
+
+def _credential_entry(api_key: str, base_url: str) -> dict[str, str] | None:
+    if not api_key:
+        return None
+    return {"api_key": api_key, "base_url": base_url}
 
 
 def _clean(env: Mapping[str, str], name: str) -> str:
@@ -102,16 +223,74 @@ def _optional_value(env: Mapping[str, str], name: str) -> str:
     return value
 
 
-def render_config(template: str, *, model: str, base_url: str) -> str:
+def _provider_key(env: Mapping[str, str], name: str) -> str:
+    value = _optional_value(env, name)
+    if not value or _PLACEHOLDER_RE.search(value):
+        return ""
+    return value
+
+
+def _validate_base_url(base_url: str, name: str) -> None:
+    if not (base_url.startswith("https://") or base_url.startswith("http://")):
+        raise SeedError(f"{name} must start with http:// or https://")
+
+
+def render_config(
+    template: str,
+    *,
+    provider: str,
+    model: str,
+    base_url: str,
+    fallback: Mapping[str, str] | None = None,
+) -> str:
     """Replace the model placeholders with YAML-safe double-quoted scalars."""
-    for placeholder, name in (
-        (MODEL_PLACEHOLDER, "LLM_MODEL"),
-        (BASE_URL_PLACEHOLDER, "LLM_BASE_URL"),
+    for placeholder in (
+        PROVIDER_PLACEHOLDER,
+        MODEL_PLACEHOLDER,
+        BASE_URL_PLACEHOLDER,
+        FALLBACK_BLOCK_PLACEHOLDER,
     ):
         if placeholder not in template:
             raise SeedError(f"config template is missing the {placeholder} placeholder")
-    rendered = template.replace(MODEL_PLACEHOLDER, json.dumps(model))
-    return rendered.replace(BASE_URL_PLACEHOLDER, json.dumps(base_url))
+    rendered = template.replace(PROVIDER_PLACEHOLDER, json.dumps(provider))
+    rendered = rendered.replace(MODEL_PLACEHOLDER, json.dumps(model))
+    rendered = rendered.replace(BASE_URL_PLACEHOLDER, json.dumps(base_url))
+    fallback_block = _render_fallback_block(fallback)
+    # The placeholder occupies its own line in the templates; consume that line
+    # (plus its newline) so no stray blank/placeholder line remains when the
+    # fallback is disabled.
+    pattern = re.compile(re.escape(FALLBACK_BLOCK_PLACEHOLDER) + r"[ \t]*\r?\n")
+    if pattern.search(rendered):
+        rendered = pattern.sub(lambda _match: fallback_block, rendered, count=1)
+    else:
+        rendered = rendered.replace(FALLBACK_BLOCK_PLACEHOLDER, fallback_block.rstrip("\n"))
+    return rendered
+
+
+def _render_fallback_block(fallback: Mapping[str, str] | None) -> str:
+    if not fallback:
+        return ""
+    lines = [
+        "fallback_providers:",
+        f"  - provider: {json.dumps(fallback['provider'])}",
+        f"    model: {json.dumps(fallback['model'])}",
+        f"    base_url: {json.dumps(fallback['base_url'])}",
+    ]
+    return "\n".join(lines) + "\n\n"
+
+
+def _provider_env_lines(values: Mapping[str, Any]) -> list[str]:
+    lines: list[str] = []
+    credentials = values["provider_credentials"]
+    for provider in PRIMARY_PROVIDERS:
+        entry = credentials.get(provider)
+        if not entry:
+            continue
+        lines.append(f"{PROVIDER_KEY_ENV[provider]}={entry['api_key']}")
+        lines.append(
+            f"{PROVIDER_HERMES_BASE_URL_ENV[provider]}={entry['base_url']}"
+        )
+    return lines
 
 
 def build_root_env(values: Mapping[str, Any]) -> str:
@@ -121,9 +300,8 @@ def build_root_env(values: Mapping[str, Any]) -> str:
         "API_SERVER_HOST=0.0.0.0",
         f"API_SERVER_MODEL_NAME={DEFAULT_MODEL_ALIAS}",
         f"API_SERVER_KEY={values['api_keys'][DEFAULT_PROFILE]}",
-        f"OPENROUTER_API_KEY={values['openrouter_key']}",
-        f"OPENROUTER_BASE_URL={values['base_url']}",
     ]
+    lines.extend(_provider_env_lines(values))
     lines.extend(f"{key}={value}" for key, value in values["optional"].items())
     return "\n".join(lines) + "\n"
 
@@ -132,9 +310,8 @@ def build_profile_env(values: Mapping[str, Any], profile: str) -> str:
     lines = [
         "API_SERVER_ENABLED=true",
         f"API_SERVER_KEY={values['api_keys'][profile]}",
-        f"OPENROUTER_API_KEY={values['openrouter_key']}",
-        f"OPENROUTER_BASE_URL={values['base_url']}",
     ]
+    lines.extend(_provider_env_lines(values))
     lines.extend(f"{key}={value}" for key, value in values["optional"].items())
     return "\n".join(lines) + "\n"
 
@@ -172,7 +349,11 @@ def seed(
         template_dir = templates / profile
         config_template = (template_dir / "config.yaml").read_text(encoding="utf-8")
         config_text = render_config(
-            config_template, model=values["model"], base_url=values["base_url"]
+            config_template,
+            provider=values["provider"],
+            model=values["model"],
+            base_url=values["base_url"],
+            fallback=values["fallback"],
         )
         soul_text = (template_dir / "SOUL.md").read_text(encoding="utf-8")
         env_text = (

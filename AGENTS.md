@@ -4,8 +4,9 @@ Local runtime for the `@harpy_leo_bot` Telegram bot. It is the consumer side of
 [`leomachadop/harpy-iac`](https://github.com/leomachadop/harpy-iac): it long-polls
 `harpy-bot-queue` in AWS `sa-east-1`, validates the versioned `v=1` payload, routes each message
 to an isolated **Hermes Agent** profile (`admin`, `guest` or `casa`), and replies directly to the
-Telegram Bot API. Everything runs with Docker Compose on a Windows 11 host; LLM inference goes
-through **OpenRouter**.
+Telegram Bot API. Everything runs with Docker Compose on a Windows 11 host; LLM inference uses
+**DeepSeek** as the primary provider with automatic **xAI Grok** fallback (legacy OpenRouter config
+remains supported).
 
 ## Architecture
 
@@ -34,7 +35,8 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │     ├─ admin    /p/admin  hermes-api-server full toolset ── /state ──► ./state (bind mount) │
 │     ├─ guest    /p/guest  web, memory, todo, skills, cronjob                               │
 │     └─ casa     /p/casa   same safe toolset, shared household memory scope                  │
-│                              │ OpenRouter (LLM_BASE_URL, LLM_MODEL)                        │
+│                              │ DeepSeek primary + xAI Grok fallback (fallback_providers)   │
+│                              │ legacy OpenRouter still supported (LLM_PROVIDER=openrouter) │
 │                              ▼                                                             │
 │ hermes-dashboard (same image, command: dashboard --host 0.0.0.0 --port 9119 --no-open)     │
 │   shares harpy_hermes_data volume, basic auth (HERMES_DASHBOARD_BASIC_AUTH_*), expose 9119  │
@@ -52,7 +54,9 @@ Windows host: scripts\windows\shutdown-watchdog.ps1 → shutdown.exe /s /t 15
 ```
 README.md                          # user-facing overview and quick start
 AGENTS.md                          # this document (contracts, invariants and operations)
+install.ps1                        # self-contained installer/updater (one-liner via irm | iex)
 run-harpy.ps1                      # root entrypoint wrapper → scripts/windows/run-harpy.ps1
+harpy.cmd / harpy.ps1              # lightweight shims for the global `harpy` command
 docker-compose.yml                 # hermes, hermes-dashboard, caddy, watchtower, worker (GHCR images)
 docker-compose.dev.yml             # dev override: local build: for hermes and worker
 Caddyfile                          # http://{$LOCAL_DASHBOARD_HOST:harpy.localhost} → hermes-dashboard:9119
@@ -88,6 +92,8 @@ scripts/ci/
   next_version.py                  # Conventional Commits → next SemVer (release.yml)
 scripts/windows/
   run-harpy.ps1                    # idempotent all-in-one setup/update runner (called by root wrapper)
+  install.ps1                      # wrapper → root install.ps1 (same parameters/exit code)
+  harpy-cli.ps1                    # implementation of the global `harpy` command
   shutdown-watchdog.ps1            # watches state\shutdown.signal → shutdown /s /t <delay>
   start-stack.ps1                  # waits for docker info → docker compose up -d
   register-tasks.ps1               # registers HarpyBotAgent-Stack + HarpyBotAgent-ShutdownWatchdog
@@ -273,34 +279,52 @@ instead of binding a second port) and authenticates with its own `API_SERVER_KEY
    `skills/`, `logs/` persist). A validation failure aborts the hook (container boot fails visibly).
 4. The gateway starts and serves the four profiles.
 
-Environment for the seed (compose → `hermes` container): `OPENROUTER_API_KEY`, `LLM_MODEL`,
-`LLM_BASE_URL`, `HERMES_DEFAULT_API_KEY`, `HERMES_ADMIN_API_KEY`, `HERMES_GUEST_API_KEY`,
-`HERMES_CASA_API_KEY`, optional `FIRECRAWL_API_KEY`, `TAVILY_API_KEY`. No variable named
-`API_SERVER_KEY` is passed in the container env, which avoids the stage2 duplicate-key warning; the
-values live in the generated `.env` files (Hermes loads `$HERMES_HOME/.env` with override).
+Environment for the seed (compose → `hermes` container): `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`,
+`LLM_PROVIDER` (optional override), `LLM_MODEL`, `XAI_API_KEY` (optional), `XAI_BASE_URL`,
+`LLM_FALLBACK_MODEL`, legacy `OPENROUTER_API_KEY` / `LLM_BASE_URL`, `HERMES_DEFAULT_API_KEY`,
+`HERMES_ADMIN_API_KEY`, `HERMES_GUEST_API_KEY`, `HERMES_CASA_API_KEY`, optional
+`FIRECRAWL_API_KEY`, `TAVILY_API_KEY`. No variable named `API_SERVER_KEY` is passed in the
+container env, which avoids the stage2 duplicate-key warning; the values live in the generated
+`.env` files (Hermes loads `$HERMES_HOME/.env` with override).
 
 **Rendered files (per profile):**
 
 - default `.env`: `API_SERVER_ENABLED=true`, `API_SERVER_PORT=8642`, `API_SERVER_HOST=0.0.0.0`,
-  `API_SERVER_MODEL_NAME=hermes-agent`, `API_SERVER_KEY=<HERMES_DEFAULT_API_KEY>`,
-  `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL=<LLM_BASE_URL>`, optional web keys.
+  `API_SERVER_MODEL_NAME=hermes-agent`, `API_SERVER_KEY=<HERMES_DEFAULT_API_KEY>`, provider
+  credentials that are present (`DEEPSEEK_API_KEY` + `DEEPSEEK_BASE_URL`, `XAI_API_KEY` +
+  `XAI_BASE_URL`, legacy `OPENROUTER_API_KEY` + `OPENROUTER_BASE_URL`), optional web keys.
 - named profile `.env`: `API_SERVER_ENABLED=true`, `API_SERVER_KEY=<HERMES_<PROFILE>_API_KEY>`,
-  `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL`, optional web keys. No port/host (only the default
-  profile binds the listener).
+  same provider credentials, optional web keys. No port/host (only the default profile binds the
+  listener).
 - `config.yaml` (templates under `docker/hermes/templates/<profile>/`): `_config_version: 59`
-  (matching v1.0.7), `model.provider: openrouter`, `model.default: __LLM_MODEL__`,
-  `model.base_url: __LLM_BASE_URL__` (replaced with JSON-quoted YAML scalars), `platforms.api_server.enabled: true`,
-  `platform_toolsets`, optional `terminal` (admin: `backend: local`, `cwd: /opt/data`), optional
-  `agent.disabled_toolsets` (safe profiles).
+  (matching v1.0.7), `model.provider: __LLM_PROVIDER__`, `model.default: __LLM_MODEL__`,
+  `model.base_url: __LLM_BASE_URL__` (replaced with JSON-quoted YAML scalars),
+  `__FALLBACK_BLOCK__` replaced by a root-level `fallback_providers:` list
+  (`- provider: "xai"`, `model`, `base_url`) when the xAI key is set, or removed entirely when it
+  is empty/placeholder; `platforms.api_server.enabled: true`, `platform_toolsets`, optional
+  `terminal` (admin: `backend: local`, `cwd: /opt/data`), optional `agent.disabled_toolsets` (safe
+  profiles).
 - `SOUL.md`: admin persona with the shutdown-signal procedure; guest/casa safe-scope personas;
   default host-profile notice.
 
-**OpenRouter wiring.** `OPENROUTER_API_KEY` + `OPENROUTER_BASE_URL` in each profile's `.env` and
-`model.provider: openrouter`, `model.default: <LLM_MODEL>`, `model.base_url: <LLM_BASE_URL>` in
-`config.yaml`. Verified live against `nousresearch/hermes-agent:v1.0.7` with a stub endpoint:
-requests arrive at `<LLM_BASE_URL>/chat/completions` with `model=<LLM_MODEL>` and
-`Authorization: Bearer <OPENROUTER_API_KEY>`, and `X-Hermes-Session-Id` continues the transcript
-(second turn carried the first turn's messages).
+**Multi-provider routing (Hermes v1.0.7).** Native failover is configured at the config root with
+`fallback_providers:` (canonical in v1.0.7; the legacy single-dict `fallback_model` is merged by
+`fallback_config.get_fallback_chain`). Entries are `{provider, model, base_url?}`; triggers are
+HTTP 429/529/503 and connection failures. `smart_model_routing` is only an accepted legacy config
+key written by the setup wizard — core v1.0.7 has no routing implementation behind it. Defaults:
+primary `provider: deepseek`, `model: <LLM_MODEL>` (`deepseek-flash`), `base_url: <DEEPSEEK_BASE_URL>`
+(`https://api.deepseek.com/v1`); fallback `provider: xai`, `model: <LLM_FALLBACK_MODEL>`
+(`grok-4.7`), `base_url: <XAI_BASE_URL>` (`https://api.x.ai/v1`). Native provider profiles map
+`DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` and `XAI_API_KEY` / `XAI_BASE_URL` (xAI transport is
+`codex_responses`). When `XAI_API_KEY` is empty or matches the `.env.example` placeholder, the
+profile is seeded DeepSeek-only with no `fallback_providers` key (no crash). Legacy OpenRouter
+backward compatibility: when `DEEPSEEK_API_KEY` is empty/placeholder and `OPENROUTER_API_KEY` is
+set, `seed.py` selects `provider: openrouter` with `LLM_MODEL` / `LLM_BASE_URL`
+(`OPENROUTER_API_KEY` / `OPENROUTER_BASE_URL` in `.env`); `LLM_PROVIDER=deepseek|xai|openrouter`
+forces the primary explicitly. `LLM_MODEL` defaults to `deepseek-flash` for DeepSeek and is
+required for legacy OpenRouter. Verified against `nousresearch/hermes-agent:v1.0.7`: rendered
+configs for all four profiles pass `validate_config_structure` with no issues and
+`get_fallback_chain` returns the xAI entry when `XAI_API_KEY` is set (empty otherwise).
 
 **Healthcheck.** `curl -fsS http://127.0.0.1:8642/health` (no auth required); compose waits for
 `service_healthy` before starting the worker.
@@ -311,14 +335,14 @@ requests arrive at `<LLM_BASE_URL>/chat/completions` with `model=<LLM_MODEL>` an
 |---|---|---|---|
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | yes | no | no |
 | `TELEGRAM_BOT_TOKEN` | yes | **no** (single Telegram poller/sender) | no |
-| `OPENROUTER_API_KEY` | **no** | yes | no (env; the dashboard reads `/opt/data/.env` from the shared volume) |
+| `DEEPSEEK_API_KEY` / `XAI_API_KEY` / `OPENROUTER_API_KEY` | **no** | yes | no (env; the dashboard reads `/opt/data/.env` from the shared volume) |
 | `HERMES_*_API_KEY` | yes (all 4; uses 3) | yes (seed input only) | no |
 | `HERMES_DASHBOARD_BASIC_AUTH_USERNAME` / `_PASSWORD` / `_SECRET` | no | no | yes |
 
 `watchtower` only receives the optional GHCR credentials (`GHCR_USERNAME` / `GHCR_READ_TOKEN`,
 mapped to `REPO_USER` / `REPO_PASS`; empty `GHCR_READ_TOKEN` by default because the packages are
-public) and mounts `/var/run/docker.sock`; it never receives AWS, Telegram, OpenRouter, Hermes or
-dashboard secrets.
+public) and mounts `/var/run/docker.sock`; it never receives AWS, Telegram, provider LLM keys,
+Hermes or dashboard secrets.
 
 `hermes:8642` and `hermes-dashboard:9119` are reachable only on the compose network (no host port).
 The single host port published by the stack is Caddy on `127.0.0.1:80` (see below).
@@ -400,8 +424,9 @@ release-main` (no cancel) serializes merges so tags and images cannot race.
    `gh release create --generate-notes --verify-tag` creates the GitHub Release using
    `GITHUB_TOKEN` (`contents: write`). The workflow then builds
    `harpy-bot-windows-${TAG}.zip` with `git archive --format=zip` containing only
-   `docker-compose.yml`, `Caddyfile`, `.env.example`, `run-harpy.ps1`, `scripts/windows/` and
-   `README.md`, and uploads it with `gh release upload "$TAG" ... --clobber`.
+   `docker-compose.yml`, `Caddyfile`, `.env.example`, `install.ps1`, `run-harpy.ps1`, `harpy.cmd`,
+   `harpy.ps1`, `scripts/windows/` and `README.md`, and uploads it with
+   `gh release upload "$TAG" ... --clobber`.
 4. `docker/login-action@v3` logs in to `ghcr.io` with `GITHUB_TOKEN` (`packages: write`);
    `docker/setup-buildx-action@v3` enables the GHA cache; `docker/build-push-action@v6` builds and
    pushes `ghcr.io/leomachadop/harpy-bot-worker` (context `.`, `docker/worker/Dockerfile`) and
@@ -451,7 +476,54 @@ blank/placeholder, warns about other empty/placeholder required keys; (3) runs
 (4) unless `-SkipTasks`, registers/updates `HarpyBotAgent-Stack` (Startup/SYSTEM) and
 `HarpyBotAgent-ShutdownWatchdog` (Logon) through `register-tasks.ps1` (`-Force`, no duplicates;
 skipped with a warning when not elevated); (5) logs `docker compose ps` and the dashboard URL
-(`http://${LOCAL_DASHBOARD_HOST:-harpy.localhost}`); logs to `logs\run-harpy.log`.
+(`http://${LOCAL_DASHBOARD_HOST:-harpy.localhost}`); logs to `logs\run-harpy.log`. The required
+keys list includes `DEEPSEEK_API_KEY` (not the legacy `OPENROUTER_API_KEY`); existing `.env` files
+still setting OpenRouter keep working while `DEEPSEEK_API_KEY` is empty/placeholder because
+`seed.py` selects OpenRouter then.
+
+**Windows installer and global `harpy` CLI (`install.ps1`, `harpy.cmd`, `harpy.ps1`,
+`scripts/windows/harpy-cli.ps1`).**
+
+- Root `install.ps1` is intentionally self-contained so the remote one-liner works:
+  `irm https://raw.githubusercontent.com/leomachadop/harpy-bot-agent/main/install.ps1 | iex`
+  (when invoked through `iex` it never calls `exit`, which would close the caller's shell).
+  `scripts/windows/install.ps1` is a parameter/exit-code forwarding wrapper to root `install.ps1`.
+- Parameters: `-InstallDir`, `-Version` (`vX.Y.Z` or `X.Y.Z`, pinned; default latest GitHub Release),
+  `-ZipPath` (local bundle for offline install/update/tests), `-SkipRun`, `-SkipTasks`,
+  `-SkipPathRegistration`. Default directory: an existing HarpyBot install found on `PATH`
+  (detected by `harpy.cmd`/`harpy.ps1` + `scripts/windows/run-harpy.ps1` + `docker-compose.yml`),
+  otherwise `%USERPROFILE%\harpy-bot`; `-InstallDir` always wins.
+- Release download: `GET https://api.github.com/repos/leomachadop/harpy-bot-agent/releases/latest`
+  (User-Agent/API headers, TLS 1.2) and asset `harpy-bot-windows-<tag>.zip`; pinned tags download
+  directly from `https://github.com/leomachadop/harpy-bot-agent/releases/download/<tag>/harpy-bot-windows-<tag>.zip`.
+- Extraction: extracts with `[System.IO.Compression.ZipFile]::ExtractToDirectory` (PS 5.1-safe;
+  `Expand-Archive -Force` fails there with a 3-arg `ExtractToDirectory` overload error) into a GUID
+  temp directory, validates required runtime files
+  (`docker-compose.yml`, `Caddyfile`, `.env.example`, `run-harpy.ps1`, `install.ps1`, `harpy.cmd`,
+  `harpy.ps1`, `scripts/windows/run-harpy.ps1`, `scripts/windows/harpy-cli.ps1`), then copies
+  files into the install directory. `Test-ProtectedRelativePath` refuses `.env`, `state/**` and
+  `logs/**` from the archive, destination files are never deleted (so existing `.env`, `state/`,
+  `logs/` survive), `state/` is created if missing, `.harpy-version` records the installed tag,
+  extracted scripts are unblocked (`Unblock-File`), and installer logs go to `logs\install.log`.
+- PATH registration: `Merge-PathValue` deduplicates the install directory case-insensitively
+  (also collapsing duplicate entries) in the **User** PATH registry value
+  (`SetEnvironmentVariable("Path", ..., "User")`), updates the current process PATH, and broadcasts
+  `WM_SETTINGCHANGE` (`SendMessageTimeout(HWND_BROADCAST=0xffff, 0x001A, "Environment")`) so new
+  terminals pick up `harpy` immediately. No Machine-scope changes and no elevation required.
+- After install/update it runs `<install>\run-harpy.ps1` with `-SkipTasks` when requested (unless
+  `-SkipRun`), propagates the exit code, and never removes Docker volumes.
+- Shims: root `harpy.cmd` (invokes `powershell.exe -NoProfile -ExecutionPolicy Bypass -File
+  scripts\windows\harpy-cli.ps1 %*`) and root `harpy.ps1` (`& $cli @args`); both resolve
+  `scripts\windows\harpy-cli.ps1` relative to their own directory (or parent for a `bin\` layout) so
+  they work from any current directory. `harpy-cli.ps1` resolves the install root two levels above
+  its `scripts\windows` location and dispatches:
+  - no args / `start [args]` → `run-harpy.ps1` via child `powershell.exe -File` so flags such as
+    `-SkipTasks` parse as named parameters (plain array splatting would pass them positionally);
+  - `update [-Version vX.Y.Z] [-SkipTasks]` → `<install>\install.ps1 -InstallDir <install>` (which
+    downloads/updates in place and runs `run-harpy.ps1`);
+  - `status` → `docker compose ... ps`, installed release and `Dashboard URL: http://<host>`;
+  - `logs [service...]` → `docker compose ... logs -f [service...]`;
+  - `help` / `-h` / `--help`; unknown commands exit 2.
 
 **Watchtower (`container_name: harpy-watchtower`).**
 
@@ -502,7 +574,7 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
    unprivileged `hermes` user; the only host-facing mount is `./state:/state`. The worker gets
    `./state` only to refresh the best-effort `activity.heartbeat`.
 9. **Line endings:** `.gitattributes` forces LF for text (including the extension-less
-   `docker/hermes/50-harpy-profiles` hook) and CRLF for `*.ps1`.
+   `docker/hermes/50-harpy-profiles` hook) and CRLF for `*.ps1` and `*.cmd`.
 10. **No secrets in git:** `.env`, `.env.*` (except `.env.example`), `state/*` (except `.gitkeep`)
     and `logs/` are ignored.
 11. **Caddy is localhost-only:** the `caddy` service must publish only `127.0.0.1:80:80` (never
@@ -536,8 +608,28 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     only append newly introduced template keys, never use `--build`, never remove volumes, skip
     task registration with `-SkipTasks`, and print status + dashboard URL; `release.yml` must attach
     `harpy-bot-windows-vX.Y.Z.zip` with the minimal Windows runtime files, including the root
-    `run-harpy.ps1`.
-    `test_windows_setup.py` guards invariants 15–17.
+    `run-harpy.ps1`, `install.ps1`, `harpy.cmd` and `harpy.ps1`.
+18. **Windows installer and global `harpy` CLI:** root `install.ps1` (self-contained for
+    `irm ... | iex`) and `scripts/windows/install.ps1` (wrapper) must stay idempotent, accept
+    `-InstallDir` / `-Version` / `-ZipPath` / `-SkipRun` / `-SkipTasks` /
+    `-SkipPathRegistration`, auto-detect an existing install on PATH (default
+    `%USERPROFILE%\harpy-bot`), never overwrite `.env` or delete `state/`/`logs/`, never remove
+    Docker volumes, register the install directory in the **User** PATH without duplicates, and
+    broadcast `WM_SETTINGCHANGE`. `harpy.cmd` / `harpy.ps1` must dispatch to
+    `scripts/windows/harpy-cli.ps1` supporting `harpy`/`start`, `update` (in place, preserving
+    `.env`/`state`, then `run-harpy.ps1`), `status` (compose ps + dashboard URL) and `logs
+    [service]`. `test_windows_setup.py` guards invariants 15–18.
+19. **Multi-provider routing:** every Hermes profile (default, admin, guest, casa) must render
+    DeepSeek as the primary (`provider: deepseek`, default model `deepseek-flash`,
+    `DEEPSEEK_BASE_URL`/`https://api.deepseek.com/v1`, `DEEPSEEK_API_KEY`) and, when a non-placeholder
+    `XAI_API_KEY` is set, an automatic fallback via Hermes v1.0.7's native `fallback_providers`
+    entry (`provider: xai`, model `LLM_FALLBACK_MODEL` default `grok-4.7`, `XAI_BASE_URL` /
+    `https://api.x.ai/v1`). Empty/placeholder `XAI_API_KEY` must render DeepSeek-only without
+    `fallback_providers` and without failing. Legacy `.env` files with `OPENROUTER_API_KEY` must
+    keep working (OpenRouter selected when `DEEPSEEK_API_KEY` is absent/placeholder, or explicitly
+    with `LLM_PROVIDER=openrouter`), and provider credentials must never be passed to the worker.
+    `docker/hermes/seed.py` validates before writing and never echoes secret values;
+    `test_hermes_seed.py` and `test_release_config.py` guard these contracts.
 
 ## Testing
 
@@ -558,22 +650,32 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   - `test_worker.py` — receive kwargs (20 s long polling, `ApproximateReceiveCount`), batch
     processing, poll-error recovery, stop/signal handling, heartbeat failure logging, close.
   - `test_healthcheck.py` — fresh/stale/missing heartbeat and env handling.
-  - `test_hermes_seed.py` — rendered files, per-profile keys, toolset policies, env modes (POSIX),
-    declarative re-seed preserving memory/state, validation-before-write, CLI error output.
+  - `test_hermes_seed.py` — DeepSeek primary + xAI Grok `fallback_providers` rendering for all
+    profiles, DeepSeek-only mode when `XAI_API_KEY` is empty/placeholder, custom model/base URL
+    overrides, legacy OpenRouter compatibility and `LLM_PROVIDER` override, per-profile keys,
+    toolset policies, env modes (POSIX), declarative re-seed preserving memory/state,
+    validation-before-write, CLI error output.
   - `test_local_proxy_config.py` — Caddyfile route, pinned Caddy image bound to `127.0.0.1:80:80`
     only, dashboard internal-only with basic-auth env vars, `.env.example` dashboard settings,
     seed-hook skip flag/LF endings.
   - `test_release_config.py` — `next_version.py` bump rules (breaking/minor/patch/ignored/no tags) and
     git tag-range behavior; release workflow order/permissions/tags/GHA cache; Windows runtime zip
-    asset packaging (including root `run-harpy.ps1`); GHCR compose images without `build:`; dev
-    override; maintained `nickfedor/watchtower:1.25.1` image compatible with Docker Engine 29+ and
-    Watchtower label-only settings; `.env.example` (current `LLM_MODEL`) and rollback script wiring.
+    asset packaging (including root `install.ps1`, `run-harpy.ps1`, `harpy.cmd`, `harpy.ps1`);
+    GHCR compose images without `build:`; dev override; maintained
+    `nickfedor/watchtower:1.25.1` image compatible with Docker Engine 29+ and Watchtower label-only
+    settings; `.env.example` multi-provider settings (`DEEPSEEK_API_KEY`, `XAI_API_KEY`,
+    `LLM_MODEL=deepseek-flash`, `LLM_FALLBACK_MODEL=grok-4.7`, legacy `OPENROUTER_API_KEY`);
+    compose provider env wiring to `hermes` only; rollback script wiring.
   - `test_windows_setup.py` — pinned `harpy_hermes_data` volume, no volume-removal commands in any
-    Windows script (including the root wrapper), `.dockerignore` allowlists and Dockerfile
-    COPY/ENV hygiene, pinned Python 3.15 base image / workflow versions / dependency ranges,
-    `run-harpy.ps1` feature checks and root wrapper parameter forwarding, PowerShell syntax
-    validation, and (when PowerShell is available) behavioral first-run/re-run tests with a fake
-    Docker CLI.
+    Windows script (including root wrappers/installer/shims), `.dockerignore` allowlists and
+    Dockerfile COPY/ENV hygiene, pinned Python 3.15 base image / workflow versions / dependency
+    ranges, `run-harpy.ps1` feature checks and root wrapper parameter forwarding, PowerShell syntax
+    validation for all scripts, installer static contract (GitHub release download, PATH
+    deduplication/User scope/`WM_SETTINGCHANGE`, protected `.env`/`state`/`logs`), installer
+    behavioral tests with a fake release zip (`.env`/`state` preservation, malicious archive
+    entries ignored, idempotent re-runs, `run-harpy.ps1` invocation/exit code propagation), `harpy`
+    shim/CLI behavior for `start`/`update`/`status`/`logs`/`help` with a fake Docker CLI, and
+    `run-harpy.ps1` first-run/re-run tests with a fake Docker CLI.
 - Run locally: `python -m venv .venv && .venv\Scripts\python -m pip install -r requirements-dev.txt && .venv\Scripts\python -m pytest`.
   Code stays compatible with Python 3.11+ for local runs; CI and the worker image use 3.15.
 
@@ -587,10 +689,25 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   Conventional Commits → Git tag + GitHub Release (generated notes) + Windows runtime bundle →
   GHCR images (see [Automated releases, GHCR and Watchtower](#automated-releases-ghcr-and-watchtower)).
 
-## Windows host integration (`run-harpy.ps1`, `scripts/windows/`)
+## Windows host integration (`install.ps1`, `harpy`, `run-harpy.ps1`, `scripts/windows/`)
 
+- **`install.ps1`** (root self-contained implementation + `scripts/windows/install.ps1` wrapper) —
+  idempotent installer/updater with global `harpy` command: works via
+  `irm https://raw.githubusercontent.com/leomachadop/harpy-bot-agent/main/install.ps1 | iex` or
+  locally; default `%USERPROFILE%\harpy-bot` (override `-InstallDir`, auto-detect existing install
+  on PATH); downloads/latest or `-Version vX.Y.Z` GitHub Release `harpy-bot-windows-vX.Y.Z.zip`
+  (or local `-ZipPath`), copies runtime files without overwriting `.env` or touching `state/`/
+  `logs/`, writes `.harpy-version`, registers install dir in User PATH idempotently and broadcasts
+  `WM_SETTINGCHANGE`, then runs `run-harpy.ps1` (skip `-SkipRun`, forward `-SkipTasks`); logs to
+  `logs\install.log`.
+- **`harpy.cmd` / `harpy.ps1` + `scripts/windows/harpy-cli.ps1`** — global `harpy` command from any
+  working directory: `harpy` / `harpy start [args]` runs `run-harpy.ps1`; `harpy update
+  [-Version vX.Y.Z] [-SkipTasks]` updates the Windows bundle in place preserving `.env`/`state`
+  and runs `run-harpy.ps1`; `harpy status` shows `docker compose ps`, installed release and
+  dashboard URL; `harpy logs [service]` tails container logs; `harpy help`.
 - **`run-harpy.ps1`** (root wrapper and `scripts/windows/run-harpy.ps1`) — idempotent all-in-one runner: Docker Desktop check/start/wait; `.env`
-  create-or-merge (never overwrites values, appends new template keys, auto-generates
+  create-or-merge (never overwrites values, appends new template keys such as `DEEPSEEK_API_KEY`,
+  `DEEPSEEK_BASE_URL`, `XAI_API_KEY`, `XAI_BASE_URL`, `LLM_FALLBACK_MODEL`, auto-generates
   `HERMES_DASHBOARD_BASIC_AUTH_SECRET`, warns on placeholder required keys); `docker compose pull`
   + `up -d --remove-orphans`; Task Scheduler register/update via `register-tasks.ps1` unless
   `-SkipTasks`; status table + dashboard URL; logs to `logs\run-harpy.log`.
@@ -627,9 +744,71 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   processed message); (3) disabled by default, enabled via `-IdleTimeoutMinutes`. Any future option
   must keep `shutdown.signal` as the primary path and the stale-signal safeguard.
 
+## Host prerequisites, IAM, dashboard login and backups
+
+- **Windows host:** Windows 11 with Docker Desktop (WSL2 backend) and Docker Compose v2; port 80 on
+  localhost must be free for Caddy (`127.0.0.1:80`). The installer/CLI requires Windows PowerShell
+  5.1+ and needs no elevation for User PATH registration (Task Scheduler `SYSTEM`/AtStartup
+  registration does require elevation).
+- **AWS/Telegram side:** `harpy-iac` deployed in `sa-east-1` with the `harpy-bot-queue` SQS queue
+  and the Telegram webhook registered; bot token from BotFather (`@harpy_leo_bot`). Minimal IAM
+  policy for the AWS user whose access key goes into `.env` (queue-only permissions):
+
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "HarpyBotQueueConsume",
+        "Effect": "Allow",
+        "Action": [
+          "sqs:ReceiveMessage",
+          "sqs:DeleteMessage",
+          "sqs:GetQueueAttributes",
+          "sqs:ChangeMessageVisibility"
+        ],
+        "Resource": "arn:aws:sqs:sa-east-1:<AWS_ACCOUNT_ID>:harpy-bot-queue"
+      }
+    ]
+  }
+  ```
+
+  Replace `<AWS_ACCOUNT_ID>`. No `sqs:SendMessage`, no wildcard resource.
+- **LLM keys:** `DEEPSEEK_API_KEY` (primary; default `deepseek-flash`), optional `XAI_API_KEY`
+  (Grok fallback; default `grok-4.7`), legacy `OPENROUTER_API_KEY` with `LLM_MODEL` / `LLM_BASE_URL`.
+- **Dashboard login:** `http://harpy.localhost` (or `LOCAL_DASHBOARD_HOST`), basic-auth username
+  `HERMES_DASHBOARD_BASIC_AUTH_USERNAME` (default `admin`) and password
+  `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD`. `HERMES_DASHBOARD_BASIC_AUTH_SECRET` signs session
+  cookies and is auto-generated by `run-harpy.ps1` when blank/placeholder. Non-`*.localhost` custom
+  hostnames require a Windows `hosts` entry pointing to `127.0.0.1` (RFC 6761 resolves
+  `*.localhost` natively). The dashboard has no host port and is reachable only through Caddy.
+- **Watchtower and public GHCR packages:** the release packages are intended to be public; after the
+  first release set both packages to Public once (GitHub → profile → Packages → package → Package
+  settings → Change visibility → Public) so Watchtower and `docker compose pull` pull anonymously
+  with `GHCR_READ_TOKEN=` empty. For private packages set `GHCR_USERNAME` / `GHCR_READ_TOKEN`
+  (classic PAT with only `read:packages`) or mount a Docker `config.json` at `/config.json`.
+- **Backups:** `harpy_hermes_data` holds memories, sessions, `state.db`, skills and profile config;
+  `.env` (and host `state/`, `logs/`) live on the Windows host. Back up the volume with:
+
+  ```powershell
+  docker run --rm -v harpy_hermes_data:/data -v ${PWD}:/backup alpine tar czf /backup/harpy-data.tgz -C /data .
+  ```
+
+  Keep a copy of `.env` alongside the archive. Restore by extracting the archive into a fresh
+  `harpy_hermes_data` volume before starting the stack (managed profile files are re-seeded at
+  boot).
+
 ## Operations quick reference
 
 ```powershell
+irm https://raw.githubusercontent.com/leomachadop/harpy-bot-agent/main/install.ps1 | iex   # install/update + `harpy` on PATH
+.\install.ps1                                     # local installer/updater (-InstallDir/-Version/-ZipPath)
+harpy                                             # idempotent setup/update (runs run-harpy.ps1, same as `harpy start`)
+harpy start -SkipTasks                            # run-harpy.ps1 forwarding -SkipTasks
+harpy update                                      # download latest Windows bundle in place + run-harpy.ps1
+harpy update -Version v1.2.0                      # pinned bundle update
+harpy status                                      # docker compose ps + dashboard URL
+harpy logs worker                                 # tail container logs
 .\run-harpy.ps1                                   # idempotent setup/update (add -SkipTasks to skip tasks)
 docker compose up -d                              # start (pulls GHCR images per HARPY_VERSION)
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build   # local dev build

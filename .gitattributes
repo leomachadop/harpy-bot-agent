@@ -3,5 +3,6 @@
 * text=auto eol=lf
 docker/hermes/50-harpy-profiles text eol=lf
 
-# Windows PowerShell scripts keep native CRLF endings.
+# Windows PowerShell scripts and cmd shims keep native CRLF endings.
 *.ps1 text eol=crlf
+*.cmd text eol=crlf

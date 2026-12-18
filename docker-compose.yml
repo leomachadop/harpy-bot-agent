@@ -34,8 +34,19 @@ services:
       com.centurylinklabs.watchtower.enable: "true"
     command: ["gateway", "run"]
     environment:
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:?set OPENROUTER_API_KEY in .env}
-      LLM_MODEL: ${LLM_MODEL:?set LLM_MODEL in .env}
+      # Primary LLM provider: DeepSeek (https://api.deepseek.com/v1, default model deepseek-flash).
+      # Legacy OpenRouter installs keep working: when DEEPSEEK_API_KEY is absent/placeholder,
+      # seed.py selects OpenRouter as the primary provider using OPENROUTER_API_KEY/LLM_MODEL.
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
+      # Optional fallback provider: xAI Grok (leave XAI_API_KEY empty to run DeepSeek-only).
+      XAI_API_KEY: ${XAI_API_KEY:-}
+      XAI_BASE_URL: ${XAI_BASE_URL:-https://api.x.ai/v1}
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-grok-4.7}
+      # Legacy OpenRouter credentials (optional, kept for backward compatibility).
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}
       HERMES_DEFAULT_API_KEY: ${HERMES_DEFAULT_API_KEY:?set HERMES_DEFAULT_API_KEY in .env}
       HERMES_ADMIN_API_KEY: ${HERMES_ADMIN_API_KEY:?set HERMES_ADMIN_API_KEY in .env}
