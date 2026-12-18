@@ -6,6 +6,14 @@
 # `guest` and `casa` profiles from the templates baked into /opt/harpy.
 set -eu
 
+# Secondary containers that share the data volume with the gateway (for example
+# the dashboard service) set HARPY_SKIP_PROFILE_SEED=1 so only the gateway
+# container rewrites the managed profile files.
+if [ "${HARPY_SKIP_PROFILE_SEED:-0}" = "1" ]; then
+    echo "[harpy] profile seeding skipped (HARPY_SKIP_PROFILE_SEED=1)"
+    exit 0
+fi
+
 exec /opt/hermes/.venv/bin/python /opt/harpy/seed.py \
     --seed-dir /opt/harpy/profiles \
     --hermes-home "${HERMES_HOME:-/opt/data}"

@@ -1,0 +1,14 @@
+# Local-only reverse proxy for the Hermes Dashboard.
+#
+# Routes http://harpy.localhost (or the hostname in LOCAL_DASHBOARD_HOST) to
+# the hermes-dashboard container on the internal compose network.
+#
+# - The site is explicitly declared as http:// so Caddy serves plain HTTP on
+#   port 80 (published only on 127.0.0.1) and never tries to obtain a
+#   certificate.
+# - reverse_proxy forwards WebSocket upgrades transparently and keeps the
+#   original Host header, so the dashboard sees the same origin the browser
+#   used (http://<LOCAL_DASHBOARD_HOST>).
+http://{$LOCAL_DASHBOARD_HOST:harpy.localhost} {
+	reverse_proxy hermes-dashboard:9119
+}

@@ -9,7 +9,12 @@ name: harpy-bot-agent
 # the default profile plus the isolated admin, guest and casa profiles. Only
 # the worker container talks to SQS and Telegram; Hermes is reachable only on
 # the internal compose network and every /p/<profile>/ route requires that
-# profile's own API_SERVER_KEY. No ports are published to the host.
+# profile's own API_SERVER_KEY.
+#
+# The only host port published by the stack is Caddy on 127.0.0.1:80, a
+# local-only reverse proxy for the Hermes Dashboard at
+# http://<LOCAL_DASHBOARD_HOST> (default http://harpy.localhost). It is bound
+# to localhost explicitly and must never be changed to 0.0.0.0.
 
 services:
   hermes:
@@ -44,6 +49,63 @@ services:
       start_period: 90s
     mem_limit: 4g
     stop_grace_period: 30s
+
+  hermes-dashboard:
+    build:
+      context: ./docker/hermes
+      args:
+        HERMES_IMAGE: ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.7}
+    image: harpy-bot-hermes:local
+    container_name: harpy-hermes-dashboard
+    restart: unless-stopped
+    depends_on:
+      hermes:
+        condition: service_healthy
+    # Legacy Hermes web dashboard on port 9119 (machine-level management UI).
+    # It shares the hermes_data volume with the gateway and is reachable only
+    # on the compose network; Caddy publishes it at http://<LOCAL_DASHBOARD_HOST>.
+    command: ["dashboard", "--host", "0.0.0.0", "--port", "9119", "--no-open"]
+    environment:
+      # The gateway container owns profile seeding; do not rewrite /opt/data here.
+      HARPY_SKIP_PROFILE_SEED: "1"
+      # Hermes fails closed when the dashboard binds a non-loopback address
+      # without a sign-in provider; basic auth is the built-in local option.
+      HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${HERMES_DASHBOARD_BASIC_AUTH_USERNAME:-admin}
+      HERMES_DASHBOARD_BASIC_AUTH_PASSWORD: ${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD:?set HERMES_DASHBOARD_BASIC_AUTH_PASSWORD in .env}
+      HERMES_DASHBOARD_BASIC_AUTH_SECRET: ${HERMES_DASHBOARD_BASIC_AUTH_SECRET:?set HERMES_DASHBOARD_BASIC_AUTH_SECRET in .env}
+      # Public origin behind Caddy (also used for Host/Origin validation).
+      HERMES_DASHBOARD_PUBLIC_URL: http://${LOCAL_DASHBOARD_HOST:-harpy.localhost}
+    volumes:
+      - hermes_data:/opt/data
+    expose:
+      - "9119"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9119/api/status"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    mem_limit: 1g
+    stop_grace_period: 15s
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: harpy-caddy
+    restart: unless-stopped
+    depends_on:
+      hermes-dashboard:
+        condition: service_healthy
+    ports:
+      # Localhost only — never bind 0.0.0.0. Modern browsers resolve
+      # *.localhost to 127.0.0.1 natively, so no hosts-file entry is needed.
+      - "127.0.0.1:80:80"
+    environment:
+      LOCAL_DASHBOARD_HOST: ${LOCAL_DASHBOARD_HOST:-harpy.localhost}
+    volumes:
+      - "./Caddyfile:/etc/caddy/Caddyfile:ro"
+      - caddy_data:/data
+      - caddy_config:/config
+    mem_limit: 128m
 
   worker:
     build:
@@ -100,3 +162,7 @@ services:
 volumes:
   hermes_data:
     name: harpy_hermes_data
+  caddy_data:
+    name: harpy_caddy_data
+  caddy_config:
+    name: harpy_caddy_config
