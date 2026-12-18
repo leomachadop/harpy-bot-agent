@@ -187,7 +187,7 @@ git clone https://github.com/leomachadop/harpy-bot-agent.git
 cd harpy-bot-agent
 Copy-Item .env.example .env
 # Edit .env and fill in every required value. Generate four distinct Hermes keys, e.g.:
-#   -join ((48..57 + 97..102 | ForEach-Object { [char]$_ }) | Get-Random -Count 48)   # 48 hex chars
+#   -join (1..48 | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })   # 48 hex chars
 docker compose up -d --build
 docker compose ps
 ```

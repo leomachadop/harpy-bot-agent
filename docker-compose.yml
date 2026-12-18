@@ -82,6 +82,7 @@ services:
       TYPING_INTERVAL_SECONDS: ${TYPING_INTERVAL_SECONDS:-4.0}
       WORKER_HEARTBEAT_PATH: /tmp/worker-heartbeat
       WORKER_HEARTBEAT_MAX_AGE_SECONDS: ${WORKER_HEARTBEAT_MAX_AGE_SECONDS:-90}
+      ERROR_REPLY_TEXT: ${ERROR_REPLY_TEXT:-Sorry, I could not process your message right now. Please try again in a few minutes.}
       # Activity marker for a future host idle watchdog (unused today)
       ACTIVITY_FILE_PATH: /state/activity.heartbeat
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
