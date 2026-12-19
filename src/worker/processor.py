@@ -6,6 +6,10 @@ Order of operations on success:
 Failure policy:
     * Invalid payloads (schema mismatch) are discarded immediately without a
       Telegram reply, because the payload (including ``chat_id``) is untrusted.
+    * A Hermes HTTP 409 ``unknown_execution`` (a session paused after a
+      restart mid-turn) is recovered transparently: the conversation continues
+      on a forked session id (fresh id fallback) and the original turn is
+      retried once.
     * Processing failures are retried with a short visibility delay until
       ``max_message_attempts`` consecutive failures (tracked through SQS
       ``ApproximateReceiveCount`` plus a local fallback counter). On the final
@@ -23,9 +27,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from worker.hermes import HermesError, is_hermes_command
 from worker.logging_setup import error_status_code
 from worker.payload import IncomingMessage, PayloadError, parse_payload
-from worker.profiles import session_id_for, session_key_for
+from worker.profiles import session_key_for
+from worker.sessions import DEFAULT_SESSION_STATE_PATH, SessionRegistry
 from worker.workspaces import (
     DEFAULT_WORKSPACES_ROOT,
     build_prompt_with_context,
@@ -38,6 +44,15 @@ logger = logging.getLogger("worker.processor")
 
 def _status_code(exc: BaseException) -> Any:
     return error_status_code(exc)
+
+
+def _is_paused_session_error(exc: BaseException) -> bool:
+    """True only for Hermes' HTTP 409 ``unknown_execution`` paused-session error."""
+    return (
+        isinstance(exc, HermesError)
+        and exc.status_code == 409
+        and exc.error_code == "unknown_execution"
+    )
 
 
 class TypingIndicator:
@@ -164,12 +179,16 @@ class MessageProcessor:
         router: Any,
         *,
         on_beat: Callable[[], None] | None = None,
+        session_registry: SessionRegistry | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
         self.telegram = telegram
         self.router = router
         self._on_beat = on_beat
+        self._sessions = session_registry or SessionRegistry(
+            getattr(settings, "session_state_path", DEFAULT_SESSION_STATE_PATH)
+        )
         self._failures: dict[str, int] = {}
         self._activity_warned = False
 
@@ -192,7 +211,7 @@ class MessageProcessor:
 
         try:
             client = self.router.client_for(profile)
-            session_id = session_id_for(profile, incoming.chat_id)
+            session_id = self._sessions.current(profile, incoming.chat_id)
             session_key = session_key_for(profile, incoming.chat_id)
             workspace = ensure_workspace(
                 profile,
@@ -201,9 +220,14 @@ class MessageProcessor:
                     self.settings, "workspaces_root", DEFAULT_WORKSPACES_ROOT
                 ),
             )
-            prompt_text = build_prompt_with_context(
-                incoming.text, format_workspace_context(workspace)
-            )
+            if is_hermes_command(incoming.text):
+                # Hermes slash control commands must reach the API untouched so
+                # any build that dispatches them recognizes the leading slash.
+                prompt_text = incoming.text
+            else:
+                prompt_text = build_prompt_with_context(
+                    incoming.text, format_workspace_context(workspace)
+                )
             with ProcessingHeartbeat(
                 self.sqs,
                 queue_url=self.settings.sqs_queue_url,
@@ -215,8 +239,13 @@ class MessageProcessor:
                 with TypingIndicator(
                     self.telegram, incoming.chat_id, self.settings.typing_interval_seconds
                 ):
-                    reply_text = client.chat(
-                        text=prompt_text, session_id=session_id, session_key=session_key
+                    reply_text = self._chat_with_recovery(
+                        client=client,
+                        profile=profile,
+                        chat_id=incoming.chat_id,
+                        text=prompt_text,
+                        session_id=session_id,
+                        session_key=session_key,
                     )
                 self._touch_activity()
                 self.telegram.send_message(incoming.chat_id, reply_text)
@@ -233,6 +262,87 @@ class MessageProcessor:
         self._failures.pop(sqs_message_id, None)
         logger.info("message_processed profile=%s", profile)
         return "replied"
+
+    def _chat_with_recovery(
+        self,
+        *,
+        client: Any,
+        profile: str,
+        chat_id: int,
+        text: str,
+        session_id: str,
+        session_key: str,
+    ) -> str:
+        """Send the turn; transparently recover a paused session once and retry."""
+        try:
+            return client.chat(
+                text=text, session_id=session_id, session_key=session_key
+            )
+        except HermesError as exc:
+            if not _is_paused_session_error(exc):
+                raise
+        return self._recover_paused_session(
+            client=client,
+            profile=profile,
+            chat_id=chat_id,
+            source_session_id=session_id,
+            session_key=session_key,
+            text=text,
+        )
+
+    def _recover_paused_session(
+        self,
+        *,
+        client: Any,
+        profile: str,
+        chat_id: int,
+        source_session_id: str,
+        session_key: str,
+        text: str,
+    ) -> str:
+        """Continue a paused session on a new id and retry the original turn once.
+
+        Hermes pauses a session after a restart mid-turn (``unknown_execution``)
+        and its OpenAI-compatible API does not execute gateway slash commands,
+        so a ``/discard`` turn cannot resolve it. Forking the transcript onto a
+        fresh session id keeps the conversation history; if the fork fails, a
+        fresh session id (same memory key) is used instead. The new id is
+        persisted before the retry so later messages and worker restarts stay on
+        the recovered session.
+        """
+        new_session_id = self._sessions.new_recovery_id(profile, chat_id)
+        method = "reset"
+        fork = getattr(client, "fork_session", None)
+        if callable(fork):
+            try:
+                fork(
+                    source_session_id=source_session_id,
+                    new_session_id=new_session_id,
+                )
+                method = "fork"
+            except Exception as exc:  # noqa: BLE001 - fall back to a fresh session
+                logger.warning(
+                    "session_recovery_fork_failed profile=%s error_type=%s status_code=%s",
+                    profile,
+                    type(exc).__name__,
+                    _status_code(exc),
+                )
+        self._sessions.activate(profile, chat_id, new_session_id)
+        try:
+            reply = client.chat(
+                text=text, session_id=new_session_id, session_key=session_key
+            )
+        except Exception as exc:  # noqa: BLE001 - normal retry/poison policy applies
+            logger.warning(
+                "session_recovery_failed profile=%s method=%s error_type=%s status_code=%s",
+                profile,
+                method,
+                type(exc).__name__,
+                _status_code(exc),
+            )
+            raise
+        logger.warning("session_auto_recovered profile=%s method=%s", profile, method)
+        return reply
 
     def _handle_failure(
         self,

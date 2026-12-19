@@ -23,6 +23,7 @@ def test_from_env_applies_defaults():
     assert settings.typing_interval_seconds == 4.0
     assert settings.heartbeat_path == "/tmp/worker-heartbeat"
     assert settings.workspaces_root == "/workspaces"
+    assert settings.session_state_path == "/state/hermes-sessions.json"
     assert settings.hermes_api_keys == {
         "admin": BASE_ENV["HERMES_ADMIN_API_KEY"],
         "guest": BASE_ENV["HERMES_GUEST_API_KEY"],
@@ -42,6 +43,7 @@ def test_from_env_parses_overrides():
             "HERMES_TIMEOUT_SECONDS": "120.5",
             "ACTIVITY_FILE_PATH": "/state/activity.heartbeat",
             "WORKSPACES_ROOT": "/custom/workspaces",
+            "HERMES_SESSION_STATE_PATH": "/state/sessions.json",
             "LOG_LEVEL": "debug",
         }
     )
@@ -54,6 +56,7 @@ def test_from_env_parses_overrides():
     assert settings.hermes_timeout_seconds == 120.5
     assert settings.activity_file_path == "/state/activity.heartbeat"
     assert settings.workspaces_root == "/custom/workspaces"
+    assert settings.session_state_path == "/state/sessions.json"
     assert settings.log_level == "DEBUG"
 
 

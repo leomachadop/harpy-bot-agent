@@ -82,9 +82,10 @@ src/worker/
   config.py                        # Settings.from_env (errors name variables only)
   payload.py                       # parse_payload + IncomingMessage (v=1 contract)
   profiles.py                      # PROFILE_NAMES, session_id_for/session_key_for, ProfileRouter
+  sessions.py                      # active session ids per chat + persisted 409 recovery overrides
   workspaces.py                    # /workspaces/<telegram_user_id> validation + context injection
   telegram.py                      # TelegramClient, split_message, utf16_length
-  hermes.py                        # HermesClient, extract_reply_text
+  hermes.py                        # HermesClient, fork_session, extract_reply_text, error codes
   processor.py                     # TypingIndicator, ProcessingHeartbeat, MessageProcessor
   worker.py                        # Worker: long-poll loop, heartbeat file, signals
   healthcheck.py                   # python -m worker.healthcheck
@@ -201,9 +202,16 @@ Profiles are isolated Hermes Agent profiles served by one multiplexed gateway:
   with `profile`, `telegram_user_id`, the resolved `workspace` path
   (`/workspaces/<telegram_user_id>`) and, for `casa`, `shared_workspace` (`/workspaces/shared/casa`).
   `HermesClient.chat(..., context=...)` supports the same prepending directly for API callers.
+  Raw Hermes slash control commands (`/reset`, `/discard`, `/new`, …; leading whitespace and
+  `@bot` mention allowed, paths like `/usr/bin` excluded) are forwarded untouched without the
+  context block so Hermes can recognize them natively.
 - Response: `choices[0].message.content` (string or list of `text`/`output_text` parts), stripped;
-  empty content, invalid JSON and non-200 raise `HermesError` with only a safe message and optional
-  `status_code`.
+  empty content, invalid JSON and non-200 raise `HermesError` with only a safe message, optional
+  `status_code` and the safe OpenAI-style `error.code` token in `error_code` (for example
+  `unknown_execution` on HTTP 409), never the response body.
+- Session fork: `HermesClient.fork_session(source_session_id=..., new_session_id=...)` posts
+  `{"session_id": new_session_id}` to `POST {HERMES_BASE_URL}/p/{profile}/api/sessions/<id>/fork`
+  (Hermes' native transcript fork) so a paused session's conversation can continue on a fresh id.
 - Timeouts: read timeout `HERMES_TIMEOUT_SECONDS` (default 300 s), connect timeout
   `HERMES_CONNECT_TIMEOUT_SECONDS` (default 10 s).
 
@@ -226,7 +234,22 @@ Per SQS message (`MessageProcessor.handle_message`):
    Hermes and refreshes every `TYPING_INTERVAL_SECONDS` (default 4 s) from a daemon thread until
    the Hermes call returns; typing errors are swallowed (best effort).
 7. `client.chat(text=..., session_id=..., session_key=...)` with the workspace context block
-   prepended to the user message.
+   prepended to the user message (raw Hermes slash control commands are sent without the context
+   block). The active session id comes from `SessionRegistry` (base `harpy-<profile>-<chat_id>` by
+   default; a persisted override after recovery, stored at `HERMES_SESSION_STATE_PATH`, default
+   `/state/hermes-sessions.json`, best effort/in-memory fallback).
+   - **Paused-session auto-recovery:** only when Hermes answers HTTP 409 with error code
+     `unknown_execution` (a session paused after Hermes restarted mid-turn; unrelated 409/4xx/5xx
+     errors are never retried or masked), the worker forks the transcript to a fresh session id
+     `harpy-<profile>-<chat_id>-r<12 hex>` via `POST .../api/sessions/<id>/fork` (falling back to
+     the fresh id when the fork fails), persists the new id, logs a structured warning
+     `session_auto_recovered profile=… method=fork|reset`, and retries the original turn once on the
+     new id with the same `X-Hermes-Session-Key`. A failed post-recovery retry logs
+     `session_recovery_failed` and follows the normal failure policy below (the fork failure is
+     logged as `session_recovery_fork_failed`). Note: Hermes v1.0.7's API server disables gateway
+     slash commands on API turns (`allow_gateway_control=False`), so a `/discard` turn over
+     `/v1/chat/completions` queues as regular input and returns the same 409; forking/continuing on
+     a fresh session id is the only HTTP recovery path that keeps the chat moving.
 8. `telegram.send_message(chat_id, reply)`.
 9. `sqs.delete_message(ReceiptHandle)` — delete failures are logged (`delete_failed`) but the
    outcome stays `replied`; SQS may redeliver (at-least-once semantics, documented).
@@ -267,8 +290,9 @@ long Hermes turns, so a stale file means the worker is stuck.
 - `httpx`, `httpcore`, `h11`, `urllib3`, `botocore`, `boto3`, `s3transfer` are pinned to WARNING so
   request URLs (the Telegram token is part of the URL path) and AWS request headers are never logged.
 - Never log: message text, `chat_id`, `from_id`, `message_id` (Telegram), workspace user ids,
-  tokens, API keys, `str(exc)` or tracebacks. Allowed: profile name, attempt counts, SQS/HTTP
-  status codes, exception type names, outcome labels.
+  session ids, tokens, API keys, `str(exc)` or tracebacks. Allowed: profile name, attempt counts,
+  SQS/HTTP status codes, exception type names, error-code tokens and outcome labels (including
+  `session_auto_recovered`, `session_recovery_failed`, `session_recovery_fork_failed`).
 - `ConfigError`, `PayloadError`, `HermesError`, `TelegramError` and `SeedError` messages are built
   from variable names, reason codes and status codes only.
 
@@ -806,6 +830,18 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     consume only its own `*-partner` services and is forbidden from accessing `*-primary` or
     `admin` add-ons. `install.ps1` and `run-harpy.ps1` preserve `addons/` on updates.
     `test_partner_addons_config.py` and `test_hermes_seed.py` guard these invariants.
+23. **Transparent paused-session recovery and slash commands:** `HermesError` carries only the safe
+    OpenAI-style `error.code` token alongside `status_code`; the worker auto-recovers only on HTTP
+    409 with `error_code == "unknown_execution"` by forking the transcript onto a fresh session id
+    (fallback: fresh session id) via `HermesClient.fork_session`, persisting the per-chat override
+    in `SessionRegistry` (`HERMES_SESSION_STATE_PATH`, default `/state/hermes-sessions.json`,
+    mounted `./state:/state`), logging `session_auto_recovered profile=… method=fork|reset`, and
+    retrying the original turn once with the same session key; a failed retry logs
+    `session_recovery_failed` and falls through to the normal retry/poison-pill policy. Raw Hermes
+    slash control commands (`/reset`, `/discard`, `/new`, …) are forwarded without the injected
+    request-context block while regular messages keep it. Unrelated 4xx/5xx responses and other
+    409 error codes never trigger recovery. `test_processor.py`, `test_hermes.py` and
+    `test_sessions.py` guard these contracts.
 
 ## Testing
 
@@ -830,10 +866,15 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     Docker/`/addons/` management).
   - `test_telegram.py` — UTF-16 splitting (newlines, spaces, hard cut, emoji), pacing, 429
     `retry_after`, error safety, token never logged.
-  - `test_hermes.py` — request shape, headers, URL prefix, error mapping, response extraction.
+  - `test_hermes.py` — request shape, headers, URL prefix, error mapping, safe `error_code`
+    extraction, session fork endpoint/error safety, slash-command detection, response extraction.
   - `test_processor.py` — success ordering, typing refresh/stop, retry/poison-pill paths, local
     failure counter, visibility heartbeat, invalid payload discard, delete/visibility failures,
-    activity file, privacy of logs.
+    activity file, privacy of logs, 409 `unknown_execution` auto-recovery (fork + retry, fresh
+    session fallback, retry-failure policy, strict scoping to 409 `unknown_execution`) and slash
+    command passthrough without context prefix.
+  - `test_sessions.py` — active session id resolution, recovery id format/uniqueness, persisted
+    override reload, corrupt/invalid state-file handling and in-memory degradation.
   - `test_worker.py` — receive kwargs (20 s long polling, `ApproximateReceiveCount`), batch
     processing, poll-error recovery, stop/signal handling, heartbeat failure logging, close.
   - `test_healthcheck.py` — fresh/stale/missing heartbeat and env handling.
