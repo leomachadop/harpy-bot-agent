@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import email
 import json
 import logging
@@ -9,6 +10,7 @@ import pytest
 
 from worker.logging_setup import configure_logging
 from worker.telegram import (
+    INVALID_EMBEDDED_IMAGE_TEXT,
     TELEGRAM_MAX_CAPTION_LENGTH,
     TELEGRAM_MAX_MESSAGE_LENGTH,
     TELEGRAM_MAX_PHOTO_BYTES,
@@ -661,3 +663,144 @@ def test_text_without_media_keeps_original_send_message_behavior():
         "text": "plain text",
         "link_preview_options": {"is_disabled": True},
     }
+
+
+# ── Inline base64 images ─────────────────────────────────────────────────────
+
+
+def test_parse_media_directives_extracts_inline_and_media_data_images():
+    png = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+    jpg = base64.b64encode(b"\xff\xd8\xff\xe0fake").decode("ascii")
+    png_uri = f"data:image/png;base64,{png}"
+    jpg_uri = f"data:image/jpg;base64,{jpg}"
+    reply = (
+        "Here are the pictures:\n"
+        f"![image]({png_uri})\n"
+        f"MEDIA:{jpg_uri}\n"
+        "Done."
+    )
+
+    text, media = parse_media_directives(reply)
+
+    assert text == "Here are the pictures:\nDone."
+    assert media == [png_uri, jpg_uri]
+
+
+def test_single_inline_base64_image_is_sent_as_photo_with_caption():
+    raw = b"\xff\xd8\xff\xe0fake-jpeg-bytes"
+    encoded = base64.b64encode(raw).decode("ascii")
+    wrapped = encoded[:8] + "\n" + encoded[8:12] + " " + encoded[12:]
+    client, recorded = _make_client(_ok)
+
+    sent = client.send_message(
+        -100999,
+        f"Look at this!\n![image](data:image/jpeg;base64,{wrapped})",
+        message_thread_id=42,
+    )
+
+    assert sent == 1
+    assert len(recorded) == 1
+    request = recorded[0]
+    assert str(request.url) == f"https://telegram.test/bot{BOT_TOKEN}/sendPhoto"
+    assert request.headers["content-type"].startswith("multipart/form-data; boundary=")
+    fields, files = _parse_multipart(request)
+    assert fields == {
+        "chat_id": "-100999",
+        "message_thread_id": "42",
+        "caption": "Look at this!",
+    }
+    assert files["photo"] == ("image.jpg", "image/jpeg", raw)
+    assert encoded.encode() not in request.content
+
+
+def test_multiple_inline_base64_images_send_text_then_each_photo():
+    png_raw = b"\x89PNG\r\n\x1a\nfirst"
+    webp_raw = b"RIFF....WEBPsecond"
+    png = base64.b64encode(png_raw).decode("ascii")
+    webp = base64.b64encode(webp_raw).decode("ascii")
+    client, recorded = _make_client(_ok, send_interval_seconds=0)
+
+    sent = client.send_message(
+        -100999,
+        "Two pictures\n"
+        f"![first](data:image/png;base64,{png})\n"
+        f"![second](data:image/webp;base64,{webp})",
+        message_thread_id=42,
+    )
+
+    assert sent == 3
+    assert len(recorded) == 3
+    text_payload = json.loads(recorded[0].content)
+    assert str(recorded[0].url).endswith("/sendMessage")
+    assert text_payload["text"] == "Two pictures"
+    assert text_payload["message_thread_id"] == 42
+    expected = [
+        ("image.png", "image/png", png_raw),
+        ("image.webp", "image/webp", webp_raw),
+    ]
+    for request, (filename, mime_type, raw) in zip(recorded[1:], expected):
+        assert str(request.url).endswith("/sendPhoto")
+        fields, files = _parse_multipart(request)
+        assert fields == {"chat_id": "-100999", "message_thread_id": "42"}
+        assert "caption" not in fields
+        assert files["photo"] == (filename, mime_type, raw)
+
+
+def test_invalid_base64_image_is_replaced_by_short_notice_without_leaking(caplog):
+    blob = "data:image/png;base64,!!!not-valid-base64!!!"
+    client, recorded = _make_client(_ok)
+
+    with caplog.at_level(logging.WARNING):
+        sent = client.send_message(
+            -100999,
+            f"Broken picture\n![image]({blob})",
+            message_thread_id=42,
+        )
+
+    assert sent == 1
+    assert len(recorded) == 1
+    assert str(recorded[0].url).endswith("/sendMessage")
+    payload = json.loads(recorded[0].content)
+    assert payload["message_thread_id"] == 42
+    assert payload["text"] == f"Broken picture\n{INVALID_EMBEDDED_IMAGE_TEXT}"
+    assert "not-valid-base64" not in payload["text"]
+    assert "base64" not in payload["text"]
+    assert "embedded_image_invalid" in caplog.text
+    assert "not-valid-base64" not in caplog.text
+
+
+def test_invalid_media_data_uri_is_replaced_by_short_notice_without_leaking(caplog):
+    blob = "data:image/png;base64,AAAA%%%%"
+    client, recorded = _make_client(_ok)
+
+    with caplog.at_level(logging.WARNING):
+        sent = client.send_message(-100999, f"MEDIA:{blob}", message_thread_id=42)
+
+    assert sent == 1
+    assert len(recorded) == 1
+    assert str(recorded[0].url).endswith("/sendMessage")
+    payload = json.loads(recorded[0].content)
+    assert payload["text"] == INVALID_EMBEDDED_IMAGE_TEXT
+    assert "AAAA" not in payload["text"]
+    assert "embedded_image_invalid" in caplog.text
+
+
+def test_oversized_inline_base64_image_is_sent_as_document(monkeypatch):
+    raw = b"\x89PNG\r\n\x1a\noversized"
+    encoded = base64.b64encode(raw).decode("ascii")
+    monkeypatch.setattr("worker.telegram.TELEGRAM_MAX_PHOTO_BYTES", len(raw) - 1)
+    client, recorded = _make_client(_ok)
+
+    sent = client.send_message(
+        -100999,
+        f"Big picture\n![image](data:image/png;base64,{encoded})",
+        message_thread_id=42,
+    )
+
+    assert sent == 2
+    assert str(recorded[0].url).endswith("/sendMessage")
+    assert json.loads(recorded[0].content)["text"] == "Big picture"
+    assert str(recorded[1].url).endswith("/sendDocument")
+    fields, files = _parse_multipart(recorded[1])
+    assert fields == {"chat_id": "-100999", "message_thread_id": "42"}
+    assert files["document"] == ("image.png", "image/png", raw)
