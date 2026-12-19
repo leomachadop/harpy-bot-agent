@@ -1,7 +1,8 @@
 """Active Hermes session ids per chat and recovery after paused sessions.
 
 The base transcript id for a (profile, chat) pair is
-``harpy-<profile>-<chat_id>``. When Hermes pauses a session with
+``harpy-<profile>-<chat_id>`` (plus ``-t<message_thread_id>`` for forum topic
+messages). When Hermes pauses a session with
 ``unknown_execution`` after a restart mid-turn, the worker continues the
 conversation on a new session id (forking the transcript when Hermes supports
 it, or starting a fresh session as a fallback) and remembers the override so
@@ -45,20 +46,30 @@ class SessionRegistry:
         self._persistence_warned = False
         self._load()
 
-    def current(self, profile: str, chat_id: int) -> str:
-        """Return the active session id for the chat (base id by default)."""
-        base = session_id_for(profile, chat_id)
+    def current(
+        self, profile: str, chat_id: int, message_thread_id: int | None = None
+    ) -> str:
+        """Return the active session id for the chat/topic (base id by default)."""
+        base = session_id_for(profile, chat_id, message_thread_id)
         with self._lock:
             return self._sessions.get(base, base)
 
-    def new_recovery_id(self, profile: str, chat_id: int) -> str:
-        """Return a fresh, unused session id derived from the chat's base id."""
-        base = session_id_for(profile, chat_id)
+    def new_recovery_id(
+        self, profile: str, chat_id: int, message_thread_id: int | None = None
+    ) -> str:
+        """Return a fresh, unused session id derived from the chat/topic base id."""
+        base = session_id_for(profile, chat_id, message_thread_id)
         return f"{base}-r{uuid.uuid4().hex[:RECOVERY_SUFFIX_LENGTH]}"
 
-    def activate(self, profile: str, chat_id: int, session_id: str) -> None:
-        """Remember ``session_id`` as the active session for the chat."""
-        base = session_id_for(profile, chat_id)
+    def activate(
+        self,
+        profile: str,
+        chat_id: int,
+        session_id: str,
+        message_thread_id: int | None = None,
+    ) -> None:
+        """Remember ``session_id`` as the active session for the chat/topic."""
+        base = session_id_for(profile, chat_id, message_thread_id)
         with self._lock:
             if self._sessions.get(base) == session_id:
                 return

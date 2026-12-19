@@ -150,3 +150,30 @@ def test_error_message_never_contains_user_text():
 
     assert secret_text not in str(excinfo.value)
     assert "bad" not in str(excinfo.value)
+
+
+def test_message_thread_id_defaults_to_none():
+    message = parse_payload(json.dumps(make_payload()))
+
+    assert message.message_thread_id is None
+
+
+def test_parses_optional_message_thread_id():
+    message = parse_payload(json.dumps(make_payload(message_thread_id=42)))
+
+    assert message.message_thread_id == 42
+
+
+def test_explicit_null_message_thread_id_is_treated_as_absent():
+    message = parse_payload(json.dumps(make_payload(message_thread_id=None)))
+
+    assert message.message_thread_id is None
+
+
+@pytest.mark.parametrize("value", [0, -1, "42", True, False, 1.5, [], {}])
+def test_rejects_invalid_message_thread_id(value):
+    with pytest.raises(PayloadError) as excinfo:
+        parse_payload(json.dumps(make_payload(message_thread_id=value)))
+
+    assert excinfo.value.reason == "invalid_message_thread_id"
+    assert str(excinfo.value) == "invalid_message_thread_id"

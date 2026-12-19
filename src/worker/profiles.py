@@ -5,10 +5,12 @@ profiles served by a single multiplexed Hermes gateway under
 ``/p/<profile>/...``.
 
 - Session transcript (``X-Hermes-Session-Id``) is always per chat:
-  ``harpy-<profile>-<chat_id>``.
-- Long-term memory scope (``X-Hermes-Session-Key``) is per chat for ``admin``,
-  ``guest`` and ``partner``, and a single shared household scope for ``casa`` so
-  every group chat shares the same household memory.
+  ``harpy-<profile>-<chat_id>``, and per forum topic when the message carries a
+  ``message_thread_id``: ``harpy-<profile>-<chat_id>-t<thread_id>``.
+- Long-term memory scope (``X-Hermes-Session-Key``) is per chat (and per topic
+  when present) for ``admin``, ``guest`` and ``partner``, and a single shared
+  household scope for ``casa`` so every group chat shares the same household
+  memory.
 """
 
 from __future__ import annotations
@@ -30,20 +32,36 @@ def profile_base_url(base_url: str, profile: str) -> str:
     return f"{base_url.rstrip('/')}/p/{profile}"
 
 
-def session_id_for(profile: str, chat_id: int) -> str:
-    """Hermes transcript session id (``X-Hermes-Session-Id``), isolated per chat."""
+def _base_identity(profile: str, chat_id: int, message_thread_id: int | None) -> str:
     if profile not in PROFILE_NAMES:
         raise UnknownProfileError(profile)
-    return f"harpy-{profile}-{int(chat_id)}"
+    base = f"harpy-{profile}-{int(chat_id)}"
+    if message_thread_id is None:
+        return base
+    if (
+        isinstance(message_thread_id, bool)
+        or not isinstance(message_thread_id, int)
+        or message_thread_id <= 0
+    ):
+        raise ValueError("message_thread_id must be a positive integer or None")
+    return f"{base}-t{message_thread_id}"
 
 
-def session_key_for(profile: str, chat_id: int) -> str:
+def session_id_for(
+    profile: str, chat_id: int, message_thread_id: int | None = None
+) -> str:
+    """Hermes transcript session id (``X-Hermes-Session-Id``), isolated per chat/topic."""
+    return _base_identity(profile, chat_id, message_thread_id)
+
+
+def session_key_for(
+    profile: str, chat_id: int, message_thread_id: int | None = None
+) -> str:
     """Hermes long-term memory scope (``X-Hermes-Session-Key``)."""
-    if profile not in PROFILE_NAMES:
-        raise UnknownProfileError(profile)
+    identity = _base_identity(profile, chat_id, message_thread_id)
     if profile == "casa":
         return CASA_MEMORY_KEY
-    return f"harpy-{profile}-{int(chat_id)}"
+    return identity
 
 
 class ProfileRouter:

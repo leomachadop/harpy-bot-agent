@@ -12,6 +12,7 @@ model:
   base_url: __LLM_BASE_URL__
 
 __FALLBACK_BLOCK__
+__MCP_BLOCK__
 platforms:
   api_server:
     enabled: true

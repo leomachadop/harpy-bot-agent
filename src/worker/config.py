@@ -20,6 +20,9 @@ DEFAULT_HERMES_MODEL_ALIAS = "hermes-agent"
 DEFAULT_HEARTBEAT_PATH = "/tmp/worker-heartbeat"
 DEFAULT_WORKSPACES_ROOT = "/workspaces"
 DEFAULT_SESSION_STATE_PATH = "/state/hermes-sessions.json"
+DEFAULT_TOOLS_SERVER_HOST = "0.0.0.0"
+DEFAULT_TOOLS_SERVER_PORT = 8787
+DEFAULT_TOOL_CONTEXT_TTL_SECONDS = 900.0
 DEFAULT_ERROR_REPLY_TEXT = (
     "Sorry, I could not process your message right now. "
     "Please try again in a few minutes."
@@ -66,6 +69,9 @@ class Settings:
     activity_file_path: str = ""
     workspaces_root: str = DEFAULT_WORKSPACES_ROOT
     session_state_path: str = DEFAULT_SESSION_STATE_PATH
+    tools_server_host: str = DEFAULT_TOOLS_SERVER_HOST
+    tools_server_port: int = DEFAULT_TOOLS_SERVER_PORT
+    tool_context_ttl_seconds: float = DEFAULT_TOOL_CONTEXT_TTL_SECONDS
     log_level: str = "INFO"
 
     @classmethod
@@ -131,6 +137,15 @@ class Settings:
             ),
             session_state_path=_optional(
                 source, "HERMES_SESSION_STATE_PATH", DEFAULT_SESSION_STATE_PATH
+            ),
+            tools_server_host=_optional(
+                source, "TOOLS_SERVER_HOST", DEFAULT_TOOLS_SERVER_HOST
+            ),
+            tools_server_port=_integer(
+                source, "TOOLS_SERVER_PORT", DEFAULT_TOOLS_SERVER_PORT, minimum=0, maximum=65535
+            ),
+            tool_context_ttl_seconds=_number(
+                source, "TOOL_CONTEXT_TTL_SECONDS", DEFAULT_TOOL_CONTEXT_TTL_SECONDS, minimum=1.0
             ),
             log_level=_optional(source, "LOG_LEVEL", "INFO").upper(),
         )

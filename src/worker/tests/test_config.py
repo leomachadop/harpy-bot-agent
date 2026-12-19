@@ -24,12 +24,31 @@ def test_from_env_applies_defaults():
     assert settings.heartbeat_path == "/tmp/worker-heartbeat"
     assert settings.workspaces_root == "/workspaces"
     assert settings.session_state_path == "/state/hermes-sessions.json"
+    assert settings.tools_server_host == "0.0.0.0"
+    assert settings.tools_server_port == 8787
+    assert settings.tool_context_ttl_seconds == 900.0
     assert settings.hermes_api_keys == {
         "admin": BASE_ENV["HERMES_ADMIN_API_KEY"],
         "guest": BASE_ENV["HERMES_GUEST_API_KEY"],
         "casa": BASE_ENV["HERMES_CASA_API_KEY"],
         "partner": BASE_ENV["HERMES_PARTNER_API_KEY"],
     }
+
+
+def test_from_env_parses_tools_server_overrides():
+    env = dict(BASE_ENV)
+    env.update(
+        {
+            "TOOLS_SERVER_HOST": "127.0.0.1",
+            "TOOLS_SERVER_PORT": "0",
+            "TOOL_CONTEXT_TTL_SECONDS": "60",
+        }
+    )
+    settings = Settings.from_env(env)
+
+    assert settings.tools_server_host == "127.0.0.1"
+    assert settings.tools_server_port == 0
+    assert settings.tool_context_ttl_seconds == 60.0
 
 
 def test_from_env_parses_overrides():
@@ -113,6 +132,10 @@ def test_short_hermes_key_is_rejected_without_leaking_value():
         ("SQS_VISIBILITY_HEARTBEAT_SECONDS", "-5"),
         ("SQS_PROCESSING_VISIBILITY_SECONDS", "5"),
         ("MAX_MESSAGE_ATTEMPTS", "3.5"),
+        ("TOOLS_SERVER_PORT", "-1"),
+        ("TOOLS_SERVER_PORT", "70000"),
+        ("TOOLS_SERVER_PORT", "not-a-number-secret"),
+        ("TOOL_CONTEXT_TTL_SECONDS", "0"),
     ],
 )
 def test_invalid_numeric_values_are_rejected_safely(name, value):

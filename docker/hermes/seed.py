@@ -11,6 +11,12 @@ the managed files from the templates baked into the image:
 Persistent state (memories/, sessions/, state.db, skills/, logs/, ...) is
 never touched, so memory and sessions survive restarts and image upgrades.
 
+Cross-channel tools: every named profile (admin, guest, casa, partner) gets a
+native ``mcp_servers.harpy_channels`` entry pointing at the worker's internal
+MCP endpoint (``http://worker:8787/mcp``) with the profile's own API key as
+bearer token, so the worker can authenticate the calling profile. The host
+``default`` profile gets no MCP entry.
+
 Model routing: DeepSeek is the primary provider (``deepseek-flash`` by
 default) and xAI Grok (``grok-4.7`` by default) is the automatic fallback via
 Hermes' native ``fallback_providers`` chain (triggered on rate limits, 5xx,
@@ -45,6 +51,15 @@ DEFAULT_XAI_MODEL = "grok-4.7"
 DEFAULT_API_SERVER_PORT = "8642"
 DEFAULT_MODEL_ALIAS = "hermes-agent"
 MIN_API_KEY_LENGTH = 16
+# Native Hermes MCP server entry for the worker's cross-channel tools
+# (ask_channel / dispatch_to_channel). Hermes connects over the compose network
+# with the profile's own API key as the bearer token; protocol "legacy" selects
+# the standard initialize handshake supported by the worker endpoint.
+MCP_SERVER_NAME = "harpy_channels"
+MCP_SERVER_URL = "http://worker:8787/mcp"
+MCP_PROTOCOL = "legacy"
+MCP_TRUST = "full"
+MCP_TIMEOUT_SECONDS = 300
 # Hermes parses HERMES_WRITE_SAFE_ROOT as an os.pathsep-separated list of
 # directory prefixes (":" on Linux). Container paths only; the rest of the
 # filesystem stays protected by Hermes' file safety checks.
@@ -95,6 +110,7 @@ PROVIDER_PLACEHOLDER = "__LLM_PROVIDER__"
 MODEL_PLACEHOLDER = "__LLM_MODEL__"
 BASE_URL_PLACEHOLDER = "__LLM_BASE_URL__"
 FALLBACK_BLOCK_PLACEHOLDER = "__FALLBACK_BLOCK__"
+MCP_BLOCK_PLACEHOLDER = "__MCP_BLOCK__"
 
 # Values copied verbatim from .env.example are treated as unset so an existing
 # install updated with newly appended template keys keeps working until the
@@ -247,6 +263,7 @@ def render_config(
     model: str,
     base_url: str,
     fallback: Mapping[str, str] | None = None,
+    mcp_block: str = "",
 ) -> str:
     """Replace the model placeholders with YAML-safe double-quoted scalars."""
     for placeholder in (
@@ -261,15 +278,40 @@ def render_config(
     rendered = rendered.replace(MODEL_PLACEHOLDER, json.dumps(model))
     rendered = rendered.replace(BASE_URL_PLACEHOLDER, json.dumps(base_url))
     fallback_block = _render_fallback_block(fallback)
-    # The placeholder occupies its own line in the templates; consume that line
-    # (plus its newline) so no stray blank/placeholder line remains when the
-    # fallback is disabled.
-    pattern = re.compile(re.escape(FALLBACK_BLOCK_PLACEHOLDER) + r"[ \t]*\r?\n")
-    if pattern.search(rendered):
-        rendered = pattern.sub(lambda _match: fallback_block, rendered, count=1)
-    else:
-        rendered = rendered.replace(FALLBACK_BLOCK_PLACEHOLDER, fallback_block.rstrip("\n"))
+    # The placeholders occupy their own lines in the templates; consume that
+    # line (plus its newline) so no stray blank/placeholder line remains when
+    # a block is disabled.
+    rendered = _replace_placeholder_line(
+        rendered, FALLBACK_BLOCK_PLACEHOLDER, fallback_block
+    )
+    if MCP_BLOCK_PLACEHOLDER in rendered:
+        rendered = _replace_placeholder_line(rendered, MCP_BLOCK_PLACEHOLDER, mcp_block)
     return rendered
+
+
+def _replace_placeholder_line(rendered: str, placeholder: str, block: str) -> str:
+    pattern = re.compile(re.escape(placeholder) + r"[ \t]*\r?\n")
+    if pattern.search(rendered):
+        return pattern.sub(lambda _match: block, rendered, count=1)
+    return rendered.replace(placeholder, block.rstrip("\n"))
+
+
+def _render_mcp_block(values: Mapping[str, Any], profile: str) -> str:
+    """Render the native ``mcp_servers`` entry for a named profile (empty for default)."""
+    if profile == DEFAULT_PROFILE:
+        return ""
+    api_key = values["api_keys"][profile]
+    lines = [
+        "mcp_servers:",
+        f"  {MCP_SERVER_NAME}:",
+        f"    url: {json.dumps(MCP_SERVER_URL)}",
+        f"    protocol: {json.dumps(MCP_PROTOCOL)}",
+        f"    trust: {json.dumps(MCP_TRUST)}",
+        f"    timeout: {MCP_TIMEOUT_SECONDS}",
+        "    headers:",
+        f"      Authorization: {json.dumps(f'Bearer {api_key}')}",
+    ]
+    return "\n".join(lines) + "\n\n"
 
 
 def _render_fallback_block(fallback: Mapping[str, str] | None) -> str:
@@ -361,6 +403,7 @@ def seed(
             model=values["model"],
             base_url=values["base_url"],
             fallback=values["fallback"],
+            mcp_block=_render_mcp_block(values, profile),
         )
         soul_text = (template_dir / "SOUL.md").read_text(encoding="utf-8")
         env_text = (

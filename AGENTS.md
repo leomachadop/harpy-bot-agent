@@ -26,6 +26,8 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │   → sqs.delete_message   (only after the reply was delivered)                              │
 │   failures: change_message_visibility(15s) → 3rd consecutive failure: error reply + delete │
 │   ProcessingHeartbeat thread: change_message_visibility(360s) + worker heartbeat / 20s     │
+│   internal MCP endpoint :8787 (compose network only): ask_channel / dispatch_to_channel    │
+│   admin /newtopic: createForumTopic → register topic in /workspaces/admin/topics.json     │
 │                              │ compose network, hermes:8642                                │
 │                              ▼                                                             │
 │ hermes (ghcr.io/leomachadop/harpy-bot-hermes:$HARPY_VERSION ← hermes-agent:v1.0.7)         │
@@ -36,6 +38,7 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │     ├─ guest    /p/guest  web, memory, todo, skills, cronjob                               │
 │     ├─ partner  /p/partner safe toolset; own *-partner add-ons only (no Docker)            │
 │     └─ casa     /p/casa   same safe toolset, shared household memory scope                  │
+│   named profiles: mcp_servers.harpy_channels → http://worker:8787/mcp (own API key bearer) │
 │   networks: default, harpy_internal (hermes + docker-proxy), harpy_addons (add-ons)        │
 │   DOCKER_HOST=tcp://docker-proxy:2375 (admin CLI/Compose; no host socket)                  │
 │                              │ DeepSeek primary + xAI Grok fallback (fallback_providers)   │
@@ -80,14 +83,19 @@ docker/hermes/
 src/worker/
   __main__.py main.py              # python -m worker entrypoint, client wiring
   config.py                        # Settings.from_env (errors name variables only)
-  payload.py                       # parse_payload + IncomingMessage (v=1 contract)
-  profiles.py                      # PROFILE_NAMES, session_id_for/session_key_for, ProfileRouter
-  sessions.py                      # active session ids per chat + persisted 409 recovery overrides
+  payload.py                       # parse_payload + IncomingMessage (v=1 contract, optional message_thread_id)
+  profiles.py                      # PROFILE_NAMES, session_id_for/session_key_for (chat + topic), ProfileRouter
+  sessions.py                      # active session ids per chat/topic + persisted 409 recovery overrides
+  topics.py                        # /workspaces/<profile>/topics.json registry (read + locked atomic register)
+  topic_commands.py                # admin /newtopic command parser
+  channels.py                      # ToolContextRegistry + ask_channel / dispatch_to_channel service
+  mcp_server.py                    # internal MCP (Streamable HTTP, legacy handshake) endpoint for Hermes
+  turns.py                         # shared Hermes turn runner with 409 paused-session recovery
   workspaces.py                    # /workspaces/<telegram_user_id> validation + context injection
-  telegram.py                      # TelegramClient, split_message, utf16_length
+  telegram.py                      # TelegramClient, split_message, message_thread_id replies, createForumTopic
   hermes.py                        # HermesClient, fork_session, extract_reply_text, error codes
-  processor.py                     # TypingIndicator, ProcessingHeartbeat, MessageProcessor
-  worker.py                        # Worker: long-poll loop, heartbeat file, signals
+  processor.py                     # TypingIndicator, ProcessingHeartbeat, MessageProcessor, /newtopic
+  worker.py                        # Worker: long-poll loop, heartbeat file, signals, MCP server lifecycle
   healthcheck.py                   # python -m worker.healthcheck
   logging_setup.py                 # root logging + noisy-logger suppression
   tests/                           # pytest suite (fakes + httpx.MockTransport, no network)
@@ -131,6 +139,7 @@ Exact schema produced by `harpy-iac` (`src/worker/payload.py` validates every fi
   "chat_type": "private | group | supergroup",
   "from_id": 123456789,
   "message_id": 200,
+  "message_thread_id": 42,
   "text": "user instruction here",
   "raw_update": {}
 }
@@ -138,7 +147,14 @@ Exact schema produced by `harpy-iac` (`src/worker/payload.py` validates every fi
 
 `telegram_user_id` is derived from `from_id` when absent (and may be supplied
 explicitly by the producer); it is validated as digits/alphanumeric only so it
-can safely name the sender's `/workspaces/<telegram_user_id>/` directory.
+can safely name the sender's `/workspaces/<telegram_user_id>/` directory. The
+sender's `from_id`/workspace is always the owner of the turn; topic config never
+swaps it for another user.
+
+`message_thread_id` is optional and remains inside `v=1`: `harpy-iac` sends a
+positive integer for Telegram forum topic messages and `null` (or omits the key,
+for older producers) for private chats, regular groups and the forum General
+topic. When absent/null the worker keeps the legacy behavior.
 
 Validation rules (`PayloadError.reason` codes; no values are ever included):
 
@@ -151,6 +167,7 @@ Validation rules (`PayloadError.reason` codes; no values are ever included):
 | `profile` not one of `admin`, `guest`, `casa`, `partner` | `unknown_profile` |
 | `chat_type` not `private`, `group`, `supergroup` | `invalid_chat_type` |
 | `chat_id` / `from_id` / `message_id` not a non-bool integer | `invalid_chat_id` / `invalid_from_id` / `invalid_message_id` |
+| `message_thread_id` present and not a non-bool positive integer (`null`/absent is valid) | `invalid_message_thread_id` |
 | `telegram_user_id` (or derived `from_id`) not digits/alphanumeric only | `invalid_telegram_user_id` |
 | `text` not a non-blank string | `invalid_text` |
 | `raw_update` missing or not an object | `invalid_raw_update` |
@@ -175,6 +192,13 @@ Profiles are isolated Hermes Agent profiles served by one multiplexed gateway:
 - `X-Hermes-Session-Key` scopes long-term memory providers independently of the transcript. `casa`
   uses the single `harpy-casa-household` key so every group chat shares the household memory, while
   each group keeps its own transcript session id.
+- **Forum topic isolation:** when the payload carries a `message_thread_id`, the composite identity
+  becomes `harpy-<profile>-<chat_id>-t<message_thread_id>` for `X-Hermes-Session-Id` and, for
+  `admin`/`guest`/`partner`, also for `X-Hermes-Session-Key` (each topic has its own transcript and
+  memory scope). `casa` keeps `harpy-casa-household` as its memory key even in topics; only the
+  transcript is per topic. Messages without a thread id keep the base ids above, and the forum
+  General topic therefore shares the chat's base session. Paused-session recovery overrides are
+  persisted under the same topic-scoped base key (`...-t<thread>-r<12 hex>`).
 - `partner`, `guest` and `casa` configs apply **both** an explicit allowlist (safe toolsets)
   **and** a global `agent.disabled_toolsets` blocklist (`terminal`, `file`, `browser`,
   `code_execution`, `delegation`, `computer_use`, `connections`, `catalog`, `kanban`,
@@ -187,6 +211,157 @@ Profiles are isolated Hermes Agent profiles served by one multiplexed gateway:
   isolated memory/sessions and the same safe toolset as `guest`/`casa`.
 - `ProfileRouter` maps a profile name to its `HermesClient`; unknown profiles raise
   `UnknownProfileError` (unreachable through `parse_payload`, which already rejects them).
+
+### 2.1 Forum topic registry (`src/worker/topics.py`)
+
+Forum supergroups deliver `message_thread_id` for topic messages. Each Hermes profile can declare
+its topics in `<workspaces_root>/<profile>/topics.json` (default `/workspaces/<profile>/topics.json`,
+so `/workspaces/admin/topics.json`, `/workspaces/casa/topics.json`, …):
+
+```json
+{
+  "version": 1,
+  "topics": [
+    {
+      "chat_id": -1001234567890,
+      "message_thread_id": 42,
+      "name": "Financeiro",
+      "role": "finance",
+      "tools": ["web", "memory"],
+      "can_notify": true,
+      "owner_user_id": "12345678"
+    }
+  ]
+}
+```
+
+- `chat_id` (non-bool integer) and `message_thread_id` (positive non-bool integer) identify the
+  topic; `(chat_id, message_thread_id)` pairs must be unique.
+- `role` (required) and `tools` entries are safe tokens (`[A-Za-z0-9_.-]{1,64}`); `name` is an
+  optional single-line string (up to 128 chars); `tools` defaults to `[]` (deduplicated, order
+  preserved); `can_notify` defaults to `false`; `owner_user_id` is optional and validated like
+  `telegram_user_id`.
+- Missing file → legacy behavior: no topic block in the request context and no permissions.
+- Existing file + unlisted topic → `unassigned` (`role: "unassigned"`, `tools: []`,
+  `can_notify: false`).
+- Invalid/unreadable file → fails closed to `unassigned` for every topic; logs
+  `topics_config_invalid profile=… reason=…` or `topics_config_unavailable profile=… error_type=…`
+  with reason codes/exception types only (never file contents or ids). The file is cached by
+  `(mtime_ns, size)` and reloaded when it changes; invalid content is logged once per version.
+- Messages without `message_thread_id` never read the file.
+- **Request context:** `role`, `tools` and `can_notify` are forwarded inside the Hermes
+  `[HarpyBot request context]` block (`topic_role`, `topic_tools`, `topic_can_notify`, plus
+  `chat_id`, `message_thread_id`, `topic_name`/`topic_owner_user_id` when set). Raw Hermes slash
+  control commands are still forwarded without the context block.
+- **Enforcement:** the worker-side channel tools (§2.2) enforce `tools`, `can_notify` and
+  `owner_user_id`; the profile's Hermes `config.yaml` toolset remains the hard boundary for native
+  Hermes tools.
+- **Channel lookup:** `find_channel(profile, alias)` matches `role` or `name`
+  (trimmed, case-insensitive); several matches raise `TopicConfigError("ambiguous_channel")`.
+- **Registration (write path):** `register_topic(profile, topic)` is used by `/newtopic`. It takes
+  an in-process lock plus a POSIX advisory `flock` on the sidecar `topics.json.lock`, re-reads and
+  validates the current file (an invalid existing file is never overwritten:
+  `TopicWriteError("invalid_existing_config")`), rejects duplicate `(chat_id, message_thread_id)`
+  (`duplicate_topic`) and colliding role/name aliases (`duplicate_alias`), appends the entry
+  (preserving unknown fields on existing entries) and replaces the file atomically (temp file +
+  `fsync` + `os.replace`, mode `0644`, no temp file left behind). `precheck_new_topic` runs the
+  alias checks before calling Telegram. Writes require `/workspaces/<profile>/` to be writable by
+  the worker user (uid 10001; `/workspaces` is created writable in the container: `drwxrwxrwx` on
+  Docker Desktop bind mounts); a write failure surfaces as a safe reply with the already-created
+  Telegram `message_thread_id`.
+
+### 2.2 Forum topic operations and cross-channel tools (`src/worker/topic_commands.py`, `channels.py`, `mcp_server.py`)
+
+**`/newtopic` admin command** (handled by the worker, never sent to Hermes; requires
+`profile == "admin"` — Lambda routing guarantees only admin-allowlisted senders reach the admin
+profile):
+
+```
+/newtopic role=<role> [name=<topic name>] [tools=<tool1,tool2>] [notify=<true|false>]
+```
+
+- Options in any order; `name` may contain spaces (runs until the next `key=` option). Defaults:
+  `name = role`, `tools = []`, `notify = false`. Invalid input replies with a reason code and
+  `USAGE_TEXT` without raw-text echo. `/newtopic@<bot>` mention is accepted.
+- Target forum chat: the current chat when the command is sent in a group/supergroup; in the admin
+  private chat it uses the single distinct `chat_id` found in `/workspaces/admin/topics.json`
+  (otherwise it asks the admin to send the command inside the forum).
+- Flow: parse → pre-check aliases → `TelegramClient.create_forum_topic(chat_id, name)`
+  (`createForumTopic`) → `TopicRegistry.register_topic("admin", TopicConfig(chat_id,
+  message_thread_id, name, role, tools, can_notify, owner_user_id=<sender telegram_user_id>))` →
+  reply in the originating chat/topic. Outcomes: `topic_created`, `topic_rejected` (not admin,
+  bad syntax, no target forum, alias collision), `topic_failed` (Telegram error, or topic created
+  but `topics.json` could not be written — the reply then includes the created
+  `message_thread_id`). The SQS message is deleted after the reply; command handling never enters
+  the retry/poison-pill policy, so an SQS redelivery cannot create a duplicate Telegram topic.
+  Logs: `topic_command outcome=created|rejected|failed [reason=…|stage=…] profile=…` without the
+  topic name or ids.
+
+**Turn context token (`ToolContextRegistry`):** when a non-command turn runs in a registered topic
+and the MCP server is wired, the worker registers a random `tool_context_token` (TTL
+`TOOL_CONTEXT_TTL_SECONDS`, default 900 s) bound server-side to `(profile, chat_id,
+message_thread_id, owner_user_id=<sender telegram_user_id>, role)`, adds `owner_user_id: <sender>`
+and `tool_context_token: <token>` to the `[HarpyBot request context]` block, and revokes the token
+in a `finally` block as soon as the Hermes turn (including the Telegram reply) ends. Messages
+without a topic, legacy profiles without `topics.json` and slash-command turns get no token.
+
+**MCP endpoint (`src/worker/mcp_server.py`):** a stdlib `ThreadingHTTPServer` started by the worker
+(binding `0.0.0.0:8787` by default — `TOOLS_SERVER_HOST` / `TOOLS_SERVER_PORT`, `0` disables;
+compose `expose: ["8787"]` only, never a host port). `POST /mcp` speaks JSON-RPC 2.0 MCP Streamable HTTP
+with `Content-Type: application/json` responses: `initialize` (legacy handshake; echoes the
+requested version when it is one of `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`, else
+`2025-11-25`), `notifications/*` → `202` empty, `ping` → `{}`, `tools/list`, `tools/call`
+(`isError: true` with a safe message for `ChannelToolError`). Unknown methods → `-32601`, unknown
+tool / invalid params → `-32602`, malformed JSON → `-32700`, non-object → `-32600`; `GET`/`DELETE`
+→ `405 Allow: POST`; wrong path → `404`; bodies over 256 KiB → `413`. Authentication:
+`Authorization: Bearer <token>` must equal one of the per-profile `HERMES_*_API_KEY` values
+(`hmac.compare_digest`); the matched profile is passed to the tools service. Requests without a
+valid bearer get `401`. Bind failures at startup log `tools_server_failed error_type=…` and the
+poll loop continues without the MCP endpoint; `Worker.run` stops the server in its `finally`.
+
+**Hermes wiring (verified against `nousresearch/hermes-agent:v1.0.7` / MCP SDK 2.3.0):** `seed.py`
+renders a native `mcp_servers.harpy_channels` block into every named profile's `config.yaml`
+(`url: http://worker:8787/mcp`, `protocol: legacy`, `trust: full`, `timeout: 300`, `headers:
+Authorization: Bearer <that profile's HERMES_<PROFILE>_API_KEY>`); the host `default` profile gets
+no entry. With `protocol: legacy` Hermes calls `session.initialize()` (2025-11-25) instead of the
+newer `server/discover` flow. `mcp_servers` is included automatically in the `api_server` toolset
+resolution (`_get_platform_tools` merges enabled MCP servers; the toolset is `harpy_channels` /
+`mcp-harpy_channels`), the security filter keeps the HTTP entry, and Hermes's
+`validate_config_structure` reports no issues for the rendered configs. Tools are exposed to the
+model as `mcp__harpy_channels__ask_channel` and `mcp__harpy_channels__dispatch_to_channel`. The
+protocol exchange was exercised against the real Hermes MCP SDK in the container
+(`initialize` → `notifications/initialized` → `tools/list` → `tools/call`).
+
+**Tool authorization** (`ChannelTools.call(tool_name, arguments, profile=<bearer profile>)`):
+
+1. Arguments: `tool_context_token`, `canal` (≤128 chars) and `pergunta` (`ask_channel`) or `acao`
+   (`dispatch_to_channel`), non-empty text ≤4000 chars. Missing/invalid → `invalid_arguments`.
+2. The token must be active and bound to the authenticated `profile` → else `no_active_context`.
+3. Source topic = `topics.resolve(profile, chat_id, message_thread_id)` from the token: must be a
+   registered topic (not `unassigned`) → else `source_not_registered`; its `tools` must include
+   the tool → else `tool_not_allowed`; when the source declares `owner_user_id` it must equal the
+   token's `owner_user_id` (the sender) → else `source_owner_mismatch`.
+4. Destination = `topics.find_channel(profile, canal)` in the **same profile's** `topics.json`:
+   missing → `channel_not_found`; ambiguous → `channel_ambiguous`; same topic as the source →
+   `same_channel`; `owner_user_id` missing → `channel_owner_missing`; different from the sender's
+   `owner_user_id` → `channel_owner_mismatch`; `can_notify: false` → `channel_notify_disabled`
+   (checked for both tools).
+5. Single-flight guard: only one nested channel turn at a time; concurrent/nested calls get
+   `nested_call_in_progress` (nested turns receive no token, so dispatch loops are impossible).
+
+**Behavior:** `ask_channel(canal, pergunta)` runs a Hermes turn for the destination topic using the
+same profile and the destination topic's session id/key from `SessionRegistry` (409 recovery via
+the shared `turns.chat_with_recovery`), with the destination's request-context block plus
+`owner_user_id: <sender>`, `channel_request: ask_channel` and `source_channel_role: <source role>`;
+it returns the answer (truncated to 8000 chars) and posts **nothing** to Telegram.
+`dispatch_to_channel(canal, acao)` runs the same kind of turn and then posts the result in the
+destination topic with `send_message(chat_id, result, message_thread_id=…)`; it returns a short
+confirmation. Hermes failures → `channel_call_failed`; Telegram send failure after the action ran
+→ `dispatch_delivery_failed` (the message states the action was executed). Logs:
+`channel_tool tool=… profile=… outcome=ok`, `channel_tool_failed tool=… stage=hermes|telegram_send
+error_type=… status_code=…`, `mcp_tool_call tool=… profile=… outcome=ok|denied reason=…`,
+`mcp_tool_call_failed tool=… profile=… error_type=…` — never tokens, prompts, chat/user ids or
+message text.
 
 ### 3. Hermes bridge (`src/worker/hermes.py`)
 
@@ -223,6 +398,8 @@ Per SQS message (`MessageProcessor.handle_message`):
 2. Compute attempt: `max(SQS ApproximateReceiveCount, local_failures + 1)`; the local counter is a
    fallback for queues/fakes without the attribute and is cleared whenever the message is deleted.
 3. Touch `ACTIVITY_FILE_PATH` (best effort; reserved for a future idle watchdog).
+3a. Admin control command: text matching `/newtopic …` is handled in the worker (never sent to
+    Hermes — see §2.2) and returns `topic_created`, `topic_rejected` or `topic_failed`.
 4. Resolve and create the sender workspace: validate `telegram_user_id` (digits/alphanumeric
    only, path traversal rejected), `mkdir -p /workspaces/<telegram_user_id>` (plus
    `/workspaces/shared/casa` for `casa`) and build the workspace request-context block.
@@ -235,8 +412,14 @@ Per SQS message (`MessageProcessor.handle_message`):
    the Hermes call returns; typing errors are swallowed (best effort).
 7. `client.chat(text=..., session_id=..., session_key=...)` with the workspace context block
    prepended to the user message (raw Hermes slash control commands are sent without the context
-   block). The active session id comes from `SessionRegistry` (base `harpy-<profile>-<chat_id>` by
-   default; a persisted override after recovery, stored at `HERMES_SESSION_STATE_PATH`, default
+   block). For forum topic messages, the resolved topic permissions from
+   `/workspaces/<profile>/topics.json` are appended inside the context block (`chat_id`,
+   `message_thread_id`, `topic_name`, `topic_role`, `topic_tools`, `topic_can_notify`,
+   `topic_owner_user_id`), plus `owner_user_id` and `tool_context_token` when a tool context is
+   registered for the turn (§2.2; revoked in a `finally` block after the turn). The active session
+   id comes from `SessionRegistry` (base
+   `harpy-<profile>-<chat_id>` by default, or `harpy-<profile>-<chat_id>-t<message_thread_id>` for
+   topics; a persisted override after recovery, stored at `HERMES_SESSION_STATE_PATH`, default
    `/state/hermes-sessions.json`, best effort/in-memory fallback).
    - **Paused-session auto-recovery:** only when Hermes answers HTTP 409 with error code
      `unknown_execution` (a session paused after Hermes restarted mid-turn; unrelated 409/4xx/5xx
@@ -250,13 +433,14 @@ Per SQS message (`MessageProcessor.handle_message`):
      slash commands on API turns (`allow_gateway_control=False`), so a `/discard` turn over
      `/v1/chat/completions` queues as regular input and returns the same 409; forking/continuing on
      a fresh session id is the only HTTP recovery path that keeps the chat moving.
-8. `telegram.send_message(chat_id, reply)`.
+8. `telegram.send_message(chat_id, reply, message_thread_id=...)` — the same topic as the
+   incoming message (the field is omitted when `None`).
 9. `sqs.delete_message(ReceiptHandle)` — delete failures are logged (`delete_failed`) but the
    outcome stays `replied`; SQS may redeliver (at-least-once semantics, documented).
 10. Any exception in steps 4–8 → `_handle_failure`:
    - log `message_failed profile=… attempt=… max_attempts=… error_type=… status_code=…`;
-   - if `attempt >= MAX_MESSAGE_ATTEMPTS` (default 3): send `ERROR_REPLY_TEXT` best effort, delete
-     the message (even if the error reply fails), log `poison_pill`;
+   - if `attempt >= MAX_MESSAGE_ATTEMPTS` (default 3): send `ERROR_REPLY_TEXT` best effort in the
+     same topic/thread, delete the message (even if the error reply fails), log `poison_pill`;
    - otherwise reset visibility to `SQS_RETRY_DELAY_SECONDS` (default 15 s) and return
      `retry_scheduled`; visibility reset failures are logged (`retry_visibility_failed`).
 
@@ -273,8 +457,12 @@ long Hermes turns, so a stale file means the worker is stuck.
 
 ### 5. Telegram client (`src/worker/telegram.py`)
 
-- `send_chat_action(chat_id, "typing")` and `send_message(chat_id, text)`; plain text (no
-  `parse_mode`), `link_preview_options.is_disabled = true`.
+- `send_chat_action(chat_id, "typing", message_thread_id=None)` and
+  `send_message(chat_id, text, message_thread_id=None)`; plain text (no `parse_mode`),
+  `link_preview_options.is_disabled = true`. `message_thread_id` is attached to every chunk of
+  `sendMessage` and to `sendChatAction` only when set (positive integer), so topic replies and
+  typing indicators stay inside the topic while private chats, regular groups and the forum
+  General topic omit the field.
 - `split_message`: chunks at most 4096 **UTF-16 code units** (`utf16_length`), never splitting a
   surrogate pair; prefers `\n\n`, then `\n`, then space boundaries, hard-cutting only when needed;
   whitespace-only chunks are dropped; split separators are consumed.
@@ -283,6 +471,9 @@ long Hermes turns, so a stale file means the worker is stuck.
   `TELEGRAM_MAX_RETRIES` (default 3); exhausted retries raise `TelegramError(status_code=429)`.
 - Other non-200, `ok: false`, invalid JSON and timeouts raise `TelegramError` whose message only
   contains a generic text, exception type or HTTP status — never the body, URL or token.
+- `create_forum_topic(chat_id, name)` calls `createForumTopic` (name: 1–128 chars, single line) and
+  returns the new `result.message_thread_id` (positive non-bool integer; anything else raises
+  `TelegramError`). Same 429 retry and error-safety rules as the other methods.
 
 ### 6. Logging and privacy (`src/worker/logging_setup.py`)
 
@@ -290,9 +481,14 @@ long Hermes turns, so a stale file means the worker is stuck.
 - `httpx`, `httpcore`, `h11`, `urllib3`, `botocore`, `boto3`, `s3transfer` are pinned to WARNING so
   request URLs (the Telegram token is part of the URL path) and AWS request headers are never logged.
 - Never log: message text, `chat_id`, `from_id`, `message_id` (Telegram), workspace user ids,
-  session ids, tokens, API keys, `str(exc)` or tracebacks. Allowed: profile name, attempt counts,
-  SQS/HTTP status codes, exception type names, error-code tokens and outcome labels (including
-  `session_auto_recovered`, `session_recovery_failed`, `session_recovery_fork_failed`).
+  session ids, tokens (including `tool_context_token` and MCP bearers), API keys, `str(exc)` or
+  tracebacks. Allowed: profile name, attempt counts, SQS/HTTP status codes, exception type names,
+  error-code tokens and outcome labels (including `session_auto_recovered`,
+  `session_recovery_failed`, `session_recovery_fork_failed`, `topics_config_invalid`,
+  `topics_config_unavailable`, `topic_command`, `topic_command_reply_failed`, `channel_tool`,
+  `channel_tool_failed`, `mcp_tool_call`, `mcp_tool_call_failed`, `tools_server_started`,
+  `tools_server_failed`, `tools_server_stop_failed`). The stdlib `http.server` access log is
+  silenced and handler errors log only `mcp_request_error`.
 - `ConfigError`, `PayloadError`, `HermesError`, `TelegramError` and `SeedError` messages are built
   from variable names, reason codes and status codes only.
 
@@ -359,7 +555,11 @@ the values live in the generated `.env` files (Hermes loads `$HERMES_HOME/.env` 
   `model.base_url: __LLM_BASE_URL__` (replaced with JSON-quoted YAML scalars),
   `__FALLBACK_BLOCK__` replaced by a root-level `fallback_providers:` list
   (`- provider: "xai"`, `model`, `base_url`) when the xAI key is set, or removed entirely when it
-  is empty/placeholder; `platforms.api_server.enabled: true`, `platform_toolsets`, optional
+  is empty/placeholder; `__MCP_BLOCK__` (named profiles only) replaced by the native
+  `mcp_servers.harpy_channels` entry (`url: "http://worker:8787/mcp"`, `protocol: "legacy"`,
+  `trust: "full"`, `timeout: 300`, `headers.Authorization: "Bearer <HERMES_<PROFILE>_API_KEY>"`);
+  the default profile template has no MCP placeholder and renders no `mcp_servers`;
+  `platforms.api_server.enabled: true`, `platform_toolsets`, optional
   `terminal` (admin: `backend: local`, `cwd: /opt/data`), optional `agent.disabled_toolsets` (safe
   profiles).
 - `SOUL.md`: admin persona with the shutdown-signal procedure, workspace rules and admin-only
@@ -459,6 +659,8 @@ configs for all five profiles pass `validate_config_structure` with no issues an
 `WORKSPACES_ROOT=/workspaces` (worker). The worker validates `telegram_user_id`
 (`^[A-Za-z0-9]{1,64}$`), creates `/workspaces/<telegram_user_id>/` (and
 `/workspaces/shared/casa/` for `casa`), and passes the resolved path(s) in the request context.
+Per-profile forum topic configuration lives at `/workspaces/<profile>/topics.json` (see §2.1); it
+is read by the worker only for forum topic messages.
 All profile `SOUL.md` files instruct reading/writing strictly inside the sender's workspace (or
 `/workspaces/shared/casa/` for household files); only `admin` may access another user's folder
 when explicitly requested, including writing the concise usage note (internal service URL,
@@ -842,6 +1044,39 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     request-context block while regular messages keep it. Unrelated 4xx/5xx responses and other
     409 error codes never trigger recovery. `test_processor.py`, `test_hermes.py` and
     `test_sessions.py` guard these contracts.
+24. **Forum topic isolation and `topics.json`:** payload `message_thread_id` is optional within
+    `v=1` (a non-bool positive integer or `null`/absent). Topic messages use the composite identity
+    `harpy-<profile>-<chat_id>-t<message_thread_id>` for the Hermes session id and, for
+    `admin`/`guest`/`partner`, the session key (`casa` keeps `harpy-casa-household`); typing
+    indicators, normal replies and poison-pill error replies carry the same `message_thread_id`;
+    non-topic messages keep the legacy ids, payloads and replies. Topic permissions come only from
+    `/workspaces/<profile>/topics.json`: unlisted topics are `unassigned` when the file exists, a
+    missing file keeps legacy behavior, invalid files fail closed to `unassigned` and log safe
+    reason codes only. Sender identity (`from_id`/workspace) is never replaced by topic data.
+    `role`/`tools`/`can_notify`/`owner_user_id` are forwarded in the request context and enforced
+    for the worker-side channel tools (§2.2). `test_topics.py`, `test_payload.py`,
+    `test_profiles.py`, `test_sessions.py`, `test_telegram.py` and `test_processor.py` guard these
+    contracts.
+25. **Cross-channel tools, `/newtopic` and the internal MCP endpoint:** `/newtopic` is admin-only,
+    handled by the worker before Hermes, creates the topic with Telegram `createForumTopic`, then
+    registers it in `/workspaces/admin/topics.json` via the locked atomic write (pre-checked
+    aliases, `owner_user_id` = sender, invalid existing files never overwritten); command handling
+    deletes the SQS message and never enters the retry policy (no duplicate topics). Cross-channel
+    tools (`ask_channel`, `dispatch_to_channel`) are served only by the worker MCP server on the
+    compose network (`expose` 8787, never a host port), authenticate callers by matching the
+    `Bearer` token against the per-profile `HERMES_*_API_KEY` values, and require: an active
+    `tool_context_token` bound to that profile (revoked after the turn, TTL fallback), a registered
+    source topic whose `tools` allow the tool (and whose `owner_user_id`, when set, matches the
+    sender), and a destination in the same profile's `topics.json` with a matching `owner_user_id`
+    and `can_notify: true`. The sender's `owner_user_id` is propagated into every nested turn's
+    context; nested turns get no token and cannot start another channel call (single-flight).
+    `ask_channel` is silent; `dispatch_to_channel` posts the result in the destination topic.
+    `seed.py` wires the native `mcp_servers.harpy_channels` entry (`protocol: legacy`,
+    `trust: full`, per-profile bearer) into every named profile; the default host profile gets
+    none. Logs never contain tokens, prompts, chat/user ids or message text. `test_topics.py`,
+    `test_topic_commands.py`, `test_channels.py`, `test_mcp_server.py`, `test_processor.py`,
+    `test_telegram.py`, `test_hermes_seed.py`, `test_local_proxy_config.py` and `test_worker.py`
+    guard these contracts.
 
 ## Testing
 
@@ -850,10 +1085,31 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   through `httpx.MockTransport`; SQS, Telegram and Hermes are faked in processor/worker tests;
   `docker/hermes/seed.py` is loaded with `importlib` and tested against the real templates.
 - Coverage highlights:
-  - `test_config.py` — defaults, overrides, bounds, secret-safe error messages.
-  - `test_payload.py` — every validation branch and reason code.
-  - `test_profiles.py` — profile URLs, session/memory keys, casa shared memory, partner isolation,
-    router.
+  - `test_config.py` — defaults, overrides, bounds, secret-safe error messages, tools server
+    settings (`TOOLS_SERVER_HOST`, `TOOLS_SERVER_PORT`, `TOOL_CONTEXT_TTL_SECONDS`).
+  - `test_payload.py` — every validation branch and reason code, including the optional
+    `message_thread_id` (absent/null/valid/invalid).
+  - `test_profiles.py` — profile URLs, session/memory keys (per chat and per forum topic), casa
+    shared memory, partner isolation, invalid thread ids, router.
+  - `test_topics.py` — `topics.json` parsing/validation reason codes, unlisted-topic `unassigned`
+    defaults, missing-file legacy behavior, reload on change, fail-closed logging without contents,
+    request-context formatting and extra lines, channel lookup by role/name (ambiguous/missing),
+    topic listing and locked atomic registration (append, duplicate topic/alias, invalid existing
+    file refused, unknown fields preserved, pre-check without writing, write errors).
+  - `test_topic_commands.py` — `/newtopic` detection (mention/args) and parsing (defaults, option
+    order, multi-word name, deduplicated tools, every rejection reason, no raw-text echo).
+  - `test_channels.py` — tool context registry (profile binding, expiry, revoke), tool schemas,
+    `ask_channel` silent nested turn (destination topic session/key, context block, owner
+    propagation, truncation, casa household key), `dispatch_to_channel` posting in the destination
+    topic, the full authorization matrix (arguments, active context, source registration/tools/
+    owner, destination not found/ambiguous/self/owner missing/mismatch/`can_notify` off),
+    delivery/agent failure mapping, nested-call single-flight guard, nested 409 recovery and log
+    privacy.
+  - `test_mcp_server.py` — MCP endpoint over real HTTP: legacy `initialize` negotiation and
+    fallback, notifications → 202, `ping`, `tools/list`, `tools/call` success/`isError`/sanitized
+    failures, JSON-RPC error codes, bearer auth → profile mapping, 401/404/405/413, idempotent
+    start/stop, plus an end-to-end run (`MessageProcessor` → prompt token → HTTP MCP `tools/call`
+    → `ChannelTools` → nested Hermes turn → token revoked).
   - `test_workspaces.py` — telegram_user_id validation/path-traversal rejection, workspace and
     shared casa directory creation, request-context formatting.
   - `test_partner_addons_config.py` — partner env wiring, compose mounts/networks, internal-only
@@ -865,29 +1121,42 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     and partner usage note) and partner add-on access restrictions (`*-partner` only, no
     Docker/`/addons/` management).
   - `test_telegram.py` — UTF-16 splitting (newlines, spaces, hard cut, emoji), pacing, 429
-    `retry_after`, error safety, token never logged.
+    `retry_after`, error safety, token never logged, `message_thread_id` on `sendMessage` chunks
+    and `sendChatAction` (omitted when `None`, invalid ids rejected before HTTP), `createForumTopic`
+    payload/response validation/name validation and unsafe-error handling.
   - `test_hermes.py` — request shape, headers, URL prefix, error mapping, safe `error_code`
     extraction, session fork endpoint/error safety, slash-command detection, response extraction.
   - `test_processor.py` — success ordering, typing refresh/stop, retry/poison-pill paths, local
     failure counter, visibility heartbeat, invalid payload discard, delete/visibility failures,
     activity file, privacy of logs, 409 `unknown_execution` auto-recovery (fork + retry, fresh
     session fallback, retry-failure policy, strict scoping to 409 `unknown_execution`) and slash
-    command passthrough without context prefix.
-  - `test_sessions.py` — active session id resolution, recovery id format/uniqueness, persisted
-    override reload, corrupt/invalid state-file handling and in-memory degradation.
+    command passthrough without context prefix, plus forum topics (topic-scoped session/key,
+    topic context lines, `unassigned` defaults, typing/reply/poison-pill reply in the topic,
+    topic-scoped 409 recovery, general-topic isolation), plus `tool_context_token` injection and
+    revocation (success, slash/non-topic turns, failures) and the `/newtopic` command (create +
+    register + reply in origin chat/topic, private-chat target inference, non-admin rejection,
+    invalid syntax, duplicate alias pre-check, Telegram failure, registration failure reporting
+    the created thread, message deletion and no Hermes call).
+  - `test_sessions.py` — active session id resolution (chat and topic), recovery id
+    format/uniqueness, persisted override reload, corrupt/invalid state-file handling and
+    in-memory degradation.
   - `test_worker.py` — receive kwargs (20 s long polling, `ApproximateReceiveCount`), batch
-    processing, poll-error recovery, stop/signal handling, heartbeat failure logging, close.
+    processing, poll-error recovery, stop/signal handling, heartbeat failure logging, close,
+    tools-server start/stop lifecycle, bind-failure tolerance and heartbeat callback wiring.
   - `test_healthcheck.py` — fresh/stale/missing heartbeat and env handling.
   - `test_hermes_seed.py` — DeepSeek primary + xAI Grok `fallback_providers` rendering for all
     profiles, DeepSeek-only mode when `XAI_API_KEY` is empty/placeholder, custom model/base URL
     overrides, legacy OpenRouter compatibility and `LLM_PROVIDER` override, per-profile keys
     (including isolated `partner`), toolset policies, workspace/add-ons prompt isolation,
-    `HERMES_WRITE_SAFE_ROOT` seeding for every profile, env
+    `HERMES_WRITE_SAFE_ROOT` seeding for every profile, native `mcp_servers.harpy_channels`
+    rendering per named profile (per-profile bearer, `protocol: legacy`, `trust: full`, timeout) and
+    its absence on the default profile, env
     modes (POSIX), declarative re-seed preserving memory/state, validation-before-write, CLI error
     output.
   - `test_local_proxy_config.py` — Caddyfile route, pinned Caddy image bound to `127.0.0.1:80:80`
     only, dashboard internal-only with basic-auth env vars, `.env.example` dashboard settings,
-    seed-hook skip flag/LF endings.
+    seed-hook skip flag/LF endings, worker MCP port exposed internally (`expose: 8787`) with no
+    host port.
   - `test_release_config.py` — `next_version.py` bump rules (breaking/minor/patch/ignored/no tags) and
     git tag-range behavior; release workflow order/permissions/tags/GHA cache; Windows runtime zip
     asset packaging (including root `install.ps1`, `run-harpy.ps1`, `harpy.cmd`, `harpy.ps1`);
@@ -1069,6 +1338,7 @@ curl.exe -I http://harpy.localhost                # dashboard via Caddy (expect 
 docker port harpy-caddy                           # must be 80/tcp -> 127.0.0.1:80
 docker port harpy-hermes-dashboard                # must be empty (no host port)
 docker port harpy-docker-proxy                    # must be empty (internal network only)
+docker port harpy-worker                          # must be empty (MCP channel tools are internal only)
 ```
 
 ## Conventions

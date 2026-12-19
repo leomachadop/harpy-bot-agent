@@ -248,3 +248,113 @@ def test_token_is_never_logged(caplog):
         client.send_message(1, "hello")
 
     assert BOT_TOKEN not in caplog.text
+
+
+def test_send_message_includes_message_thread_id_only_when_set():
+    client, recorded = _make_client(_ok)
+
+    client.send_message(-100999, "hello", message_thread_id=42)
+    client.send_message(-100999, "general")
+
+    first = json.loads(recorded[0].content)
+    second = json.loads(recorded[1].content)
+    assert first == {
+        "chat_id": -100999,
+        "text": "hello",
+        "link_preview_options": {"is_disabled": True},
+        "message_thread_id": 42,
+    }
+    assert second == {
+        "chat_id": -100999,
+        "text": "general",
+        "link_preview_options": {"is_disabled": True},
+    }
+
+
+def test_send_chat_action_includes_message_thread_id_only_when_set():
+    client, recorded = _make_client(_ok)
+
+    client.send_chat_action(-100999, "typing", message_thread_id=42)
+    client.send_chat_action(-100999, "typing")
+
+    assert json.loads(recorded[0].content) == {
+        "chat_id": -100999,
+        "action": "typing",
+        "message_thread_id": 42,
+    }
+    assert json.loads(recorded[1].content) == {"chat_id": -100999, "action": "typing"}
+
+
+def test_split_topic_reply_keeps_message_thread_id_on_every_chunk():
+    client, recorded = _make_client(_ok, send_interval_seconds=0)
+    text = "\n".join(["paragraph " * 60] * 8)
+
+    sent = client.send_message(-100999, text, message_thread_id=42)
+
+    assert sent == len(recorded) > 1
+    assert all(
+        json.loads(request.content)["message_thread_id"] == 42 for request in recorded
+    )
+
+
+@pytest.mark.parametrize("thread_id", [0, -1, True, "42", 1.5])
+def test_invalid_message_thread_id_is_rejected_before_http(thread_id):
+    client, recorded = _make_client(_ok)
+
+    with pytest.raises(ValueError):
+        client.send_message(-100999, "hello", message_thread_id=thread_id)
+    with pytest.raises(ValueError):
+        client.send_chat_action(-100999, "typing", message_thread_id=thread_id)
+
+    assert recorded == []
+
+
+def test_create_forum_topic_posts_and_returns_thread_id():
+    recorded: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded.append(request)
+        return httpx.Response(
+            200, json={"ok": True, "result": {"message_thread_id": 42, "name": "Financeiro"}}
+        )
+
+    client, _ = _make_client(handler)
+
+    thread_id = client.create_forum_topic(-100999, "Financeiro")
+
+    assert thread_id == 42
+    assert str(recorded[0].url) == f"https://telegram.test/bot{BOT_TOKEN}/createForumTopic"
+    assert json.loads(recorded[0].content) == {"chat_id": -100999, "name": "Financeiro"}
+
+
+@pytest.mark.parametrize(
+    "result", [{}, {"message_thread_id": "42"}, {"message_thread_id": 0}, {"message_thread_id": True}, None]
+)
+def test_create_forum_topic_rejects_invalid_response(result):
+    client, _ = _make_client(lambda _r: httpx.Response(200, json={"ok": True, "result": result}))
+
+    with pytest.raises(TelegramError):
+        client.create_forum_topic(-100999, "Financeiro")
+
+
+def test_create_forum_topic_http_error_does_not_leak_token_or_body():
+    client, _ = _make_client(
+        lambda _r: httpx.Response(400, json={"ok": False, "description": "Bad Request: secret-detail"})
+    )
+
+    with pytest.raises(TelegramError) as excinfo:
+        client.create_forum_topic(-100999, "Financeiro")
+
+    assert excinfo.value.status_code == 400
+    assert "secret-detail" not in str(excinfo.value)
+    assert BOT_TOKEN not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("name", ["", "   ", "a\nb", "x" * 129, None])
+def test_create_forum_topic_rejects_invalid_names(name):
+    client, recorded = _make_client(_ok)
+
+    with pytest.raises(ValueError):
+        client.create_forum_topic(-100999, name)
+
+    assert recorded == []
