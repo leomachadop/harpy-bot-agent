@@ -41,10 +41,10 @@ class FakeTelegram:
         self.messages = []
         self.closed = False
 
-    def send_chat_action(self, chat_id, action="typing"):
+    def send_chat_action(self, chat_id, action="typing", *, message_thread_id=None):
         pass
 
-    def send_message(self, chat_id, text):
+    def send_message(self, chat_id, text, *, message_thread_id=None):
         self.messages.append((chat_id, text))
         return 1
 
@@ -210,3 +210,79 @@ def test_run_processes_messages_then_stops(settings):
     assert sqs.deleted == ["rh-run"]
     assert len(telegram.messages) == 1
     assert time.time() - os.path.getmtime(worker.settings.heartbeat_path) < 5
+
+
+class FakeToolsServer:
+    def __init__(self, *, fail: bool = False):
+        self.fail = fail
+        self.started = 0
+        self.stopped = 0
+
+    def start(self):
+        if self.fail:
+            raise OSError("address already in use")
+        self.started += 1
+
+    def stop(self):
+        self.stopped += 1
+
+
+def test_run_starts_and_stops_tools_server(settings):
+    sqs = FakeSqsLoop()
+    tools = FakeToolsServer()
+    worker = Worker(
+        settings, sqs=sqs, telegram=FakeTelegram(), router=FakeRouter(), tools_server=tools
+    )
+    sqs.on_receive = lambda calls: worker.stop() if calls >= 1 else None
+
+    worker.run(install_signal_handlers=False)
+
+    assert tools.started == 1
+    assert tools.stopped == 1
+    assert worker.tools_server is None
+
+
+def test_tools_server_bind_failure_is_logged_and_loop_continues(settings, caplog):
+    sqs = FakeSqsLoop()
+    tools = FakeToolsServer(fail=True)
+    worker = Worker(
+        settings, sqs=sqs, telegram=FakeTelegram(), router=FakeRouter(), tools_server=tools
+    )
+    sqs.on_receive = lambda calls: worker.stop() if calls >= 1 else None
+
+    with caplog.at_level(logging.WARNING, logger="worker.loop"):
+        worker.run(install_signal_handlers=False)
+
+    assert "tools_server_failed" in caplog.text
+    assert "error_type=OSError" in caplog.text
+    assert tools.stopped == 0
+    assert len(sqs.receive_calls) == 1
+
+
+def test_close_stops_tools_server(settings):
+    tools = FakeToolsServer()
+    worker = Worker(
+        settings, sqs=FakeSqsLoop(), telegram=FakeTelegram(), router=FakeRouter(), tools_server=tools
+    )
+
+    worker.close()
+    worker.close()
+
+    assert tools.stopped == 1
+
+
+def test_provided_processor_gets_heartbeat_callback(settings, tmp_path):
+    processor = MessageProcessor(settings, FakeSqsLoop(), FakeTelegram(), FakeRouter())
+    assert processor._on_beat is None
+
+    Worker(
+        settings,
+        sqs=FakeSqsLoop(),
+        telegram=FakeTelegram(),
+        router=FakeRouter(),
+        processor=processor,
+    )
+
+    assert processor._on_beat is not None
+    processor._on_beat()
+    assert (tmp_path / "worker.heartbeat").exists()

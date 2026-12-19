@@ -13,6 +13,7 @@ from typing import Any, Callable
 import httpx
 
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
+TELEGRAM_MAX_TOPIC_NAME_LENGTH = 128
 DEFAULT_API_BASE = "https://api.telegram.org"
 
 
@@ -142,26 +143,73 @@ class TelegramClient:
 
         raise TelegramError("telegram api rate limited", status_code=429)
 
-    def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
-        self._post("sendChatAction", {"chat_id": chat_id, "action": action})
+    def send_chat_action(
+        self,
+        chat_id: int,
+        action: str = "typing",
+        *,
+        message_thread_id: int | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {"chat_id": chat_id, "action": action}
+        _attach_thread(payload, message_thread_id)
+        self._post("sendChatAction", payload)
 
-    def send_message(self, chat_id: int, text: str) -> int:
-        """Send ``text`` (split when needed) and return the number of chunks sent."""
+    def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        message_thread_id: int | None = None,
+    ) -> int:
+        """Send ``text`` (split when needed) and return the number of chunks sent.
+
+        ``message_thread_id`` targets a forum topic; it is omitted when ``None``
+        so private chats, regular groups and the forum General topic keep
+        replying to the main chat history.
+        """
         chunks = split_message(text)
         if not chunks:
             raise TelegramError("refusing to send an empty message")
         for index, chunk in enumerate(chunks):
-            self._post(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": chunk,
-                    "link_preview_options": {"is_disabled": True},
-                },
-            )
+            payload: dict[str, Any] = {
+                "chat_id": chat_id,
+                "text": chunk,
+                "link_preview_options": {"is_disabled": True},
+            }
+            _attach_thread(payload, message_thread_id)
+            self._post("sendMessage", payload)
             if index < len(chunks) - 1 and self._send_interval_seconds > 0:
                 self._sleep(self._send_interval_seconds)
         return len(chunks)
+
+    def create_forum_topic(self, chat_id: int, name: str) -> int:
+        """Create a forum topic with ``createForumTopic`` and return its thread id."""
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or len(name) > TELEGRAM_MAX_TOPIC_NAME_LENGTH
+            or any(ch in name for ch in ("\r", "\n", "\x00"))
+        ):
+            raise ValueError("invalid forum topic name")
+        data = self._post("createForumTopic", {"chat_id": chat_id, "name": name})
+        result = data.get("result")
+        thread_id = result.get("message_thread_id") if isinstance(result, dict) else None
+        if isinstance(thread_id, bool) or not isinstance(thread_id, int) or thread_id <= 0:
+            raise TelegramError("telegram returned an invalid forum topic")
+        return thread_id
+
+
+def _attach_thread(payload: dict[str, Any], message_thread_id: int | None) -> None:
+    """Add ``message_thread_id`` to a Bot API payload when it targets a topic."""
+    if message_thread_id is None:
+        return
+    if (
+        isinstance(message_thread_id, bool)
+        or not isinstance(message_thread_id, int)
+        or message_thread_id <= 0
+    ):
+        raise ValueError("message_thread_id must be a positive integer")
+    payload["message_thread_id"] = message_thread_id
 
 
 def _retry_after_seconds(response: httpx.Response) -> float:

@@ -60,6 +60,44 @@ def test_session_key_unknown_profile():
         session_id_for("root", 1)
 
 
+def test_topic_session_id_is_scoped_by_profile_chat_and_thread():
+    assert session_id_for("admin", -100999, 42) == "harpy-admin--100999-t42"
+    assert session_id_for("casa", -100999, 42) == "harpy-casa--100999-t42"
+    assert session_id_for("admin", -100999, 42) != session_id_for("admin", -100999, 43)
+    assert session_id_for("admin", -100999, 42) != session_id_for("admin", -100999)
+    assert session_id_for("admin", -100999, 42) != session_id_for("partner", -100999, 42)
+
+
+def test_topic_session_key_is_scoped_for_admin_guest_and_partner():
+    assert session_key_for("admin", -100999, 42) == "harpy-admin--100999-t42"
+    assert session_key_for("guest", -100999, 42) == "harpy-guest--100999-t42"
+    assert session_key_for("partner", -100999, 42) == "harpy-partner--100999-t42"
+    assert session_key_for("partner", -100999, 42) != session_key_for("partner", -100999, 43)
+    assert session_key_for("partner", -100999, 42) != session_key_for("partner", -100999)
+
+
+def test_casa_keeps_shared_household_memory_for_topic_messages():
+    assert session_key_for("casa", -100999, 42) == CASA_MEMORY_KEY
+    assert session_id_for("casa", -100999, 42) == "harpy-casa--100999-t42"
+
+
+@pytest.mark.parametrize("thread_id", [0, -1, True, "42", 1.5])
+def test_invalid_message_thread_id_raises_value_error(thread_id):
+    with pytest.raises(ValueError):
+        session_id_for("admin", 111, thread_id)
+    with pytest.raises(ValueError):
+        session_key_for("admin", 111, thread_id)
+    with pytest.raises(ValueError):
+        session_key_for("casa", 111, thread_id)
+
+
+def test_topic_session_unknown_profile():
+    with pytest.raises(UnknownProfileError):
+        session_id_for("root", 1, 42)
+    with pytest.raises(UnknownProfileError):
+        session_key_for("root", 1, 42)
+
+
 def test_router_returns_client_per_profile():
     clients = {name: object() for name in PROFILE_NAMES}
     router = ProfileRouter(clients)

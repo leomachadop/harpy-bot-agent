@@ -78,3 +78,14 @@ def test_seed_hook_honors_skip_flag_and_has_lf_endings():
 
     assert "HARPY_SKIP_PROFILE_SEED" in hook
     assert "\r" not in hook
+
+
+def test_worker_mcp_endpoint_is_internal_only():
+    compose = _read("docker-compose.yml")
+    worker = _compose_section(compose, "worker")
+
+    assert 'expose:\n      - "8787"' in worker
+    assert "ports:" not in worker
+    # Never publish the MCP port on the host.
+    assert "8787:8787" not in compose
+    assert "0.0.0.0:8787" not in compose

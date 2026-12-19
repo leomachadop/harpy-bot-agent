@@ -102,3 +102,29 @@ def test_memory_only_registry_without_state_path_is_silent(caplog):
 
     assert registry.current("admin", 111) == new_id
     assert caplog.text == ""
+
+
+def test_topic_registry_returns_topic_scoped_session_id(tmp_path):
+    registry = SessionRegistry(tmp_path / "sessions.json")
+
+    assert registry.current("admin", -100999, 42) == "harpy-admin--100999-t42"
+    assert registry.current("casa", -100999, 42) == "harpy-casa--100999-t42"
+    assert registry.current("admin", -100999) == "harpy-admin--100999"
+
+
+def test_topic_recovery_and_activation_are_isolated_from_chat_and_other_topics(tmp_path):
+    path = tmp_path / "state" / "hermes-sessions.json"
+    registry = SessionRegistry(path)
+    new_id = registry.new_recovery_id("admin", -100999, 42)
+
+    assert re.fullmatch(r"harpy-admin--100999-t42-r[0-9a-f]{12}", new_id)
+
+    registry.activate("admin", -100999, new_id, 42)
+
+    assert registry.current("admin", -100999, 42) == new_id
+    assert registry.current("admin", -100999, 43) == "harpy-admin--100999-t43"
+    assert registry.current("admin", -100999) == "harpy-admin--100999"
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "harpy-admin--100999-t42": new_id
+    }
+    assert SessionRegistry(path).current("admin", -100999, 42) == new_id

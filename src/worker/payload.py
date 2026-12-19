@@ -37,6 +37,7 @@ class IncomingMessage:
     text: str
     raw_update: dict[str, Any]
     telegram_user_id: str = ""
+    message_thread_id: int | None = None
 
     def __post_init__(self) -> None:
         if not self.telegram_user_id:
@@ -74,6 +75,7 @@ def parse_payload(body: str | bytes | None) -> IncomingMessage:
     chat_id = _require_int(data.get("chat_id"), "invalid_chat_id")
     from_id = _require_int(data.get("from_id"), "invalid_from_id")
     message_id = _require_int(data.get("message_id"), "invalid_message_id")
+    message_thread_id = _parse_optional_thread_id(data.get("message_thread_id"))
 
     raw_telegram_user_id = data.get("telegram_user_id")
     if raw_telegram_user_id is None:
@@ -100,10 +102,20 @@ def parse_payload(body: str | bytes | None) -> IncomingMessage:
         text=text,
         raw_update=raw_update,
         telegram_user_id=telegram_user_id,
+        message_thread_id=message_thread_id,
     )
 
 
 def _require_int(value: Any, reason: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise PayloadError(reason)
+    return value
+
+
+def _parse_optional_thread_id(value: Any) -> int | None:
+    """Validate the optional Telegram ``message_thread_id`` (forum topic id)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise PayloadError("invalid_message_thread_id")
     return value

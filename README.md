@@ -85,13 +85,52 @@ from the repo/bundle folder or use `docker compose` directly.
 
 | Profile | Where it's used | What it can do |
 |---|---|---|
-| `admin` | your private chat | Full agent: shell/file tools inside the container, web, memory, todos, schedules, per-user workspaces and the admin add-ons zone (prebuilt images, Compose standard and plan-before-act governance) — and can request PC shutdown when you ask explicitly |
+| `admin` | your private chat or a private forum supergroup mapped to `admin` | Full agent: shell/file tools inside the container, web, memory, todos, schedules, per-user workspaces and the admin add-ons zone (prebuilt images, Compose standard and plan-before-act governance) — and can request PC shutdown when you ask explicitly |
 | `partner` | private chat for the household partner | Safe tools only: web, memory, todos, skills and reminders, with isolated sessions, memory and API key; may consume only `*-partner` add-on services provisioned by `admin` (never Docker or `/addons/` management) |
 | `guest` | private chats for guests | Safe tools only: web, memory, todos, skills and reminders |
-| `casa` | group / supergroup chats | Same safe tools as `guest`, with one shared household memory |
+| `casa` | group / supergroup chats not mapped to another profile | Same safe tools as `guest`, with one shared household memory |
 
 Each profile keeps its own sessions and credentials; profiles never see another profile's
 transcript or memory. The internal `default` profile only serves the API listener.
+
+### Telegram forum topics
+
+Telegram forum supergroups (groups with Topics enabled) are supported. Each topic message keeps its
+own Hermes session (`harpy-<profile>-<chat_id>-t<thread_id>`); replies, typing indicators and error
+replies go to the same topic, and the sender's workspace is always the message owner's. Topic
+permissions are read from `workspaces\<profile>\topics.json` on the host (mounted as
+`/workspaces/<profile>/topics.json` in the containers): each topic maps `chat_id` +
+`message_thread_id` to a `role`, allowed `tools`, `can_notify` and `owner_user_id`. Topics not
+listed there are treated as `unassigned` (no tools, notifications off); when the file does not
+exist the bot keeps the legacy behavior and messages without a topic (private chats, regular
+groups, the forum General topic) never read it.
+
+**Creating topics from Telegram (admin only):** inside the forum (or in your admin private chat
+once one forum topic is registered), send:
+
+```
+/newtopic role=<role> [name=<topic name>] [tools=<tool1,tool2>] [notify=<true|false>]
+```
+
+The worker calls Telegram's `createForumTopic`, registers the new topic in
+`/workspaces/admin/topics.json` (with `owner_user_id` = your Telegram user id) and replies in the
+same chat/topic. `tools` defaults to none and `notify` to `false`. The bot must be an admin in the
+forum with permission to manage topics.
+
+**Cross-channel tools:** in a registered topic whose `tools` include `ask_channel` and/or
+`dispatch_to_channel`, the agent can talk to other topics of the same profile's `topics.json` by
+role or name. `ask_channel(canal, pergunta)` silently asks the destination channel and returns its
+answer without posting anything there; `dispatch_to_channel(canal, acao)` runs the action in the
+destination channel and posts the result in that destination topic. Both require the destination
+topic to have `can_notify: true` and an `owner_user_id` equal to the sender of the message, so a
+user can never act in another user's channel. Hermes reaches these tools through a native,
+internal-only MCP endpoint (`http://worker:8787/mcp`, compose network only, authenticated with each
+profile's own Hermes API key).
+
+A private forum can be routed to your `admin` profile (with its add-ons and credentials) from the
+`harpy-iac` side via the `/harpy-bot/group-profiles` SSM parameter; unmapped supergroups keep the
+`casa` profile. A mapped group only serves senders whose own allowlist profile matches the mapped
+profile.
 
 ### Restarts during an active turn
 

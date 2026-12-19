@@ -9,9 +9,11 @@ from pathlib import Path
 
 import pytest
 
+from worker.channels import ToolContextRegistry
 from worker.hermes import HermesError
 from worker.processor import MessageProcessor, ProcessingHeartbeat, TypingIndicator
 from worker.profiles import ProfileRouter
+from worker.telegram import TelegramError
 from worker.tests.conftest import ERROR_REPLY_TEXT, make_payload, make_sqs_message
 
 CHAT_ID = 123456789
@@ -24,19 +26,35 @@ class FakeTelegram:
         self.fail_send_message = fail_send_message
         self.fail_error_reply = fail_error_reply
         self.typing_calls: list[tuple[int, str]] = []
+        self.typing_threads: list[int | None] = []
         self.messages: list[tuple[int, str]] = []
+        self.message_threads: list[int | None] = []
+        self.created_topics: list[tuple[int, str]] = []
+        self.created_topic_id = 42
+        self.create_topic_error: BaseException | None = None
         self._lock = threading.Lock()
 
     def count_typing(self) -> int:
         with self._lock:
             return len(self.typing_calls)
 
-    def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
+    def create_forum_topic(self, chat_id: int, name: str) -> int:
+        if self.create_topic_error is not None:
+            raise self.create_topic_error
+        self.created_topics.append((chat_id, name))
+        return self.created_topic_id
+
+    def send_chat_action(
+        self, chat_id: int, action: str = "typing", *, message_thread_id: int | None = None
+    ) -> None:
         with self._lock:
             self.typing_calls.append((chat_id, action))
+            self.typing_threads.append(message_thread_id)
             self.events.append(("telegram", "sendChatAction", chat_id, action))
 
-    def send_message(self, chat_id: int, text: str) -> int:
+    def send_message(
+        self, chat_id: int, text: str, *, message_thread_id: int | None = None
+    ) -> int:
         if self.fail_send_message > 0:
             self.fail_send_message -= 1
             raise RuntimeError("telegram down")
@@ -44,6 +62,7 @@ class FakeTelegram:
             raise RuntimeError("error reply failed")
         with self._lock:
             self.messages.append((chat_id, text))
+            self.message_threads.append(message_thread_id)
             self.events.append(("telegram", "sendMessage", chat_id, text))
         return 1
 
@@ -506,7 +525,7 @@ def test_processing_heartbeat_context_is_noop_when_disabled(settings):
 
 def test_typing_indicator_swallows_typing_errors(settings):
     class BrokenTelegram:
-        def send_chat_action(self, chat_id, action="typing"):
+        def send_chat_action(self, chat_id, action="typing", *, message_thread_id=None):
             raise RuntimeError("typing failed")
 
     with TypingIndicator(BrokenTelegram(), 1, 0):
@@ -743,3 +762,612 @@ def test_slash_command_retry_after_409_stays_raw(settings):
     assert client.calls[0][0] == "/reset"
     assert client.calls[1][0] == "/reset"
     assert telegram.messages == [(CHAT_ID, "reset done")]
+
+
+# --- Forum topics ---
+
+
+def _write_topics(settings, profile: str, topics: list[dict]) -> Path:
+    path = Path(settings.workspaces_root) / profile / "topics.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"version": 1, "topics": topics}), encoding="utf-8"
+    )
+    return path
+
+
+def test_topic_message_isolates_casa_session_and_replies_in_thread(settings):
+    _write_topics(
+        settings,
+        "casa",
+        [
+            {
+                "chat_id": -100999,
+                "message_thread_id": 42,
+                "name": "financeiro",
+                "role": "finance",
+                "tools": ["web", "memory"],
+                "can_notify": True,
+            }
+        ],
+    )
+    processor, _sqs, telegram, clients, _events = _build(settings)
+    message = make_sqs_message(
+        make_payload(
+            profile="casa",
+            chat_id=-100999,
+            chat_type="supergroup",
+            from_id=555,
+            message_thread_id=42,
+        )
+    )
+
+    assert processor.handle_message(message) == "replied"
+
+    prompt_text, session_id, session_key = clients["casa"].calls[0]
+    assert session_id == "harpy-casa--100999-t42"
+    assert session_key == "harpy-casa-household"
+    assert prompt_text.startswith("[HarpyBot request context]\n")
+    assert "profile: casa" in prompt_text
+    assert "telegram_user_id: 555" in prompt_text
+    assert "chat_id: -100999" in prompt_text
+    assert "message_thread_id: 42" in prompt_text
+    assert "topic_name: financeiro" in prompt_text
+    assert "topic_role: finance" in prompt_text
+    assert "topic_tools: web, memory" in prompt_text
+    assert "topic_can_notify: true" in prompt_text
+    assert "[/HarpyBot request context]\n\nuser instruction here" in prompt_text
+    assert telegram.messages == [(-100999, "Hermes reply")]
+    assert telegram.message_threads == [42]
+    assert telegram.typing_threads == [42]
+
+
+def test_admin_topic_scopes_session_and_memory_key_to_thread(settings):
+    processor, _sqs, telegram, clients, _events = _build(settings)
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            chat_id=-100999,
+            chat_type="supergroup",
+            from_id=111,
+            message_thread_id=7,
+        )
+    )
+
+    assert processor.handle_message(message) == "replied"
+
+    prompt_text, session_id, session_key = clients["admin"].calls[0]
+    assert session_id == "harpy-admin--100999-t7"
+    assert session_key == "harpy-admin--100999-t7"
+    # No topics.json for the profile -> legacy context without topic lines.
+    assert "topic_role" not in prompt_text
+    assert "message_thread_id:" not in prompt_text
+    assert telegram.messages == [(-100999, "Hermes reply")]
+    assert telegram.message_threads == [7]
+    assert telegram.typing_threads == [7]
+
+
+def test_unlisted_topic_in_existing_topics_file_gets_unassigned_defaults(settings):
+    _write_topics(
+        settings,
+        "casa",
+        [{"chat_id": -100999, "message_thread_id": 1, "role": "home"}],
+    )
+    processor, _sqs, telegram, clients, _events = _build(settings)
+    message = make_sqs_message(
+        make_payload(
+            profile="casa",
+            chat_id=-100999,
+            chat_type="supergroup",
+            from_id=555,
+            message_thread_id=999,
+        )
+    )
+
+    assert processor.handle_message(message) == "replied"
+    prompt_text, session_id, _session_key = clients["casa"].calls[0]
+    assert session_id == "harpy-casa--100999-t999"
+    assert "topic_role: unassigned" in prompt_text
+    assert "topic_tools: none" in prompt_text
+    assert "topic_can_notify: false" in prompt_text
+    assert telegram.message_threads == [999]
+
+
+def test_topic_and_general_messages_do_not_share_sessions(settings):
+    processor, _sqs, _telegram, clients, _events = _build(settings)
+    general = make_sqs_message(
+        make_payload(profile="casa", chat_id=-100999, chat_type="supergroup"),
+        receipt_handle="rh-general",
+    )
+    topic = make_sqs_message(
+        make_payload(
+            profile="casa",
+            chat_id=-100999,
+            chat_type="supergroup",
+            message_thread_id=42,
+        ),
+        receipt_handle="rh-topic",
+    )
+
+    processor.handle_message(general)
+    processor.handle_message(topic)
+
+    assert clients["casa"].calls[0][1] == "harpy-casa--100999"
+    assert clients["casa"].calls[1][1] == "harpy-casa--100999-t42"
+
+
+def test_poison_pill_error_reply_stays_in_topic_thread(settings):
+    processor, _sqs, telegram, _clients, _events = _build(
+        settings, hermes_error=RuntimeError("boom")
+    )
+    message = make_sqs_message(
+        make_payload(
+            profile="casa",
+            chat_id=-100999,
+            chat_type="supergroup",
+            message_thread_id=77,
+        ),
+        receive_count=3,
+    )
+
+    assert processor.handle_message(message) == "poison_pill"
+    assert telegram.messages == [(-100999, ERROR_REPLY_TEXT)]
+    assert telegram.message_threads == [77]
+    assert telegram.typing_threads == [77]
+
+
+def test_409_recovery_in_topic_persists_topic_scoped_session(settings, caplog):
+    processor, _sqs, telegram, client, _events = _build_scripted(
+        settings, chat_outcomes=[_paused_error(), "Recovered reply"]
+    )
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            chat_id=-100999,
+            chat_type="supergroup",
+            message_thread_id=42,
+            text=SECRET_TEXT,
+        )
+    )
+
+    with caplog.at_level(logging.WARNING, logger="worker.processor"):
+        outcome = processor.handle_message(message)
+
+    assert outcome == "replied"
+    base = "harpy-admin--100999-t42"
+    assert len(client.calls) == 2
+    assert client.calls[0][1] == base
+    assert client.calls[0][2] == base
+    assert re.fullmatch(rf"{re.escape(base)}-r[0-9a-f]{{12}}", client.calls[1][1])
+    assert client.fork_calls == [(base, client.calls[1][1])]
+    assert _stored_sessions(settings) == {base: client.calls[1][1]}
+    assert telegram.messages == [(-100999, "Recovered reply")]
+    assert telegram.message_threads == [42]
+    assert telegram.typing_threads == [42]
+    assert SECRET_TEXT not in caplog.text
+    assert "session_auto_recovered" in caplog.text
+
+
+# --- Phase 2: tool context token injection ---
+
+
+class _TokenCapturingClient(FakeHermesClient):
+    def __init__(self, events, profile, contexts):
+        super().__init__(events, profile, reply="ok")
+        self._contexts = contexts
+        self.captured_prompt = ""
+        self.seen_context = None
+        self.seen_active = None
+
+    def chat(self, *, text: str, session_id: str, session_key: str) -> str:
+        self.captured_prompt = text
+        match = re.search(r"tool_context_token: (\S+)", text)
+        if match is not None:
+            token = match.group(1)
+            self.seen_context = self._contexts.lookup(token, profile=self.profile)
+            self.seen_active = self._contexts.active_count()
+        return super().chat(text=text, session_id=session_id, session_key=session_key)
+
+
+def _build_with_tool_contexts(settings, *, hermes_error=None):
+    events: list[tuple] = []
+    telegram = FakeTelegram(events)
+    sqs = FakeSqs(events)
+    contexts = ToolContextRegistry()
+    admin = _TokenCapturingClient(events, "admin", contexts)
+    clients = {"admin": admin}
+    for name in ("guest", "casa", "partner"):
+        clients[name] = FakeHermesClient(events, name, error=hermes_error)
+    admin.error = hermes_error
+    processor = MessageProcessor(
+        settings, sqs, telegram, ProfileRouter(clients), tool_contexts=contexts
+    )
+    return processor, sqs, telegram, clients, contexts
+
+
+def test_topic_turn_registers_and_revokes_tool_context_token(settings):
+    _write_topics(
+        settings,
+        "admin",
+        [
+            {
+                "chat_id": -100999,
+                "message_thread_id": 42,
+                "name": "Agenda",
+                "role": "agenda",
+                "tools": ["ask_channel"],
+                "can_notify": True,
+                "owner_user_id": "111",
+            }
+        ],
+    )
+    processor, _sqs, telegram, clients, contexts = _build_with_tool_contexts(settings)
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            chat_id=-100999,
+            chat_type="supergroup",
+            from_id=111,
+            message_thread_id=42,
+            text="organize minha agenda",
+        )
+    )
+
+    assert processor.handle_message(message) == "replied"
+
+    admin = clients["admin"]
+    assert "owner_user_id: 111" in admin.captured_prompt
+    assert "tool_context_token: " in admin.captured_prompt
+    context = admin.seen_context
+    assert context is not None
+    assert (context.profile, context.chat_id, context.message_thread_id) == (
+        "admin",
+        -100999,
+        42,
+    )
+    assert (context.owner_user_id, context.role) == ("111", "agenda")
+    assert admin.seen_active == 1
+    # Revoked as soon as the Hermes turn ends.
+    assert contexts.active_count() == 0
+    assert telegram.message_threads == [42]
+
+
+def test_tool_context_token_is_not_injected_for_non_topic_or_slash_turns(settings):
+    _write_topics(
+        settings,
+        "admin",
+        [
+            {
+                "chat_id": -100999,
+                "message_thread_id": 42,
+                "role": "agenda",
+                "tools": ["ask_channel"],
+                "owner_user_id": "111",
+            }
+        ],
+    )
+    processor, _sqs, _telegram, clients, contexts = _build_with_tool_contexts(settings)
+
+    processor.handle_message(
+        make_sqs_message(
+            make_payload(profile="admin", chat_id=111, chat_type="private", from_id=111)
+        )
+    )
+    assert "tool_context_token:" not in clients["admin"].captured_prompt
+    assert "owner_user_id:" not in clients["admin"].captured_prompt
+
+    processor.handle_message(
+        make_sqs_message(
+            make_payload(
+                profile="admin",
+                chat_id=-100999,
+                chat_type="supergroup",
+                from_id=111,
+                message_thread_id=42,
+                text="/reset",
+            ),
+            receipt_handle="rh-slash",
+        )
+    )
+    assert clients["admin"].captured_prompt == "/reset"
+    assert contexts.active_count() == 0
+
+
+def test_tool_context_token_is_revoked_when_turn_fails(settings):
+    _write_topics(
+        settings,
+        "admin",
+        [
+            {
+                "chat_id": -100999,
+                "message_thread_id": 42,
+                "role": "agenda",
+                "tools": ["ask_channel"],
+                "owner_user_id": "111",
+            }
+        ],
+    )
+    processor, _sqs, _telegram, _clients, contexts = _build_with_tool_contexts(
+        settings, hermes_error=RuntimeError("boom")
+    )
+
+    outcome = processor.handle_message(
+        make_sqs_message(
+            make_payload(
+                profile="admin",
+                chat_id=-100999,
+                chat_type="supergroup",
+                from_id=111,
+                message_thread_id=42,
+            ),
+            receive_count=1,
+        )
+    )
+
+    assert outcome == "retry_scheduled"
+    assert contexts.active_count() == 0
+
+
+# --- Phase 2: /newtopic control command ---
+
+
+def _newtopic_message(
+    text: str,
+    *,
+    profile: str = "admin",
+    chat_type: str = "supergroup",
+    chat_id: int = -100999,
+    from_id: int = 111,
+    thread_id: int | None = None,
+    receipt_handle: str = "rh-topic-cmd",
+) -> dict:
+    overrides: dict = {
+        "profile": profile,
+        "chat_type": chat_type,
+        "chat_id": chat_id,
+        "from_id": from_id,
+        "text": text,
+    }
+    if thread_id is not None:
+        overrides["message_thread_id"] = thread_id
+    return make_sqs_message(make_payload(**overrides), receipt_handle=receipt_handle)
+
+
+def _stored_admin_topics(settings) -> dict:
+    path = Path(settings.workspaces_root) / "admin" / "topics.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_newtopic_admin_creates_topic_registers_and_replies(settings, caplog):
+    processor, sqs, telegram, clients, _events = _build(settings)
+    message = _newtopic_message(
+        "/newtopic role=finance name=Financeiro tools=ask_channel,dispatch_to_channel notify=true"
+    )
+
+    with caplog.at_level(logging.INFO, logger="worker.processor"):
+        outcome = processor.handle_message(message)
+
+    assert outcome == "topic_created"
+    assert telegram.created_topics == [(-100999, "Financeiro")]
+    assert telegram.messages == [
+        (
+            -100999,
+            "Topic 'Financeiro' created (role: finance, tools: ask_channel, dispatch_to_channel, can_notify: true).",
+        )
+    ]
+    assert telegram.message_threads == [None]
+    assert sqs.deleted == ["rh-topic-cmd"]
+    assert all(client.calls == [] for client in clients.values())
+    assert _stored_admin_topics(settings) == {
+        "version": 1,
+        "topics": [
+            {
+                "chat_id": -100999,
+                "message_thread_id": 42,
+                "name": "Financeiro",
+                "role": "finance",
+                "tools": ["ask_channel", "dispatch_to_channel"],
+                "can_notify": True,
+                "owner_user_id": "111",
+            }
+        ],
+    }
+    # The processor's shared registry sees the new topic immediately.
+    job = processor._topics.resolve("admin", -100999, 42)
+    assert job is not None and job.role == "finance"
+    assert "topic_command outcome=created" in caplog.text
+    assert "Financeiro" not in caplog.text
+
+
+def test_newtopic_reply_goes_to_the_origin_topic(settings):
+    processor, _sqs, telegram, _clients, _events = _build(settings)
+
+    outcome = processor.handle_message(
+        _newtopic_message(
+            "/newtopic@harpy_leo_bot role=agenda name=Agenda", thread_id=7
+        )
+    )
+
+    assert outcome == "topic_created"
+    assert telegram.created_topics == [(-100999, "Agenda")]
+    assert telegram.message_threads == [7]
+
+
+def test_newtopic_in_admin_private_chat_infers_single_forum_from_topics_file(settings):
+    _write_topics(
+        settings,
+        "admin",
+        [
+            {
+                "chat_id": -100555,
+                "message_thread_id": 7,
+                "name": "Geral",
+                "role": "geral",
+                "tools": [],
+                "can_notify": False,
+                "owner_user_id": "111",
+            }
+        ],
+    )
+    processor, _sqs, telegram, _clients, _events = _build(settings)
+
+    outcome = processor.handle_message(
+        _newtopic_message(
+            "/newtopic role=agenda name=Agenda notify=true",
+            chat_type="private",
+            chat_id=111,
+            from_id=111,
+        )
+    )
+
+    assert outcome == "topic_created"
+    assert telegram.created_topics == [(-100555, "Agenda")]
+    stored = _stored_admin_topics(settings)
+    assert [entry["role"] for entry in stored["topics"]] == ["geral", "agenda"]
+    assert stored["topics"][1]["chat_id"] == -100555
+    assert telegram.messages[0][0] == 111
+
+
+def test_newtopic_in_private_chat_without_single_known_forum_is_rejected(settings):
+    processor, sqs, telegram, clients, _events = _build(settings)
+    message = _newtopic_message(
+        "/newtopic role=agenda name=Agenda",
+        chat_type="private",
+        chat_id=111,
+        from_id=111,
+    )
+
+    outcome = processor.handle_message(message)
+
+    assert outcome == "topic_rejected"
+    assert telegram.created_topics == []
+    assert "Send /newtopic inside the forum group" in telegram.messages[0][1]
+    assert sqs.deleted == ["rh-topic-cmd"]
+    assert all(client.calls == [] for client in clients.values())
+
+    _write_topics(
+        settings,
+        "admin",
+        [
+            {"chat_id": -100555, "message_thread_id": 1, "role": "a"},
+            {"chat_id": -100666, "message_thread_id": 2, "role": "b"},
+        ],
+    )
+    outcome = processor.handle_message(
+        _newtopic_message(
+            "/newtopic role=agenda name=Agenda",
+            chat_type="private",
+            chat_id=111,
+            from_id=111,
+            receipt_handle="rh-topic-cmd-2",
+        )
+    )
+    assert outcome == "topic_rejected"
+    assert telegram.created_topics == []
+
+
+def test_newtopic_is_rejected_for_non_admin_profiles(settings):
+    processor, sqs, telegram, clients, _events = _build(settings)
+
+    outcome = processor.handle_message(
+        _newtopic_message("/newtopic role=finance name=Financeiro", profile="guest")
+    )
+
+    assert outcome == "topic_rejected"
+    assert telegram.messages == [(-100999, "Only the admin profile can create topics.")]
+    assert telegram.created_topics == []
+    assert sqs.deleted == ["rh-topic-cmd"]
+    assert all(client.calls == [] for client in clients.values())
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("/newtopic", "missing_options"),
+        ("/newtopic finance", "missing_options"),
+        ("/newtopic role=finance notify=maybe", "invalid_notify"),
+        ("/newtopic role=bad role", "invalid_role"),
+        ("/newtopic role=finance color=blue", "unknown_option"),
+    ],
+)
+def test_newtopic_invalid_syntax_replies_usage_without_creating(settings, text, reason):
+    processor, sqs, telegram, clients, _events = _build(settings)
+
+    outcome = processor.handle_message(_newtopic_message(text))
+
+    assert outcome == "topic_rejected"
+    assert telegram.created_topics == []
+    reply = telegram.messages[0][1]
+    assert f"({reason})" in reply
+    assert "Usage: /newtopic" in reply
+    assert sqs.deleted == ["rh-topic-cmd"]
+    assert all(client.calls == [] for client in clients.values())
+
+
+def test_newtopic_rejects_duplicate_alias_before_calling_telegram(settings):
+    path = _write_topics(
+        settings,
+        "admin",
+        [
+            {
+                "chat_id": -100999,
+                "message_thread_id": 7,
+                "name": "Financeiro",
+                "role": "finance",
+                "tools": [],
+                "can_notify": False,
+                "owner_user_id": "111",
+            }
+        ],
+    )
+    before = path.read_text(encoding="utf-8")
+    processor, sqs, telegram, _clients, _events = _build(settings)
+
+    outcome = processor.handle_message(
+        _newtopic_message("/newtopic role=agenda name=financeiro")
+    )
+
+    assert outcome == "topic_rejected"
+    assert "(duplicate_alias)" in telegram.messages[0][1]
+    assert telegram.created_topics == []
+    assert path.read_text(encoding="utf-8") == before
+    assert sqs.deleted == ["rh-topic-cmd"]
+
+
+def test_newtopic_telegram_failure_replies_and_deletes_without_registering(settings):
+    processor, sqs, telegram, clients, _events = _build(settings)
+    telegram.create_topic_error = TelegramError(
+        "telegram api returned HTTP 400", status_code=400
+    )
+
+    outcome = processor.handle_message(
+        _newtopic_message("/newtopic role=finance name=Financeiro")
+    )
+
+    assert outcome == "topic_failed"
+    assert "Telegram refused to create the topic" in telegram.messages[0][1]
+    assert sqs.deleted == ["rh-topic-cmd"]
+    assert not (Path(settings.workspaces_root) / "admin" / "topics.json").exists()
+    assert all(client.calls == [] for client in clients.values())
+
+
+def test_newtopic_registration_failure_reports_created_thread_and_deletes(
+    settings, monkeypatch
+):
+    processor, sqs, telegram, clients, _events = _build(settings)
+
+    def boom(profile, topic):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(processor._topics, "register_topic", boom)
+
+    outcome = processor.handle_message(
+        _newtopic_message("/newtopic role=finance name=Financeiro")
+    )
+
+    assert outcome == "topic_failed"
+    reply = telegram.messages[0][1]
+    assert "Topic 'Financeiro' was created in Telegram (message_thread_id: 42)" in reply
+    assert "OSError" in reply
+    assert sqs.deleted == ["rh-topic-cmd"]
+    assert all(client.calls == [] for client in clients.values())

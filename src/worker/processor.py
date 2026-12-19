@@ -3,6 +3,21 @@
 Order of operations on success:
     validate payload -> typing indicator -> Hermes chat -> Telegram reply -> SQS delete
 
+Forum topic messages (``message_thread_id`` present) keep an isolated Hermes
+session/memory scope per topic, reply in the same topic and receive the
+per-profile ``topics.json`` permissions (role, tools, notification flag) in the
+request context. Messages without a thread id keep the legacy behavior.
+
+Phase 2 additions:
+
+- Turns in a registered topic receive a short-lived ``tool_context_token``
+  (with ``owner_user_id`` = the sender) in the request context; the token is
+  revoked as soon as the Hermes turn ends and gates the cross-channel tools
+  (``ask_channel`` / ``dispatch_to_channel``) served by the worker MCP endpoint.
+- The admin-only ``/newtopic`` control command creates a Telegram forum topic
+  via ``createForumTopic`` and registers it in ``/workspaces/admin/topics.json``
+  without calling Hermes.
+
 Failure policy:
     * Invalid payloads (schema mismatch) are discarded immediately without a
       Telegram reply, because the payload (including ``chat_id``) is untrusted.
@@ -27,11 +42,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from worker.hermes import HermesError, is_hermes_command
+from worker.hermes import is_hermes_command
 from worker.logging_setup import error_status_code
 from worker.payload import IncomingMessage, PayloadError, parse_payload
 from worker.profiles import session_key_for
 from worker.sessions import DEFAULT_SESSION_STATE_PATH, SessionRegistry
+from worker.telegram import TelegramError
+from worker.topic_commands import (
+    USAGE_TEXT,
+    TopicCommandError,
+    is_newtopic_command,
+    parse_newtopic_command,
+)
+from worker.topics import (
+    TopicConfig,
+    TopicRegistry,
+    TopicWriteError,
+    build_context_with_topic,
+)
+from worker.turns import chat_with_recovery
 from worker.workspaces import (
     DEFAULT_WORKSPACES_ROOT,
     build_prompt_with_context,
@@ -46,21 +75,20 @@ def _status_code(exc: BaseException) -> Any:
     return error_status_code(exc)
 
 
-def _is_paused_session_error(exc: BaseException) -> bool:
-    """True only for Hermes' HTTP 409 ``unknown_execution`` paused-session error."""
-    return (
-        isinstance(exc, HermesError)
-        and exc.status_code == 409
-        and exc.error_code == "unknown_execution"
-    )
-
-
 class TypingIndicator:
     """Sends ``sendChatAction: typing`` and refreshes it while Hermes works."""
 
-    def __init__(self, telegram: Any, chat_id: int, interval_seconds: float) -> None:
+    def __init__(
+        self,
+        telegram: Any,
+        chat_id: int,
+        interval_seconds: float,
+        *,
+        message_thread_id: int | None = None,
+    ) -> None:
         self._telegram = telegram
         self._chat_id = chat_id
+        self._message_thread_id = message_thread_id
         self._interval = max(0.0, interval_seconds)
         self._stop: threading.Event | None = None
         self._thread: threading.Thread | None = None
@@ -83,7 +111,9 @@ class TypingIndicator:
 
     def _send(self) -> None:
         try:
-            self._telegram.send_chat_action(self._chat_id, "typing")
+            self._telegram.send_chat_action(
+                self._chat_id, "typing", message_thread_id=self._message_thread_id
+            )
         except Exception as exc:  # noqa: BLE001 - typing is best effort
             logger.debug("typing_action_failed error_type=%s", type(exc).__name__)
 
@@ -180,6 +210,8 @@ class MessageProcessor:
         *,
         on_beat: Callable[[], None] | None = None,
         session_registry: SessionRegistry | None = None,
+        topic_registry: TopicRegistry | None = None,
+        tool_contexts: Any | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
@@ -189,6 +221,10 @@ class MessageProcessor:
         self._sessions = session_registry or SessionRegistry(
             getattr(settings, "session_state_path", DEFAULT_SESSION_STATE_PATH)
         )
+        self._topics = topic_registry or TopicRegistry(
+            getattr(settings, "workspaces_root", DEFAULT_WORKSPACES_ROOT)
+        )
+        self._tool_contexts = tool_contexts
         self._failures: dict[str, int] = {}
         self._activity_warned = False
 
@@ -207,12 +243,29 @@ class MessageProcessor:
 
         attempt = max(receive_count(sqs_message), self._failures.get(sqs_message_id, 0) + 1)
         profile = incoming.profile
+        message_thread_id = incoming.message_thread_id
         self._touch_activity()
+
+        if is_newtopic_command(incoming.text):
+            try:
+                return self._handle_newtopic_command(
+                    incoming, sqs_message_id=sqs_message_id, receipt_handle=receipt_handle
+                )
+            except Exception as exc:  # noqa: BLE001 - never let a command crash the poll loop
+                logger.warning(
+                    "topic_command outcome=failed error_type=%s status_code=%s",
+                    type(exc).__name__,
+                    _status_code(exc),
+                )
+                self._command_reply(incoming, "Could not create the topic right now.")
+                self._delete(receipt_handle, context="topic_command")
+                self._failures.pop(sqs_message_id, None)
+                return "topic_failed"
 
         try:
             client = self.router.client_for(profile)
-            session_id = self._sessions.current(profile, incoming.chat_id)
-            session_key = session_key_for(profile, incoming.chat_id)
+            session_id = self._sessions.current(profile, incoming.chat_id, message_thread_id)
+            session_key = session_key_for(profile, incoming.chat_id, message_thread_id)
             workspace = ensure_workspace(
                 profile,
                 incoming.telegram_user_id,
@@ -220,35 +273,67 @@ class MessageProcessor:
                     self.settings, "workspaces_root", DEFAULT_WORKSPACES_ROOT
                 ),
             )
+            topic = self._topics.resolve(profile, incoming.chat_id, message_thread_id)
+            tool_context_token: str | None = None
             if is_hermes_command(incoming.text):
                 # Hermes slash control commands must reach the API untouched so
                 # any build that dispatches them recognizes the leading slash.
                 prompt_text = incoming.text
             else:
-                prompt_text = build_prompt_with_context(
-                    incoming.text, format_workspace_context(workspace)
-                )
-            with ProcessingHeartbeat(
-                self.sqs,
-                queue_url=self.settings.sqs_queue_url,
-                receipt_handle=receipt_handle,
-                interval_seconds=self.settings.sqs_visibility_heartbeat_seconds,
-                visibility_seconds=self.settings.sqs_processing_visibility_seconds,
-                on_beat=self._on_beat,
-            ):
-                with TypingIndicator(
-                    self.telegram, incoming.chat_id, self.settings.typing_interval_seconds
+                extra_lines: list[str] = []
+                if (
+                    self._tool_contexts is not None
+                    and topic is not None
+                    and message_thread_id is not None
                 ):
-                    reply_text = self._chat_with_recovery(
-                        client=client,
+                    tool_context_token = self._tool_contexts.register(
                         profile=profile,
                         chat_id=incoming.chat_id,
-                        text=prompt_text,
-                        session_id=session_id,
-                        session_key=session_key,
+                        message_thread_id=message_thread_id,
+                        owner_user_id=incoming.telegram_user_id,
+                        topic=topic,
                     )
-                self._touch_activity()
-                self.telegram.send_message(incoming.chat_id, reply_text)
+                    extra_lines = [
+                        f"owner_user_id: {incoming.telegram_user_id}",
+                        f"tool_context_token: {tool_context_token}",
+                    ]
+                context_block = build_context_with_topic(
+                    format_workspace_context(workspace), topic, extra_lines=extra_lines
+                )
+                prompt_text = build_prompt_with_context(incoming.text, context_block)
+            try:
+                with ProcessingHeartbeat(
+                    self.sqs,
+                    queue_url=self.settings.sqs_queue_url,
+                    receipt_handle=receipt_handle,
+                    interval_seconds=self.settings.sqs_visibility_heartbeat_seconds,
+                    visibility_seconds=self.settings.sqs_processing_visibility_seconds,
+                    on_beat=self._on_beat,
+                ):
+                    with TypingIndicator(
+                        self.telegram,
+                        incoming.chat_id,
+                        self.settings.typing_interval_seconds,
+                        message_thread_id=message_thread_id,
+                    ):
+                        reply_text = chat_with_recovery(
+                            client=client,
+                            sessions=self._sessions,
+                            profile=profile,
+                            chat_id=incoming.chat_id,
+                            message_thread_id=message_thread_id,
+                            text=prompt_text,
+                            session_id=session_id,
+                            session_key=session_key,
+                            log=logger,
+                        )
+                    self._touch_activity()
+                    self.telegram.send_message(
+                        incoming.chat_id, reply_text, message_thread_id=message_thread_id
+                    )
+            finally:
+                if tool_context_token is not None and self._tool_contexts is not None:
+                    self._tool_contexts.revoke(tool_context_token)
         except Exception as exc:  # noqa: BLE001 - every failure follows the retry/poison policy
             return self._handle_failure(
                 incoming=incoming,
@@ -263,86 +348,145 @@ class MessageProcessor:
         logger.info("message_processed profile=%s", profile)
         return "replied"
 
-    def _chat_with_recovery(
-        self,
-        *,
-        client: Any,
-        profile: str,
-        chat_id: int,
-        text: str,
-        session_id: str,
-        session_key: str,
-    ) -> str:
-        """Send the turn; transparently recover a paused session once and retry."""
-        try:
-            return client.chat(
-                text=text, session_id=session_id, session_key=session_key
-            )
-        except HermesError as exc:
-            if not _is_paused_session_error(exc):
-                raise
-        return self._recover_paused_session(
-            client=client,
-            profile=profile,
-            chat_id=chat_id,
-            source_session_id=session_id,
-            session_key=session_key,
-            text=text,
-        )
+    # --- /newtopic control command (admin only) ---
 
-    def _recover_paused_session(
+    def _handle_newtopic_command(
         self,
+        incoming: IncomingMessage,
         *,
-        client: Any,
-        profile: str,
-        chat_id: int,
-        source_session_id: str,
-        session_key: str,
-        text: str,
+        sqs_message_id: str,
+        receipt_handle: str,
     ) -> str:
-        """Continue a paused session on a new id and retry the original turn once.
-
-        Hermes pauses a session after a restart mid-turn (``unknown_execution``)
-        and its OpenAI-compatible API does not execute gateway slash commands,
-        so a ``/discard`` turn cannot resolve it. Forking the transcript onto a
-        fresh session id keeps the conversation history; if the fork fails, a
-        fresh session id (same memory key) is used instead. The new id is
-        persisted before the retry so later messages and worker restarts stay on
-        the recovered session.
-        """
-        new_session_id = self._sessions.new_recovery_id(profile, chat_id)
-        method = "reset"
-        fork = getattr(client, "fork_session", None)
-        if callable(fork):
-            try:
-                fork(
-                    source_session_id=source_session_id,
-                    new_session_id=new_session_id,
-                )
-                method = "fork"
-            except Exception as exc:  # noqa: BLE001 - fall back to a fresh session
-                logger.warning(
-                    "session_recovery_fork_failed profile=%s error_type=%s status_code=%s",
-                    profile,
-                    type(exc).__name__,
-                    _status_code(exc),
-                )
-        self._sessions.activate(profile, chat_id, new_session_id)
-        try:
-            reply = client.chat(
-                text=text, session_id=new_session_id, session_key=session_key
+        self._failures.pop(sqs_message_id, None)
+        if incoming.profile != "admin":
+            self._command_reply(incoming, "Only the admin profile can create topics.")
+            self._delete(receipt_handle, context="topic_command")
+            logger.info(
+                "topic_command outcome=rejected reason=not_admin profile=%s", incoming.profile
             )
-        except Exception as exc:  # noqa: BLE001 - normal retry/poison policy applies
+            return "topic_rejected"
+
+        try:
+            request = parse_newtopic_command(incoming.text)
+        except TopicCommandError as exc:
+            self._command_reply(
+                incoming, f"Could not create the topic ({exc.reason}). {USAGE_TEXT}"
+            )
+            self._delete(receipt_handle, context="topic_command")
+            logger.info(
+                "topic_command outcome=rejected reason=%s profile=%s", exc.reason, incoming.profile
+            )
+            return "topic_rejected"
+
+        target_chat_id = self._resolve_newtopic_target_chat(incoming)
+        if target_chat_id is None:
+            self._command_reply(
+                incoming,
+                "Send /newtopic inside the forum group (or register one forum topic "
+                f"in topics.json first). {USAGE_TEXT}",
+            )
+            self._delete(receipt_handle, context="topic_command")
+            logger.info(
+                "topic_command outcome=rejected reason=no_target_forum profile=%s",
+                incoming.profile,
+            )
+            return "topic_rejected"
+
+        try:
+            self._topics.precheck_new_topic(
+                "admin", role=request.role, name=request.name
+            )
+        except TopicWriteError as exc:
+            self._command_reply(
+                incoming, f"Could not create the topic ({exc.reason}). {USAGE_TEXT}"
+            )
+            self._delete(receipt_handle, context="topic_command")
+            logger.info(
+                "topic_command outcome=rejected reason=%s profile=%s", exc.reason, incoming.profile
+            )
+            return "topic_rejected"
+        except OSError as exc:
+            self._command_reply(incoming, f"Could not read topics.json ({type(exc).__name__}).")
+            self._delete(receipt_handle, context="topic_command")
             logger.warning(
-                "session_recovery_failed profile=%s method=%s error_type=%s status_code=%s",
-                profile,
-                method,
+                "topic_command outcome=failed stage=precheck error_type=%s", type(exc).__name__
+            )
+            return "topic_failed"
+
+        try:
+            thread_id = self.telegram.create_forum_topic(target_chat_id, request.name)
+        except (TelegramError, ValueError) as exc:
+            self._command_reply(
+                incoming,
+                "Telegram refused to create the topic. Check that the bot is an admin "
+                "in the forum with permission to manage topics.",
+            )
+            self._delete(receipt_handle, context="topic_command")
+            logger.warning(
+                "topic_command outcome=failed stage=telegram error_type=%s status_code=%s",
                 type(exc).__name__,
                 _status_code(exc),
             )
-            raise
-        logger.warning("session_auto_recovered profile=%s method=%s", profile, method)
-        return reply
+            return "topic_failed"
+
+        topic = TopicConfig(
+            chat_id=target_chat_id,
+            message_thread_id=thread_id,
+            name=request.name,
+            role=request.role,
+            tools=request.tools,
+            can_notify=request.can_notify,
+            owner_user_id=incoming.telegram_user_id,
+        )
+        try:
+            self._topics.register_topic("admin", topic)
+        except (TopicWriteError, OSError) as exc:
+            reason = exc.reason if isinstance(exc, TopicWriteError) else type(exc).__name__
+            logger.warning(
+                "topic_command outcome=failed stage=register error_type=%s reason=%s",
+                type(exc).__name__,
+                reason,
+            )
+            self._command_reply(
+                incoming,
+                f"Topic '{request.name}' was created in Telegram "
+                f"(message_thread_id: {thread_id}), but saving topics.json failed ({reason}).",
+            )
+            self._delete(receipt_handle, context="topic_command")
+            return "topic_failed"
+
+        tools_text = ", ".join(request.tools) if request.tools else "none"
+        notify_text = "true" if request.can_notify else "false"
+        self._command_reply(
+            incoming,
+            f"Topic '{request.name}' created (role: {request.role}, "
+            f"tools: {tools_text}, can_notify: {notify_text}).",
+        )
+        self._delete(receipt_handle, context="topic_command")
+        logger.info("topic_command outcome=created profile=%s", incoming.profile)
+        return "topic_created"
+
+    def _resolve_newtopic_target_chat(self, incoming: IncomingMessage) -> int | None:
+        if incoming.chat_type in ("group", "supergroup"):
+            return incoming.chat_id
+        if incoming.chat_type != "private":
+            return None
+        chat_ids = {topic.chat_id for topic in self._topics.list_topics("admin")}
+        if len(chat_ids) == 1:
+            return next(iter(chat_ids))
+        return None
+
+    def _command_reply(self, incoming: IncomingMessage, text: str) -> None:
+        try:
+            self.telegram.send_message(
+                incoming.chat_id, text, message_thread_id=incoming.message_thread_id
+            )
+        except Exception as exc:  # noqa: BLE001 - best effort; side effects are already decided
+            logger.warning(
+                "topic_command_reply_failed error_type=%s status_code=%s",
+                type(exc).__name__,
+                _status_code(exc),
+            )
 
     def _handle_failure(
         self,
@@ -369,7 +513,11 @@ class MessageProcessor:
 
         if attempt >= max_attempts:
             try:
-                self.telegram.send_message(incoming.chat_id, self.settings.error_reply_text)
+                self.telegram.send_message(
+                    incoming.chat_id,
+                    self.settings.error_reply_text,
+                    message_thread_id=incoming.message_thread_id,
+                )
             except Exception as reply_exc:  # noqa: BLE001 - still delete to stop the loop
                 logger.warning(
                     "error_reply_failed error_type=%s status_code=%s",

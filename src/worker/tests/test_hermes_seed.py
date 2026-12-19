@@ -541,3 +541,62 @@ def test_main_reports_errors_without_secrets(seed_module, tmp_path, capsys):
     )
     assert code == 0
     assert "seeded HarpyBot Hermes profiles (15 files)" in capsys.readouterr().out
+
+
+# --- Phase 2: native MCP server entry for the channel tools ---
+
+
+@pytest.mark.parametrize("profile", ["admin", "guest", "casa", "partner"])
+def test_named_profiles_render_native_mcp_server_entry(seed_module, tmp_path, profile):
+    seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
+    config = (tmp_path / "profiles" / profile / "config.yaml").read_text(encoding="utf-8")
+
+    assert "mcp_servers:\n  harpy_channels:\n" in config
+    assert '    url: "http://worker:8787/mcp"' in config
+    assert '    protocol: "legacy"' in config
+    assert '    trust: "full"' in config
+    assert "    timeout: 300" in config
+    assert f'      Authorization: "Bearer {profile}-key-0123456789abcdef"' in config
+    assert "__MCP_BLOCK__" not in config
+    for other in {"admin", "guest", "casa", "partner", "default"} - {profile}:
+        assert f"{other}-key" not in config
+
+
+def test_default_profile_has_no_mcp_server_entry(seed_module, tmp_path):
+    seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
+    root_config = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+
+    assert "mcp_servers" not in root_config
+    assert "__MCP_BLOCK__" not in root_config
+
+
+def test_render_config_inserts_or_removes_optional_mcp_block(seed_module):
+    template = (
+        "provider: __LLM_PROVIDER__\n"
+        "model: __LLM_MODEL__\n"
+        "base_url: __LLM_BASE_URL__\n\n"
+        "__FALLBACK_BLOCK__\n"
+        "__MCP_BLOCK__\n"
+        "platforms: {}\n"
+    )
+    block = 'mcp_servers:\n  harpy_channels:\n    url: "http://worker:8787/mcp"\n\n'
+
+    rendered = seed_module.render_config(
+        template,
+        provider="deepseek",
+        model="m",
+        base_url="https://x",
+        mcp_block=block,
+    )
+    assert (
+        'mcp_servers:\n  harpy_channels:\n    url: "http://worker:8787/mcp"\n\nplatforms: {}\n'
+        in rendered
+    )
+    assert "__MCP_BLOCK__" not in rendered
+
+    without = seed_module.render_config(
+        template, provider="deepseek", model="m", base_url="https://x"
+    )
+    assert "mcp_servers" not in without
+    assert without.endswith("\nplatforms: {}\n")
+    assert "__MCP_BLOCK__" not in without

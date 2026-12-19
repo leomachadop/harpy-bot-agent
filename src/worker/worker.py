@@ -28,25 +28,53 @@ class Worker:
         telegram: Any,
         router: Any,
         processor: MessageProcessor | None = None,
+        tools_server: Any | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
         self.telegram = telegram
         self.router = router
+        self.tools_server = tools_server
         self._stop_event = threading.Event()
         self._heartbeat_failed = False
         self.processor = processor or MessageProcessor(
             settings, sqs, telegram, router, on_beat=self.touch_heartbeat
         )
+        if (
+            processor is not None
+            and getattr(processor, "_on_beat", None) is None
+            and hasattr(processor, "_on_beat")
+        ):
+            processor._on_beat = self.touch_heartbeat
 
     def stop(self) -> None:
         self._stop_event.set()
 
     def close(self) -> None:
+        self._stop_tools_server()
         for resource in (self.telegram, self.router):
             close = getattr(resource, "close", None)
             if callable(close):
                 close()
+
+    def _start_tools_server(self) -> None:
+        if self.tools_server is None:
+            return
+        try:
+            self.tools_server.start()
+            logger.info("tools_server_started")
+        except OSError as exc:
+            logger.warning("tools_server_failed error_type=%s", type(exc).__name__)
+            self.tools_server = None
+
+    def _stop_tools_server(self) -> None:
+        server, self.tools_server = self.tools_server, None
+        if server is None:
+            return
+        try:
+            server.stop()
+        except Exception as exc:  # noqa: BLE001 - best effort on shutdown
+            logger.warning("tools_server_stop_failed error_type=%s", type(exc).__name__)
 
     def touch_heartbeat(self) -> None:
         """Refresh the heartbeat file checked by the Docker healthcheck."""
@@ -83,6 +111,7 @@ class Worker:
                 except (ValueError, OSError):
                     pass
         self.touch_heartbeat()
+        self._start_tools_server()
         logger.info("worker_started region=%s", self.settings.aws_region)
         try:
             while not self._stop_event.is_set():
@@ -100,6 +129,7 @@ class Worker:
                     )
                     self._stop_event.wait(self.settings.poll_error_backoff_seconds)
         finally:
+            self._stop_tools_server()
             logger.info("worker_stopped")
 
     def _handle_signal(self, signum: int, _frame: Any) -> None:
