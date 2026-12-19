@@ -471,6 +471,12 @@ long Hermes turns, so a stale file means the worker is stuck.
   multipart/form-data (`sendPhoto` for `.png/.jpg/.jpeg/.webp` <= 10 MB, `sendDocument` for
   larger or other files); `http(s)` URLs use the JSON URL fields or `sendPhoto`/`sendDocument`.
   Missing or unreadable local files fall back to plain text containing the original `MEDIA:` line.
+  Inline Markdown data images `![alt](data:image/<subtype>;base64,<payload>)` and
+  `MEDIA:data:image/...;base64,...` are also extracted and removed from the text: the base64 payload
+  (whitespace/newlines ignored) is decoded to bytes and uploaded via multipart `sendPhoto`
+  (`jpeg`/`jpg`/`png`/`webp`, <= 10 MB) or `sendDocument` (larger), preserving `chat_id`,
+  `message_thread_id` and the caption rules. Invalid base64/subtypes are replaced by a short
+  `[invalid embedded image]` notice and logged as `embedded_image_invalid` without leaking the blob.
   `chat_id` and `message_thread_id` are preserved on every media request. `send_photo` and
   `send_document` are also public helpers.
 - `split_message`: chunks at most 4096 **UTF-16 code units** (`utf16_length`), never splitting a
@@ -1137,7 +1143,8 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     and `sendChatAction` (omitted when `None`, invalid ids rejected before HTTP), `createForumTopic`
     payload/response validation/name validation and unsafe-error handling, `MEDIA:` parsing,
     multipart `sendPhoto`/`sendDocument` (caption, multiple media, >10 MB document, URL media,
-    thread id) and missing-file text fallback.
+    thread id), missing-file text fallback and inline base64 data images (single with caption,
+    multiple, >10 MB document, invalid base64 replaced by notice without leaking the blob).
   - `test_hermes.py` — request shape, headers, URL prefix, error mapping, safe `error_code`
     extraction, session fork endpoint/error safety, slash-command detection, response extraction.
   - `test_processor.py` — success ordering, typing refresh/stop, retry/poison-pill paths, local

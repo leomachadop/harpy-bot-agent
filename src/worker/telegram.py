@@ -1,10 +1,13 @@
 """Minimal Telegram Bot API client (chat actions, text, photos and documents).
 
-Hermes replies may contain ``MEDIA:<path_or_url>`` directive lines. Those lines
-are removed from the reply text and each media item is delivered with
-``sendPhoto`` / ``sendDocument`` (multipart/form-data for local files, JSON URL
-fields for remote media). Local files that do not exist or are unreadable fall
-back to plain text so the reply is never lost.
+Hermes replies may contain ``MEDIA:<path_or_url>`` directive lines and inline
+``![alt](data:image/<subtype>;base64,<payload>)`` images (or ``MEDIA:`` lines
+whose target is a ``data:image/...;base64,...`` URI). Those directives are
+removed from the reply text and each media item is delivered with ``sendPhoto``
+/ ``sendDocument`` (multipart/form-data for local files and decoded base64
+images, JSON URL fields for remote media). Local files that do not exist or
+are unreadable fall back to plain text so the reply is never lost. Invalid
+base64 images are replaced by a short notice so the blob never leaks as text.
 
 Privacy: the bot token is part of every request URL, so it is never included
 in exception messages, logs or return values. HTTP client logs are silenced
@@ -13,8 +16,12 @@ by ``worker.logging_setup``.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import logging
 import mimetypes
 import os
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +29,8 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 import httpx
+
+logger = logging.getLogger("worker.telegram")
 
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 TELEGRAM_MAX_CAPTION_LENGTH = 1024
@@ -37,6 +46,23 @@ _PHOTO_MIME_TYPES = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
 }
+_DATA_URI_EXTENSIONS = {
+    "jpeg": ".jpg",
+    "jpg": ".jpg",
+    "png": ".png",
+    "webp": ".webp",
+}
+_INLINE_DATA_IMAGE_RE = re.compile(
+    r"!\[[^\]]*\]\(\s*(?P<uri>data:image/[^)]*)\s*\)",
+    re.IGNORECASE,
+)
+_DATA_URI_RE = re.compile(
+    r"^data:image/(?P<subtype>[a-z0-9.+-]+)\s*;\s*base64\s*,(?P<payload>.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_INLINE_SENTINEL_PREFIX = "\x00HARPY_INLINE_MEDIA:"
+_INLINE_SENTINEL_RE = re.compile(r"\x00HARPY_INLINE_MEDIA:(\d+)\x00")
+INVALID_EMBEDDED_IMAGE_TEXT = "[invalid embedded image]"
 
 
 class TelegramError(Exception):
@@ -107,33 +133,57 @@ def split_message(text: str, limit: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> list[s
 
 
 def _parse_media_lines(reply: str) -> tuple[list[tuple[bool, str]], bool]:
-    """Split ``reply`` into ``(is_media_line, value)`` tokens.
+    """Split ``reply`` into ``(is_media, value)`` tokens.
 
-    For media lines the value is the trimmed target after ``MEDIA:``; for text
-    lines it is the original line. The second item reports whether any
-    ``MEDIA:`` directive line was found so callers can leave plain replies
-    untouched.
+    ``MEDIA:`` directive lines and inline Markdown data images
+    (``![alt](data:image/...;base64,...)``) become media tokens; the remaining
+    text lines are returned unchanged. For media tokens the value is the
+    trimmed target after ``MEDIA:`` or the data URI of the inline image. The
+    second item reports whether any media was found so callers can leave plain
+    replies untouched.
     """
+    inline_uris: list[str] = []
+
+    def _mark_inline(match: re.Match[str]) -> str:
+        inline_uris.append(match.group("uri").strip())
+        return f"{_INLINE_SENTINEL_PREFIX}{len(inline_uris) - 1}\x00"
+
+    marked = _INLINE_DATA_IMAGE_RE.sub(_mark_inline, reply)
     tokens: list[tuple[bool, str]] = []
     has_media_line = False
-    for line in reply.splitlines():
+    for line in marked.splitlines():
         stripped = line.lstrip()
         if stripped.startswith(_MEDIA_LINE_PREFIX):
             has_media_line = True
             tokens.append((True, stripped[len(_MEDIA_LINE_PREFIX):].strip()))
-        else:
+            continue
+        if not inline_uris:
             tokens.append((False, line))
+            continue
+        sentinel_matches = list(_INLINE_SENTINEL_RE.finditer(line))
+        if not sentinel_matches:
+            tokens.append((False, line))
+            continue
+        has_media_line = True
+        for sentinel_match in sentinel_matches:
+            tokens.append((True, inline_uris[int(sentinel_match.group(1))]))
+        line_text = _INLINE_SENTINEL_RE.sub("", line)
+        line_text = re.sub(r"[ \t]{2,}", " ", line_text).strip()
+        if line_text:
+            tokens.append((False, line_text))
     return tokens, has_media_line
 
 
 def parse_media_directives(reply: str) -> tuple[str, list[str]]:
-    """Return ``(text, media)`` extracted from ``MEDIA:<path_or_url>`` lines.
+    """Return ``(text, media)`` extracted from a reply.
 
-    Media directive lines are removed from the text; all other lines keep their
-    order. A reply without any ``MEDIA:`` line is returned unchanged.
+    Extracts ``MEDIA:<path_or_url>`` lines and inline Markdown base64 images
+    (``![alt](data:image/...;base64,...)``, also accepted after ``MEDIA:``).
+    Media is removed from the text; all other lines keep their order. A reply
+    without any media is returned unchanged.
     """
-    tokens, has_media_line = _parse_media_lines(reply)
-    if not has_media_line:
+    tokens, has_media = _parse_media_lines(reply)
+    if not has_media:
         return reply, []
     media = [value for is_media, value in tokens if is_media and value]
     text = "\n".join(value for is_media, value in tokens if not is_media).strip()
@@ -147,6 +197,9 @@ class _MediaItem:
     target: str
     path: Path | None
     as_photo: bool
+    data: bytes | None = None
+    filename: str | None = None
+    mime_type: str | None = None
 
 
 def _is_remote_url(target: str) -> bool:
@@ -165,8 +218,52 @@ def _url_extension(target: str) -> str:
     return Path(path).suffix.lower()
 
 
+def _is_data_uri(target: str) -> bool:
+    return target.strip().lower().startswith("data:")
+
+
+def _decode_data_uri(target: str) -> tuple[bytes, str] | None:
+    """Decode a ``data:image/<subtype>;base64,<payload>`` URI.
+
+    Returns ``(data, suffix)`` where ``suffix`` is derived from the image
+    subtype, or ``None`` when the URI or its base64 payload is invalid.
+    Whitespace and line breaks inside the payload are ignored.
+    """
+    match = _DATA_URI_RE.match(target.strip())
+    if match is None:
+        return None
+    suffix = _DATA_URI_EXTENSIONS.get(match.group("subtype").lower())
+    if suffix is None:
+        return None
+    payload = re.sub(r"\s+", "", match.group("payload"))
+    if not payload:
+        return None
+    try:
+        data = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not data:
+        return None
+    return data, suffix
+
+
 def _resolve_media(target: str) -> _MediaItem | None:
-    """Resolve ``target`` or return ``None`` when a local file is unavailable."""
+    """Resolve ``target`` or return ``None`` when it cannot be delivered."""
+    if _is_data_uri(target):
+        decoded = _decode_data_uri(target)
+        if decoded is None:
+            return None
+        data, suffix = decoded
+        filename = f"image{suffix}"
+        return _MediaItem(
+            target=filename,
+            path=None,
+            as_photo=len(data) <= TELEGRAM_MAX_PHOTO_BYTES,
+            data=data,
+            filename=filename,
+            mime_type=_PHOTO_MIME_TYPES[suffix],
+        )
+
     if _is_remote_url(target):
         is_image = _url_extension(target) in _PHOTO_EXTENSIONS
         return _MediaItem(target=target, path=None, as_photo=is_image)
@@ -238,19 +335,35 @@ class TelegramClient:
         form_data: dict[str, str] | None = None,
         file_field: str | None = None,
         file_path: Path | None = None,
+        file_bytes: bytes | None = None,
+        file_name: str | None = None,
+        file_mime: str | None = None,
     ) -> dict[str, Any]:
         for attempt in range(self._max_retries + 1):
             try:
-                if file_path is not None:
+                if file_path is not None or file_bytes is not None:
                     assert form_data is not None and file_field is not None
-                    mime_type = _PHOTO_MIME_TYPES.get(file_path.suffix.lower()) or (
-                        mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
-                    )
-                    with file_path.open("rb") as handle:
+                    if file_path is not None:
+                        mime_type = _PHOTO_MIME_TYPES.get(file_path.suffix.lower()) or (
+                            mimetypes.guess_type(file_path.name)[0]
+                            or "application/octet-stream"
+                        )
+                        with file_path.open("rb") as handle:
+                            response = self._client.post(
+                                self._url(method),
+                                data=form_data,
+                                files={file_field: (file_path.name, handle, mime_type)},
+                            )
+                    else:
+                        assert file_bytes is not None
+                        name = file_name or f"{file_field}.bin"
+                        mime_type = file_mime or (
+                            mimetypes.guess_type(name)[0] or "application/octet-stream"
+                        )
                         response = self._client.post(
                             self._url(method),
                             data=form_data,
-                            files={file_field: (file_path.name, handle, mime_type)},
+                            files={file_field: (name, file_bytes, mime_type)},
                         )
                 else:
                     response = self._client.post(self._url(method), json=json_payload)
@@ -301,13 +414,15 @@ class TelegramClient:
     ) -> int:
         """Send ``text`` (split when needed) and return the number of messages sent.
 
-        ``MEDIA:<path_or_url>`` directive lines are extracted first. A short
-        reply (<= 1024 UTF-16 units) with exactly one photo is delivered with
-        that text as the photo ``caption``; otherwise the remaining text is
-        sent with ``sendMessage`` and each media item follows with
+        ``MEDIA:<path_or_url>`` directive lines and inline Markdown base64
+        images (``![alt](data:image/...;base64,...)``) are extracted first. A
+        short reply (<= 1024 UTF-16 units) with exactly one photo is delivered
+        with that text as the photo ``caption``; otherwise the remaining text
+        is sent with ``sendMessage`` and each media item follows with
         ``sendPhoto`` or ``sendDocument``. Missing local files fall back to
-        plain text lines so the reply is still delivered. The return value
-        counts text chunks plus media messages.
+        plain text lines so the reply is still delivered; invalid base64
+        images are replaced by a short notice and never sent as text. The
+        return value counts text chunks plus media messages.
 
         ``message_thread_id`` targets a forum topic; it is omitted when ``None``
         so private chats, regular groups and the forum General topic keep
@@ -327,8 +442,13 @@ class TelegramClient:
                 continue
             item = _resolve_media(value)
             if item is None:
-                # Missing/unreadable local file: keep the directive as text.
-                kept_lines.append(f"{_MEDIA_LINE_PREFIX}{value}")
+                if _is_data_uri(value):
+                    # Never echo the base64 blob back as chat text.
+                    logger.warning("embedded_image_invalid")
+                    kept_lines.append(INVALID_EMBEDDED_IMAGE_TEXT)
+                else:
+                    # Missing/unreadable local file: keep the directive as text.
+                    kept_lines.append(f"{_MEDIA_LINE_PREFIX}{value}")
             else:
                 media.append(item)
 
@@ -429,7 +549,22 @@ class TelegramClient:
         caption: str | None,
         message_thread_id: int | None,
     ) -> None:
-        if item.as_photo:
+        if item.data is not None:
+            if item.as_photo:
+                method, field_name = "sendPhoto", "photo"
+            else:
+                method, field_name = "sendDocument", "document"
+            self._send_attachment_bytes(
+                method,
+                field_name,
+                item.data,
+                item.filename or f"{field_name}.bin",
+                item.mime_type or "application/octet-stream",
+                chat_id,
+                caption=caption,
+                message_thread_id=message_thread_id,
+            )
+        elif item.as_photo:
             self.send_photo(
                 chat_id,
                 item.path if item.path is not None else item.target,
@@ -443,6 +578,32 @@ class TelegramClient:
                 caption=caption,
                 message_thread_id=message_thread_id,
             )
+
+    def _send_attachment_bytes(
+        self,
+        method: str,
+        field_name: str,
+        data: bytes,
+        filename: str,
+        mime_type: str,
+        chat_id: int,
+        *,
+        caption: str | None,
+        message_thread_id: int | None,
+    ) -> None:
+        payload: dict[str, Any] = {"chat_id": chat_id}
+        _attach_thread(payload, message_thread_id)
+        if caption:
+            payload["caption"] = caption
+        form_data = {key: str(value) for key, value in payload.items()}
+        self._request(
+            method,
+            form_data=form_data,
+            file_field=field_name,
+            file_bytes=data,
+            file_name=filename,
+            file_mime=mime_type,
+        )
 
     def _send_attachment(
         self,
