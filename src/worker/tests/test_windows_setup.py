@@ -67,8 +67,14 @@ def test_hermes_volume_is_pinned_with_explicit_name():
     volumes_section = compose[compose.index("\nvolumes:\n") + 1:]
 
     assert re.search(r"^  hermes_data:\n    name: harpy_hermes_data\s*$", volumes_section, re.M)
-    # Both Hermes containers still mount the named volume at /opt/data.
-    assert compose.count("- hermes_data:/opt/data") == 2
+    # Both Hermes containers mount the named volume read-write at /opt/data;
+    # the worker mounts it read-only to deliver Hermes-generated media.
+    mounts = re.findall(r"^\s*- (hermes_data:/opt/data(?::ro)?)\s*$", compose, re.M)
+    assert mounts == [
+        "hermes_data:/opt/data",
+        "hermes_data:/opt/data",
+        "hermes_data:/opt/data:ro",
+    ]
 
 
 def test_no_windows_script_ever_removes_docker_volumes():

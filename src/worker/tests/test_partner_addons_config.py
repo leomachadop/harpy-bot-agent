@@ -62,6 +62,15 @@ def test_compose_mounts_workspaces_in_hermes_and_worker_and_addons_in_hermes():
     assert "./addons:/addons" not in worker
 
 
+def test_worker_mounts_hermes_data_read_only_for_media():
+    compose = _read(COMPOSE)
+    worker = _compose_section(compose, "worker")
+
+    # Hermes-generated media under /opt/data must be readable by the worker;
+    # /workspaces is already mounted (read-write) above.
+    assert "- hermes_data:/opt/data:ro" in worker
+
+
 def test_docker_proxy_is_internal_only_and_least_privilege():
     compose = _read(COMPOSE)
     proxy = _compose_section(compose, "docker-proxy")
