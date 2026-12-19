@@ -434,7 +434,8 @@ Per SQS message (`MessageProcessor.handle_message`):
      `/v1/chat/completions` queues as regular input and returns the same 409; forking/continuing on
      a fresh session id is the only HTTP recovery path that keeps the chat moving.
 8. `telegram.send_message(chat_id, reply, message_thread_id=...)` — the same topic as the
-   incoming message (the field is omitted when `None`).
+   incoming message (the field is omitted when `None`); `MEDIA:<path_or_url>` lines in the reply
+   are delivered as photo/document messages (see section 5).
 9. `sqs.delete_message(ReceiptHandle)` — delete failures are logged (`delete_failed`) but the
    outcome stays `replied`; SQS may redeliver (at-least-once semantics, documented).
 10. Any exception in steps 4–8 → `_handle_failure`:
@@ -463,10 +464,20 @@ long Hermes turns, so a stale file means the worker is stuck.
   `sendMessage` and to `sendChatAction` only when set (positive integer), so topic replies and
   typing indicators stay inside the topic while private chats, regular groups and the forum
   General topic omit the field.
+- `MEDIA:` directives: lines starting with `MEDIA:` in a reply are parsed by
+  `parse_media_directives` and removed from the text. A short remaining text (<= 1024 UTF-16
+  units) with exactly one photo is sent as `sendPhoto` with the text as `caption`; otherwise the
+  text is sent with `sendMessage` and each media item follows. Local files are uploaded as
+  multipart/form-data (`sendPhoto` for `.png/.jpg/.jpeg/.webp` <= 10 MB, `sendDocument` for
+  larger or other files); `http(s)` URLs use the JSON URL fields or `sendPhoto`/`sendDocument`.
+  Missing or unreadable local files fall back to plain text containing the original `MEDIA:` line.
+  `chat_id` and `message_thread_id` are preserved on every media request. `send_photo` and
+  `send_document` are also public helpers.
 - `split_message`: chunks at most 4096 **UTF-16 code units** (`utf16_length`), never splitting a
   surrogate pair; prefers `\n\n`, then `\n`, then space boundaries, hard-cutting only when needed;
   whitespace-only chunks are dropped; split separators are consumed.
-- Pacing: sleeps `TELEGRAM_SEND_INTERVAL_SECONDS` (default 1.0 s) between consecutive chunks only.
+- Pacing: sleeps `TELEGRAM_SEND_INTERVAL_SECONDS` (default 1.0 s) between consecutive text chunks
+  and between text/media messages.
 - `429`: sleeps `parameters.retry_after` (clamped 0–120 s, default 1 s) and retries up to
   `TELEGRAM_MAX_RETRIES` (default 3); exhausted retries raise `TelegramError(status_code=429)`.
 - Other non-200, `ok: false`, invalid JSON and timeouts raise `TelegramError` whose message only
@@ -923,8 +934,9 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
    volume and must never be touched by seeding.
 8. **Sandbox boundary:** admin's terminal/file tools run inside the Hermes container as the
    unprivileged `hermes` user; host-facing mounts are `./state:/state`, `./workspaces:/workspaces`
-   and admin-only `./addons:/addons`. The worker gets `./state` (best-effort `activity.heartbeat`)
-   and `./workspaces` only. The Hermes container never mounts the host Docker socket; Docker CLI
+   and admin-only `./addons:/addons`. The worker gets `./state` (best-effort `activity.heartbeat`),
+   `./workspaces` and a read-only `hermes_data:/opt/data:ro` (Hermes-generated media); it never
+   mounts `./addons`. The Hermes container never mounts the host Docker socket; Docker CLI
    access goes exclusively through the internal `docker-proxy` (`DOCKER_HOST=tcp://docker-proxy:2375`).
 9. **Line endings:** `.gitattributes` forces LF for text (including the extension-less
    `docker/hermes/50-harpy-profiles` hook) and CRLF for `*.ps1` and `*.cmd`.
@@ -1123,7 +1135,9 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   - `test_telegram.py` — UTF-16 splitting (newlines, spaces, hard cut, emoji), pacing, 429
     `retry_after`, error safety, token never logged, `message_thread_id` on `sendMessage` chunks
     and `sendChatAction` (omitted when `None`, invalid ids rejected before HTTP), `createForumTopic`
-    payload/response validation/name validation and unsafe-error handling.
+    payload/response validation/name validation and unsafe-error handling, `MEDIA:` parsing,
+    multipart `sendPhoto`/`sendDocument` (caption, multiple media, >10 MB document, URL media,
+    thread id) and missing-file text fallback.
   - `test_hermes.py` — request shape, headers, URL prefix, error mapping, safe `error_code`
     extraction, session fork endpoint/error safety, slash-command detection, response extraction.
   - `test_processor.py` — success ordering, typing refresh/stop, retry/poison-pill paths, local
