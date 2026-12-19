@@ -93,6 +93,17 @@ from the repo/bundle folder or use `docker compose` directly.
 Each profile keeps its own sessions and credentials; profiles never see another profile's
 transcript or memory. The internal `default` profile only serves the API listener.
 
+### Restarts during an active turn
+
+If Hermes restarts while it is answering, Hermes pauses that conversation
+(`unknown_execution`). The next Telegram message recovers automatically: the worker continues the
+conversation on a forked session (keeping the transcript, falling back to a fresh session if the
+fork is unavailable), keeps the same long-term memory, and retries your message once — no error
+reply and no manual cleanup. The worker logs `session_auto_recovered`, and the active session id
+override is kept in `state\hermes-sessions.json`. Messages starting with a Hermes slash command
+such as `/reset`, `/discard` or `/new` are forwarded to Hermes without the injected request
+context block.
+
 ### User workspaces and admin add-ons
 
 - **Per-user files (`workspaces/`):** every Telegram sender gets a persistent folder under

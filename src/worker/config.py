@@ -19,6 +19,7 @@ DEFAULT_HERMES_BASE_URL = "http://hermes:8642"
 DEFAULT_HERMES_MODEL_ALIAS = "hermes-agent"
 DEFAULT_HEARTBEAT_PATH = "/tmp/worker-heartbeat"
 DEFAULT_WORKSPACES_ROOT = "/workspaces"
+DEFAULT_SESSION_STATE_PATH = "/state/hermes-sessions.json"
 DEFAULT_ERROR_REPLY_TEXT = (
     "Sorry, I could not process your message right now. "
     "Please try again in a few minutes."
@@ -64,6 +65,7 @@ class Settings:
     heartbeat_max_age_seconds: float = 90.0
     activity_file_path: str = ""
     workspaces_root: str = DEFAULT_WORKSPACES_ROOT
+    session_state_path: str = DEFAULT_SESSION_STATE_PATH
     log_level: str = "INFO"
 
     @classmethod
@@ -126,6 +128,9 @@ class Settings:
             activity_file_path=_optional(source, "ACTIVITY_FILE_PATH", ""),
             workspaces_root=_optional(
                 source, "WORKSPACES_ROOT", DEFAULT_WORKSPACES_ROOT
+            ),
+            session_state_path=_optional(
+                source, "HERMES_SESSION_STATE_PATH", DEFAULT_SESSION_STATE_PATH
             ),
             log_level=_optional(source, "LOG_LEVEL", "INFO").upper(),
         )

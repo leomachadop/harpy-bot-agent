@@ -33,6 +33,7 @@ def settings(tmp_path) -> Settings:
             "WORKER_HEARTBEAT_PATH": str(tmp_path / "worker.heartbeat"),
             "ACTIVITY_FILE_PATH": str(tmp_path / "activity.heartbeat"),
             "WORKSPACES_ROOT": str(tmp_path / "workspaces"),
+            "HERMES_SESSION_STATE_PATH": str(tmp_path / "hermes-sessions.json"),
             "ERROR_REPLY_TEXT": ERROR_REPLY_TEXT,
         }
     )

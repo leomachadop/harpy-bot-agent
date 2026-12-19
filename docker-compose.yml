@@ -229,6 +229,8 @@ services:
       ERROR_REPLY_TEXT: ${ERROR_REPLY_TEXT:-Sorry, I could not process your message right now. Please try again in a few minutes.}
       # Activity marker for a future host idle watchdog (unused today)
       ACTIVITY_FILE_PATH: /state/activity.heartbeat
+      # Active per-chat Hermes session ids after 409 unknown_execution recovery
+      HERMES_SESSION_STATE_PATH: /state/hermes-sessions.json
       WORKSPACES_ROOT: /workspaces
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:

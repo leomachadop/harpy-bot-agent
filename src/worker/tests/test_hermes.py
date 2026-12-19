@@ -5,7 +5,12 @@ import json
 import httpx
 import pytest
 
-from worker.hermes import HermesClient, HermesError, extract_reply_text
+from worker.hermes import (
+    HermesClient,
+    HermesError,
+    extract_reply_text,
+    is_hermes_command,
+)
 
 API_KEY = "admin-key-0123456789abcdef"
 
@@ -121,6 +126,112 @@ def test_unauthorized_and_conflict_statuses_are_preserved():
         with pytest.raises(HermesError) as excinfo:
             client.chat(text="hi", session_id="s", session_key="k")
         assert excinfo.value.status_code == status
+
+
+def test_409_unknown_execution_exposes_only_safe_error_code():
+    client, _ = _make_client(
+        lambda _r: httpx.Response(
+            409,
+            json={
+                "error": {
+                    "message": "sensitive body text " + API_KEY,
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": "unknown_execution",
+                }
+            },
+        )
+    )
+
+    with pytest.raises(HermesError) as excinfo:
+        client.chat(text="hi", session_id="s", session_key="k")
+
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.error_code == "unknown_execution"
+    assert "409" in str(excinfo.value)
+    assert API_KEY not in str(excinfo.value)
+    assert "sensitive body" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(409, text="not json"),
+        httpx.Response(409, json={}),
+        httpx.Response(409, json={"error": "not a dict"}),
+        httpx.Response(409, json={"error": {"message": "no code"}}),
+        httpx.Response(409, json={"error": {"code": "bad code with spaces"}}),
+        httpx.Response(409, json={"error": {"code": 123}}),
+        httpx.Response(409, json=[1, 2, 3]),
+    ],
+)
+def test_error_code_is_none_when_missing_or_invalid(response):
+    client, _ = _make_client(lambda _r: response)
+
+    with pytest.raises(HermesError) as excinfo:
+        client.chat(text="hi", session_id="s", session_key="k")
+
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.error_code is None
+
+
+def test_fork_session_posts_to_profile_fork_endpoint():
+    client, recorded = _make_client(
+        lambda _r: httpx.Response(201, json={"object": "hermes.session"})
+    )
+
+    client.fork_session(
+        source_session_id="harpy-admin-123", new_session_id="harpy-admin-123-r1"
+    )
+
+    assert len(recorded) == 1
+    request = recorded[0]
+    assert request.method == "POST"
+    assert (
+        str(request.url)
+        == "http://hermes:8642/p/admin/api/sessions/harpy-admin-123/fork"
+    )
+    assert request.headers["authorization"] == f"Bearer {API_KEY}"
+    assert json.loads(request.content) == {"session_id": "harpy-admin-123-r1"}
+
+
+def test_fork_session_error_is_safe_and_preserves_error_code():
+    responses = [
+        httpx.Response(409, json={"error": {"code": "unknown_execution"}}),
+        httpx.Response(500, text="internal traceback with " + API_KEY),
+    ]
+    client, _ = _make_client(lambda _r: responses.pop(0))
+
+    with pytest.raises(HermesError) as conflict:
+        client.fork_session(source_session_id="s", new_session_id="n")
+    assert conflict.value.status_code == 409
+    assert conflict.value.error_code == "unknown_execution"
+
+    with pytest.raises(HermesError) as failure:
+        client.fork_session(source_session_id="s", new_session_id="n")
+    assert failure.value.status_code == 500
+    assert API_KEY not in str(failure.value)
+    assert "traceback" not in str(failure.value)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("/reset", True),
+        ("/discard", True),
+        ("/new", True),
+        ("/reset now", True),
+        ("  /discard", True),
+        ("/reset@harpy_bot", True),
+        ("hello", False),
+        ("please /reset", False),
+        ("/usr/local/bin/tool", False),
+        ("/", False),
+        ("", False),
+    ],
+)
+def test_is_hermes_command_detection(text, expected):
+    assert is_hermes_command(text) is expected
 
 
 def test_empty_choices_raise_empty_response():

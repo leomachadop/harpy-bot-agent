@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
 
 import pytest
 
+from worker.hermes import HermesError
 from worker.processor import MessageProcessor, ProcessingHeartbeat, TypingIndicator
 from worker.profiles import ProfileRouter
 from worker.tests.conftest import ERROR_REPLY_TEXT, make_payload, make_sqs_message
@@ -88,6 +91,64 @@ class FakeHermesClient:
         if self.error is not None:
             raise self.error
         return self.reply
+
+
+class ScriptedHermesClient:
+    """Hermes fake with scripted chat/fork outcomes for recovery tests."""
+
+    def __init__(self, events, profile: str, *, chat_outcomes, fork_outcomes=None):
+        self.events = events
+        self.profile = profile
+        self.chat_outcomes = list(chat_outcomes)
+        self.fork_outcomes = list(fork_outcomes or [])
+        self.calls: list[tuple[str, str, str]] = []
+        self.fork_calls: list[tuple[str, str]] = []
+
+    def chat(self, *, text: str, session_id: str, session_key: str) -> str:
+        self.calls.append((text, session_id, session_key))
+        self.events.append(("hermes", self.profile, "chat", session_id, session_key))
+        outcome = self.chat_outcomes.pop(0) if self.chat_outcomes else "Hermes reply"
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    def fork_session(self, *, source_session_id: str, new_session_id: str) -> None:
+        self.fork_calls.append((source_session_id, new_session_id))
+        self.events.append(
+            ("hermes", self.profile, "fork", source_session_id, new_session_id)
+        )
+        if self.fork_outcomes:
+            outcome = self.fork_outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+
+
+def _paused_error() -> HermesError:
+    return HermesError(
+        "hermes returned HTTP 409", status_code=409, error_code="unknown_execution"
+    )
+
+
+def _build_scripted(settings, *, chat_outcomes, fork_outcomes=None):
+    events: list[tuple] = []
+    telegram = FakeTelegram(events)
+    sqs = FakeSqs(events)
+    admin = ScriptedHermesClient(
+        events, "admin", chat_outcomes=chat_outcomes, fork_outcomes=fork_outcomes
+    )
+    clients = {
+        name: admin if name == "admin" else FakeHermesClient(events, name)
+        for name in ("admin", "guest", "casa", "partner")
+    }
+    processor = MessageProcessor(settings, sqs, telegram, ProfileRouter(clients))
+    return processor, sqs, telegram, admin, events
+
+
+def _stored_sessions(settings) -> dict:
+    path = Path(settings.session_state_path)
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _build(settings, *, hermes_error=None, on_chat=None, reply="Hermes reply", sqs=None, telegram=None):
@@ -490,3 +551,195 @@ def test_receive_count_falls_back_to_one(settings, receive_count):
 
     assert processor.handle_message(message) == "retry_scheduled"
     assert sqs.deleted == []
+
+
+def test_409_unknown_execution_forks_session_and_retries_once(settings, caplog):
+    processor, sqs, telegram, client, _events = _build_scripted(
+        settings, chat_outcomes=[_paused_error(), "Recovered reply"]
+    )
+    message = make_sqs_message(
+        make_payload(profile="admin", chat_id=CHAT_ID, text=SECRET_TEXT)
+    )
+
+    with caplog.at_level(logging.WARNING, logger="worker.processor"):
+        outcome = processor.handle_message(message)
+
+    assert outcome == "replied"
+    assert telegram.messages == [(CHAT_ID, "Recovered reply")]
+    assert sqs.deleted == ["receipt-handle-1"]
+    base = f"harpy-admin-{CHAT_ID}"
+    assert len(client.calls) == 2
+    first_text, first_session, first_key = client.calls[0]
+    second_text, second_session, second_key = client.calls[1]
+    assert first_text == second_text
+    assert first_text.endswith(SECRET_TEXT)
+    assert first_session == base
+    assert first_key == second_key == base
+    assert re.fullmatch(rf"{re.escape(base)}-r[0-9a-f]{{12}}", second_session)
+    assert client.fork_calls == [(base, second_session)]
+    assert "session_auto_recovered" in caplog.text
+    assert "method=fork" in caplog.text
+    assert SECRET_TEXT not in caplog.text
+    assert str(CHAT_ID) not in caplog.text
+    assert _stored_sessions(settings) == {base: second_session}
+
+    # Later messages stay on the recovered session.
+    client.chat_outcomes.append("Next reply")
+    assert (
+        processor.handle_message(
+            make_sqs_message(
+                make_payload(profile="admin", chat_id=CHAT_ID, text="follow up"),
+                message_id="sqs-msg-2",
+                receipt_handle="receipt-handle-2",
+            )
+        )
+        == "replied"
+    )
+    assert client.calls[2][1] == second_session
+    assert telegram.messages[-1] == (CHAT_ID, "Next reply")
+
+
+def test_409_recovery_falls_back_to_fresh_session_when_fork_fails(settings, caplog):
+    processor, sqs, telegram, client, _events = _build_scripted(
+        settings,
+        chat_outcomes=[_paused_error(), "Recovered reply"],
+        fork_outcomes=[HermesError("hermes returned HTTP 404", status_code=404)],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="worker.processor"):
+        outcome = processor.handle_message(make_sqs_message())
+
+    assert outcome == "replied"
+    assert telegram.messages == [(CHAT_ID, "Recovered reply")]
+    assert sqs.deleted == ["receipt-handle-1"]
+    base = f"harpy-admin-{CHAT_ID}"
+    assert len(client.fork_calls) == 1
+    new_session = client.calls[1][1]
+    assert re.fullmatch(rf"{re.escape(base)}-r[0-9a-f]{{12}}", new_session)
+    assert client.fork_calls[0] == (base, new_session)
+    assert "session_recovery_fork_failed" in caplog.text
+    assert "session_auto_recovered" in caplog.text
+    assert "method=reset" in caplog.text
+    assert _stored_sessions(settings) == {base: new_session}
+
+
+def test_409_recovery_retry_failure_uses_normal_failure_policy(settings, caplog):
+    processor, sqs, telegram, client, _events = _build_scripted(
+        settings,
+        chat_outcomes=[
+            _paused_error(),
+            HermesError("hermes returned HTTP 500", status_code=500),
+        ],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="worker.processor"):
+        outcome = processor.handle_message(make_sqs_message(receive_count=1))
+
+    assert outcome == "retry_scheduled"
+    assert sqs.deleted == []
+    assert sqs.visibility_calls == [
+        ("receipt-handle-1", settings.sqs_retry_delay_seconds)
+    ]
+    assert telegram.messages == []
+    assert "session_recovery_failed" in caplog.text
+    assert "session_auto_recovered" not in caplog.text
+    assert "message_failed" in caplog.text
+    base = f"harpy-admin-{CHAT_ID}"
+    new_session = client.calls[1][1]
+    assert _stored_sessions(settings) == {base: new_session}
+
+    # Next SQS attempt resumes on the recovered session without rotating again.
+    client.chat_outcomes.append("Recovered later")
+    outcome = processor.handle_message(
+        make_sqs_message(receive_count=2, receipt_handle="receipt-handle-2")
+    )
+    assert outcome == "replied"
+    assert client.calls[2][1] == new_session
+    assert client.calls[2][2] == base
+    assert telegram.messages == [(CHAT_ID, "Recovered later")]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        HermesError("hermes returned HTTP 409", status_code=409),
+        HermesError(
+            "hermes returned HTTP 409", status_code=409, error_code="session_active_turn"
+        ),
+        HermesError(
+            "hermes returned HTTP 409", status_code=409, error_code="admission_conflict"
+        ),
+        HermesError(
+            "hermes returned HTTP 500", status_code=500, error_code="unknown_execution"
+        ),
+        HermesError("hermes returned HTTP 503", status_code=503),
+        HermesError("hermes request timed out"),
+    ],
+)
+def test_unrelated_errors_never_trigger_session_recovery(settings, caplog, error):
+    processor, sqs, telegram, client, _events = _build_scripted(
+        settings, chat_outcomes=[error]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="worker.processor"):
+        outcome = processor.handle_message(make_sqs_message(receive_count=1))
+
+    assert outcome == "retry_scheduled"
+    assert len(client.calls) == 1
+    assert client.fork_calls == []
+    assert telegram.messages == []
+    assert sqs.deleted == []
+    assert "session_auto_recovered" not in caplog.text
+    assert _stored_sessions(settings) == {}
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["/reset", "/discard", "/new", "/help", "  /reset now", "/discard@harpy_bot"],
+)
+def test_hermes_control_commands_are_forwarded_without_context_prefix(settings, text):
+    processor, _sqs, _telegram, clients, _events = _build(settings)
+    message = make_sqs_message(
+        make_payload(profile="admin", chat_id=CHAT_ID, text=text)
+    )
+
+    assert processor.handle_message(message) == "replied"
+
+    prompt_text, session_id, session_key = clients["admin"].calls[0]
+    assert prompt_text == text
+    assert "[HarpyBot request context]" not in prompt_text
+    assert session_id == f"harpy-admin-{CHAT_ID}"
+    assert session_key == f"harpy-admin-{CHAT_ID}"
+    assert (Path(settings.workspaces_root) / str(CHAT_ID)).is_dir()
+
+
+@pytest.mark.parametrize("text", ["hello", "please /reset", "/usr/local/bin/tool"])
+def test_regular_messages_keep_the_context_prefix(settings, text):
+    processor, _sqs, _telegram, clients, _events = _build(settings)
+
+    assert (
+        processor.handle_message(make_sqs_message(make_payload(text=text))) == "replied"
+    )
+
+    prompt_text = clients["admin"].calls[0][0]
+    assert prompt_text.startswith("[HarpyBot request context]")
+    assert prompt_text.endswith(text)
+
+
+def test_slash_command_retry_after_409_stays_raw(settings):
+    processor, _sqs, telegram, client, _events = _build_scripted(
+        settings, chat_outcomes=[_paused_error(), "reset done"]
+    )
+
+    assert (
+        processor.handle_message(
+            make_sqs_message(
+                make_payload(profile="admin", chat_id=CHAT_ID, text="/reset")
+            )
+        )
+        == "replied"
+    )
+
+    assert client.calls[0][0] == "/reset"
+    assert client.calls[1][0] == "/reset"
+    assert telegram.messages == [(CHAT_ID, "reset done")]
