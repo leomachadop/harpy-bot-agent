@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,8 @@ from worker.channels import (
     ToolContextRegistry,
     tool_schemas,
 )
-from worker.hermes import HermesError
+from worker.control import ActiveTurnRegistry
+from worker.hermes import HermesError, HermesRunCancelled
 from worker.profiles import ProfileRouter
 from worker.sessions import SessionRegistry
 from worker.topics import TopicConfig, TopicRegistry, unassigned_topic
@@ -102,7 +104,14 @@ def _default_admin_topics() -> list[dict]:
     ]
 
 
-def _build(settings, *, topics=None, profile: str = "admin", clients=None):
+def _build(
+    settings,
+    *,
+    topics=None,
+    profile: str = "admin",
+    clients=None,
+    active_turns=None,
+):
     if topics is not None:
         _write_topics(settings, profile, topics)
     topics_registry = TopicRegistry(settings.workspaces_root)
@@ -120,6 +129,7 @@ def _build(settings, *, topics=None, profile: str = "admin", clients=None):
         sessions=sessions,
         topics=topics_registry,
         tool_contexts=contexts,
+        active_turns=active_turns,
     )
     return tools, topics_registry, sessions, contexts, clients, telegram
 
@@ -638,3 +648,85 @@ def test_channel_tool_logs_never_contain_token_text_or_ids(settings, caplog):
     assert QUESTION not in caplog.text
     assert str(FORUM_CHAT) not in caplog.text
     assert "channel_tool" in caplog.text
+
+
+# --- Out-of-band stop for nested channel turns ---
+
+
+class _ChannelStopHandle:
+    def __init__(self, client):
+        self.client = client
+        self.run_id = "run-nested"
+        self.stop_calls = 0
+
+    def request_stop(self) -> bool:
+        self.stop_calls += 1
+        self.client.stop_event.set()
+        return True
+
+
+class _InFlightChannelClient(FakeHermesClient):
+    def __init__(self, profile: str):
+        super().__init__(profile)
+        self.started = threading.Event()
+        self.stop_event = threading.Event()
+        self.handle = None
+
+    def chat(self, *, text: str, session_id: str, session_key: str, on_run_started=None) -> str:
+        self.calls.append((text, session_id, session_key))
+        self.handle = _ChannelStopHandle(self)
+        if on_run_started is not None:
+            on_run_started(self.handle)
+        self.started.set()
+        if self.stop_event.wait(timeout=3.0):
+            raise HermesRunCancelled("stopped")
+        return f"{self.profile} answer"
+
+
+def test_stop_cancels_nested_channel_turn_with_parent_topic(settings, caplog):
+    caplog.set_level(logging.DEBUG, logger="worker.channels")
+    registry = ActiveTurnRegistry()
+    admin = _InFlightChannelClient("admin")
+    clients = {
+        "admin": admin,
+        "guest": FakeHermesClient("guest"),
+        "casa": FakeHermesClient("casa"),
+        "partner": FakeHermesClient("partner"),
+    }
+    tools, topics_registry, _sessions, contexts, _clients, _telegram = _build(
+        settings,
+        topics=_default_admin_topics(),
+        clients=clients,
+        active_turns=registry,
+    )
+    token = _register(contexts, topics_registry)
+    result: dict[str, object] = {}
+
+    def run():
+        try:
+            tools.call(
+                ASK_CHANNEL,
+                {"canal": "whatsapp", "pergunta": QUESTION, "tool_context_token": token},
+                profile="admin",
+            )
+        except BaseException as exc:  # noqa: BLE001 - captured for assertions
+            result["error"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert admin.started.wait(timeout=2.0)
+    assert registry.active_count() == 1
+
+    stop_result = registry.request_stop(
+        scope="topic", chat_id=FORUM_CHAT, message_thread_id=42
+    )
+    thread.join(timeout=3.0)
+
+    assert not thread.is_alive()
+    assert stop_result.matched == 1
+    assert stop_result.stopping == 1
+    assert admin.handle.stop_calls == 1
+    assert isinstance(result["error"], ChannelToolError)
+    assert result["error"].reason == "channel_call_cancelled"
+    assert registry.active_count() == 0
+    assert "channel_tool_stopped" in caplog.text

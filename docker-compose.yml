@@ -67,6 +67,9 @@ services:
       # Hermes data, per-user workspaces and admin add-ons stay writable while
       # the rest of the filesystem remains protected by Hermes' file safety.
       HERMES_WRITE_SAFE_ROOT: "/opt/data:/workspaces:/addons"
+      # Optional CDP endpoint persisted into the admin profile config by seed.py
+      # (preserves the runtime browser.cdp_url across container rebuilds).
+      HARPY_BROWSER_CDP_URL: ${HARPY_BROWSER_CDP_URL:-}
       FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY:-}
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
     volumes:
@@ -207,6 +210,12 @@ services:
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?set AWS_ACCESS_KEY_ID in .env}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?set AWS_SECRET_ACCESS_KEY in .env}
       SQS_QUEUE_URL: ${SQS_QUEUE_URL:?set SQS_QUEUE_URL in .env}
+      # Out-of-band control queue for /stop and /cancel (empty disables the listener).
+      SQS_CONTROL_QUEUE_URL: ${SQS_CONTROL_QUEUE_URL:-}
+      CONTROL_WAIT_TIME_SECONDS: ${CONTROL_WAIT_TIME_SECONDS:-20}
+      CONTROL_MAX_MESSAGES: ${CONTROL_MAX_MESSAGES:-10}
+      CONTROL_POLL_ERROR_BACKOFF_SECONDS: ${CONTROL_POLL_ERROR_BACKOFF_SECONDS:-5}
+      CONTROL_STOP_MAX_AGE_SECONDS: ${CONTROL_STOP_MAX_AGE_SECONDS:-60}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?set TELEGRAM_BOT_TOKEN in .env}
       HERMES_BASE_URL: http://hermes:8642
       HERMES_ADMIN_API_KEY: ${HERMES_ADMIN_API_KEY:?set HERMES_ADMIN_API_KEY in .env}
@@ -223,6 +232,7 @@ services:
       POLL_ERROR_BACKOFF_SECONDS: ${POLL_ERROR_BACKOFF_SECONDS:-5}
       HERMES_TIMEOUT_SECONDS: ${HERMES_TIMEOUT_SECONDS:-300}
       HERMES_CONNECT_TIMEOUT_SECONDS: ${HERMES_CONNECT_TIMEOUT_SECONDS:-10}
+      HERMES_RUN_POLL_INTERVAL_SECONDS: ${HERMES_RUN_POLL_INTERVAL_SECONDS:-0.25}
       TELEGRAM_API_BASE: ${TELEGRAM_API_BASE:-https://api.telegram.org}
       TELEGRAM_TIMEOUT_SECONDS: ${TELEGRAM_TIMEOUT_SECONDS:-15}
       TELEGRAM_SEND_INTERVAL_SECONDS: ${TELEGRAM_SEND_INTERVAL_SECONDS:-1.0}

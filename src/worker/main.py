@@ -8,6 +8,7 @@ import boto3
 
 from worker.channels import ChannelTools, ToolContextRegistry
 from worker.config import PROFILE_NAMES, ConfigError, Settings
+from worker.control import ActiveTurnRegistry, ControlListener
 from worker.hermes import HermesClient
 from worker.logging_setup import configure_logging
 from worker.mcp_server import ChannelToolsMcpServer
@@ -40,6 +41,7 @@ def build_worker(settings: Settings) -> Worker:
             model_alias=settings.hermes_model_alias,
             timeout_seconds=settings.hermes_timeout_seconds,
             connect_timeout_seconds=settings.hermes_connect_timeout_seconds,
+            poll_interval_seconds=settings.hermes_run_poll_interval_seconds,
         )
         for profile in PROFILE_NAMES
     }
@@ -47,6 +49,7 @@ def build_worker(settings: Settings) -> Worker:
     sessions = SessionRegistry(settings.session_state_path)
     topics = TopicRegistry(settings.workspaces_root)
     tool_contexts = ToolContextRegistry(ttl_seconds=settings.tool_context_ttl_seconds)
+    active_turns = ActiveTurnRegistry()
     channel_tools = ChannelTools(
         settings,
         router=router,
@@ -54,6 +57,7 @@ def build_worker(settings: Settings) -> Worker:
         sessions=sessions,
         topics=topics,
         tool_contexts=tool_contexts,
+        active_turns=active_turns,
     )
     processor = MessageProcessor(
         settings,
@@ -63,6 +67,7 @@ def build_worker(settings: Settings) -> Worker:
         session_registry=sessions,
         topic_registry=topics,
         tool_contexts=tool_contexts,
+        active_turns=active_turns,
     )
     tools_server = None
     if settings.tools_server_port > 0:
@@ -72,6 +77,18 @@ def build_worker(settings: Settings) -> Worker:
             tools=channel_tools,
             profile_tokens=settings.hermes_api_keys,
         )
+    control_listener = None
+    if settings.sqs_control_queue_url:
+        control_listener = ControlListener(
+            sqs=sqs,
+            queue_url=settings.sqs_control_queue_url,
+            telegram=telegram,
+            registry=active_turns,
+            wait_time_seconds=settings.control_wait_time_seconds,
+            max_messages=settings.control_max_messages,
+            backoff_seconds=settings.control_poll_error_backoff_seconds,
+            stop_max_age_seconds=settings.control_stop_max_age_seconds,
+        )
     return Worker(
         settings,
         sqs=sqs,
@@ -79,6 +96,7 @@ def build_worker(settings: Settings) -> Worker:
         router=router,
         processor=processor,
         tools_server=tools_server,
+        control_listener=control_listener,
     )
 
 

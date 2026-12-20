@@ -111,6 +111,12 @@ MODEL_PLACEHOLDER = "__LLM_MODEL__"
 BASE_URL_PLACEHOLDER = "__LLM_BASE_URL__"
 FALLBACK_BLOCK_PLACEHOLDER = "__FALLBACK_BLOCK__"
 MCP_BLOCK_PLACEHOLDER = "__MCP_BLOCK__"
+COMPRESSION_BLOCK_PLACEHOLDER = "__COMPRESSION_BLOCK__"
+BROWSER_BLOCK_PLACEHOLDER = "__BROWSER_BLOCK__"
+DEFAULT_COMPRESSION_THRESHOLD_TOKENS = 120000
+DEFAULT_PROACTIVE_PRUNE_TOKENS = 48000
+BROWSER_CDP_URL_ENV = "HARPY_BROWSER_CDP_URL"
+_BROWSER_CDP_URL_SCHEMES = ("http://", "https://", "ws://", "wss://")
 
 # Values copied verbatim from .env.example are treated as unset so an existing
 # install updated with newly appended template keys keeps working until the
@@ -197,6 +203,7 @@ def validate_env(env: Mapping[str, str]) -> dict[str, Any]:
     }
 
     optional = {key: _optional_value(env, key) for key in OPTIONAL_ENV_KEYS}
+    browser_cdp_url = _browser_cdp_url(env)
     return {
         "api_keys": api_keys,
         "provider": provider,
@@ -205,7 +212,19 @@ def validate_env(env: Mapping[str, str]) -> dict[str, Any]:
         "fallback": fallback,
         "provider_credentials": provider_credentials,
         "optional": {key: value for key, value in optional.items() if value},
+        "browser_cdp_url": browser_cdp_url,
     }
+
+
+def _browser_cdp_url(env: Mapping[str, str]) -> str:
+    raw = _optional_value(env, BROWSER_CDP_URL_ENV)
+    if not raw or _PLACEHOLDER_RE.search(raw):
+        return ""
+    if not raw.startswith(_BROWSER_CDP_URL_SCHEMES):
+        raise SeedError(
+            f"{BROWSER_CDP_URL_ENV} must start with http://, https://, ws:// or wss://"
+        )
+    return raw
 
 
 def _credential_entry(api_key: str, base_url: str) -> dict[str, str] | None:
@@ -264,6 +283,8 @@ def render_config(
     base_url: str,
     fallback: Mapping[str, str] | None = None,
     mcp_block: str = "",
+    compression_block: str | None = None,
+    browser_block: str = "",
 ) -> str:
     """Replace the model placeholders with YAML-safe double-quoted scalars."""
     for placeholder in (
@@ -271,6 +292,7 @@ def render_config(
         MODEL_PLACEHOLDER,
         BASE_URL_PLACEHOLDER,
         FALLBACK_BLOCK_PLACEHOLDER,
+        COMPRESSION_BLOCK_PLACEHOLDER,
     ):
         if placeholder not in template:
             raise SeedError(f"config template is missing the {placeholder} placeholder")
@@ -286,6 +308,13 @@ def render_config(
     )
     if MCP_BLOCK_PLACEHOLDER in rendered:
         rendered = _replace_placeholder_line(rendered, MCP_BLOCK_PLACEHOLDER, mcp_block)
+    if BROWSER_BLOCK_PLACEHOLDER in rendered:
+        rendered = _replace_placeholder_line(rendered, BROWSER_BLOCK_PLACEHOLDER, browser_block)
+    rendered = _replace_placeholder_line(
+        rendered,
+        COMPRESSION_BLOCK_PLACEHOLDER,
+        _render_compression_block() if compression_block is None else compression_block,
+    )
     return rendered
 
 
@@ -324,6 +353,24 @@ def _render_fallback_block(fallback: Mapping[str, str] | None) -> str:
         f"    base_url: {json.dumps(fallback['base_url'])}",
     ]
     return "\n".join(lines) + "\n\n"
+
+
+def _render_compression_block(
+    threshold_tokens: int = DEFAULT_COMPRESSION_THRESHOLD_TOKENS,
+    proactive_prune_tokens: int = DEFAULT_PROACTIVE_PRUNE_TOKENS,
+) -> str:
+    """Render the managed compression defaults for every profile config."""
+    return (
+        "compression:\n"
+        f"  threshold_tokens: {threshold_tokens}\n"
+        f"  proactive_prune_tokens: {proactive_prune_tokens}\n"
+    )
+
+
+def _render_browser_block(browser_cdp_url: str) -> str:
+    if not browser_cdp_url:
+        return ""
+    return f"browser:\n  cdp_url: {json.dumps(browser_cdp_url)}\n\n"
 
 
 def _provider_env_lines(values: Mapping[str, Any]) -> list[str]:
@@ -404,6 +451,7 @@ def seed(
             base_url=values["base_url"],
             fallback=values["fallback"],
             mcp_block=_render_mcp_block(values, profile),
+            browser_block=_render_browser_block(values["browser_cdp_url"]),
         )
         soul_text = (template_dir / "SOUL.md").read_text(encoding="utf-8")
         env_text = (

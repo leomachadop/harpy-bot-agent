@@ -286,3 +286,82 @@ def test_provided_processor_gets_heartbeat_callback(settings, tmp_path):
     assert processor._on_beat is not None
     processor._on_beat()
     assert (tmp_path / "worker.heartbeat").exists()
+
+
+class FakeControlListener:
+    def __init__(self, *, fail_start: bool = False, fail_stop: bool = False):
+        self.fail_start = fail_start
+        self.fail_stop = fail_stop
+        self.started = 0
+        self.stopped = 0
+        self.stop_calls = 0
+
+    def start(self):
+        if self.fail_start:
+            raise RuntimeError("listener start failed")
+        self.started += 1
+
+    def stop(self):
+        self.stop_calls += 1
+        if self.fail_stop:
+            raise RuntimeError("listener stop failed")
+        self.stopped += 1
+
+
+def test_run_starts_and_stops_control_listener(settings):
+    sqs = FakeSqsLoop()
+    listener = FakeControlListener()
+    worker = Worker(
+        settings,
+        sqs=sqs,
+        telegram=FakeTelegram(),
+        router=FakeRouter(),
+        control_listener=listener,
+    )
+    sqs.on_receive = lambda calls: worker.stop() if calls >= 1 else None
+
+    worker.run(install_signal_handlers=False)
+
+    assert listener.started == 1
+    assert listener.stopped == 1
+    assert worker.control_listener is None
+
+
+def test_control_listener_start_failure_is_logged_and_loop_continues(settings, caplog):
+    sqs = FakeSqsLoop()
+    listener = FakeControlListener(fail_start=True)
+    worker = Worker(
+        settings,
+        sqs=sqs,
+        telegram=FakeTelegram(),
+        router=FakeRouter(),
+        control_listener=listener,
+    )
+    sqs.on_receive = lambda calls: worker.stop() if calls >= 1 else None
+
+    with caplog.at_level(logging.WARNING, logger="worker.loop"):
+        worker.run(install_signal_handlers=False)
+
+    assert "control_listener_failed" in caplog.text
+    assert "error_type=RuntimeError" in caplog.text
+    assert listener.stopped == 0
+    assert len(sqs.receive_calls) == 1
+
+
+def test_close_stops_control_listener(settings, caplog):
+    listener = FakeControlListener(fail_stop=True)
+    worker = Worker(
+        settings,
+        sqs=FakeSqsLoop(),
+        telegram=FakeTelegram(),
+        router=FakeRouter(),
+        control_listener=listener,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="worker.loop"):
+        worker.close()
+        worker.close()
+
+    assert listener.stop_calls == 1
+    assert "control_listener_stop_failed" in caplog.text
+    assert worker.control_listener is None

@@ -25,3 +25,6 @@ terminal:
 platform_toolsets:
   api_server: [hermes-api-server]
   cron: [hermes-cli]
+
+__BROWSER_BLOCK__
+__COMPRESSION_BLOCK__
