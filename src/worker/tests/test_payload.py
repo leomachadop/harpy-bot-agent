@@ -177,3 +177,82 @@ def test_rejects_invalid_message_thread_id(value):
 
     assert excinfo.value.reason == "invalid_message_thread_id"
     assert str(excinfo.value) == "invalid_message_thread_id"
+
+
+def test_payload_accepts_image_attachment_with_empty_text():
+    payload = make_payload(
+        text="",
+        attachments=[
+            {
+                "kind": "photo",
+                "file_id": "photo-1",
+                "file_unique_id": "uniq-1",
+                "width": 1280,
+                "height": 960,
+                "file_size": 190000,
+            }
+        ],
+    )
+
+    message = parse_payload(json.dumps(payload))
+
+    assert message.text == ""
+    assert len(message.attachments) == 1
+    attachment = message.attachments[0]
+    assert attachment.kind == "photo"
+    assert attachment.file_id == "photo-1"
+    assert attachment.width == 1280
+    assert attachment.height == 960
+    assert attachment.file_size == 190000
+
+
+def test_payload_parses_document_attachment_metadata():
+    payload = make_payload(
+        text="sem compressão",
+        attachments=[
+            {
+                "kind": "document",
+                "file_id": "doc-1",
+                "file_unique_id": "uniq-2",
+                "file_name": "IMG_0001.JPG",
+                "mime_type": "image/jpeg",
+                "file_size": 1234567,
+            }
+        ],
+    )
+
+    message = parse_payload(json.dumps(payload))
+
+    assert message.text == "sem compressão"
+    attachment = message.attachments[0]
+    assert attachment.kind == "document"
+    assert attachment.file_name == "IMG_0001.JPG"
+    assert attachment.mime_type == "image/jpeg"
+
+
+@pytest.mark.parametrize(
+    "attachments",
+    [
+        "not-a-list",
+        [{"kind": "sticker", "file_id": "f1"}],
+        [{"kind": "photo"}],
+        [{"kind": "photo", "file_id": ""}],
+        [{"kind": "photo", "file_id": "f1", "width": -1}],
+        [{"kind": "photo", "file_id": "f1", "file_size": True}],
+        ["not-a-dict"],
+        [{"kind": "photo", "file_id": f"f{i}"} for i in range(11)],
+    ],
+)
+def test_payload_rejects_invalid_attachments(attachments):
+    payload = make_payload(text="", attachments=attachments)
+
+    with pytest.raises(PayloadError) as excinfo:
+        parse_payload(json.dumps(payload))
+
+    assert excinfo.value.reason == "invalid_attachments"
+
+
+def test_payload_with_attachments_still_rejects_blank_text_when_attachments_missing():
+    with pytest.raises(PayloadError) as excinfo:
+        parse_payload(json.dumps(make_payload(text="  ")))
+    assert excinfo.value.reason == "invalid_text"

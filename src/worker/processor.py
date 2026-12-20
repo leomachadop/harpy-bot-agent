@@ -44,7 +44,7 @@ from typing import Any, Callable
 
 from worker.hermes import is_hermes_command
 from worker.logging_setup import error_status_code
-from worker.payload import IncomingMessage, PayloadError, parse_payload
+from worker.payload import Attachment, IncomingMessage, PayloadError, parse_payload
 from worker.profiles import session_key_for
 from worker.sessions import DEFAULT_SESSION_STATE_PATH, SessionRegistry
 from worker.telegram import TelegramError
@@ -70,9 +70,42 @@ from worker.workspaces import (
 
 logger = logging.getLogger("worker.processor")
 
+_INCOMING_DIRNAME = "incoming"
+_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+_ATTACHMENT_SUFFIX_BY_MIME = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+}
+
 
 def _status_code(exc: BaseException) -> Any:
     return error_status_code(exc)
+
+
+def _attachment_suffix(attachment: Attachment, file_path: Any) -> str:
+    """Pick a safe file suffix for a downloaded attachment (bytes stay unchanged)."""
+    for candidate in (file_path, attachment.file_name):
+        if isinstance(candidate, str) and candidate:
+            suffix = Path(candidate).suffix.lower()
+            if suffix and len(suffix) <= 10 and suffix[1:].isalnum():
+                return suffix
+    return _ATTACHMENT_SUFFIX_BY_MIME.get((attachment.mime_type or "").lower(), ".bin")
+
+
+def format_attachments_context(saved: list[dict[str, Any]]) -> list[str]:
+    """Render saved attachments as context-block lines (local paths included)."""
+    lines: list[str] = []
+    for item in saved:
+        parts = [f"path={item['path']}", f"kind={item['kind']}"]
+        for key in ("mime_type", "width", "height", "bytes", "original_name"):
+            if key in item:
+                parts.append(f"{key}={item[key]}")
+        lines.append("attachment: " + " | ".join(parts))
+    return lines
 
 
 class TypingIndicator:
@@ -280,6 +313,11 @@ class MessageProcessor:
                 # any build that dispatches them recognizes the leading slash.
                 prompt_text = incoming.text
             else:
+                attachment_lines: list[str] = []
+                if incoming.attachments:
+                    attachment_lines = format_attachments_context(
+                        self._save_attachments(incoming, workspace)
+                    )
                 extra_lines: list[str] = []
                 if (
                     self._tool_contexts is not None
@@ -298,9 +336,13 @@ class MessageProcessor:
                         f"tool_context_token: {tool_context_token}",
                     ]
                 context_block = build_context_with_topic(
-                    format_workspace_context(workspace), topic, extra_lines=extra_lines
+                    format_workspace_context(workspace),
+                    topic,
+                    extra_lines=extra_lines + attachment_lines,
                 )
-                prompt_text = build_prompt_with_context(incoming.text, context_block)
+                prompt_text = build_prompt_with_context(
+                    self._prompt_text_for(incoming), context_block
+                )
             try:
                 with ProcessingHeartbeat(
                     self.sqs,
@@ -347,6 +389,79 @@ class MessageProcessor:
         self._failures.pop(sqs_message_id, None)
         logger.info("message_processed profile=%s", profile)
         return "replied"
+
+    def _save_attachments(
+        self, incoming: IncomingMessage, workspace: Any
+    ) -> list[dict[str, Any]]:
+        """Download each attachment untouched into ``<workspace>/incoming/``."""
+        if not incoming.attachments:
+            return []
+        directory = workspace.workspace_dir / _INCOMING_DIRNAME
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            logger.warning("attachment_dir_failed error_type=%s", type(exc).__name__)
+            return []
+        saved: list[dict[str, Any]] = []
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        for index, attachment in enumerate(incoming.attachments, start=1):
+            temp_path: Path | None = None
+            try:
+                file_info = self.telegram.get_file(attachment.file_id)
+                file_path = file_info.get("file_path")
+                if not isinstance(file_path, str) or not file_path:
+                    raise TelegramError("telegram returned no file path")
+                declared_size = file_info.get("file_size")
+                if declared_size is None:
+                    declared_size = attachment.file_size
+                if (
+                    isinstance(declared_size, int)
+                    and not isinstance(declared_size, bool)
+                    and declared_size > _MAX_ATTACHMENT_BYTES
+                ):
+                    raise TelegramError("telegram file exceeds size limit")
+                suffix = _attachment_suffix(attachment, file_path)
+                destination = directory / f"{stamp}_{incoming.message_id}_{index}{suffix}"
+                temp_path = destination.with_name(destination.name + ".part")
+                size = self.telegram.download_file(file_path, temp_path)
+                temp_path.replace(destination)
+                temp_path = None
+                record: dict[str, Any] = {
+                    "path": str(destination),
+                    "kind": attachment.kind,
+                    "bytes": size,
+                }
+                if attachment.mime_type:
+                    record["mime_type"] = attachment.mime_type
+                if attachment.width:
+                    record["width"] = attachment.width
+                if attachment.height:
+                    record["height"] = attachment.height
+                if attachment.file_name:
+                    record["original_name"] = attachment.file_name
+                saved.append(record)
+            except Exception as exc:  # noqa: BLE001 - a failed attachment never blocks the reply
+                if temp_path is not None:
+                    try:
+                        temp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                logger.warning(
+                    "attachment_failed message_id=%s index=%d error_type=%s",
+                    incoming.message_id,
+                    index,
+                    type(exc).__name__,
+                )
+        return saved
+
+    @staticmethod
+    def _prompt_text_for(incoming: IncomingMessage) -> str:
+        if incoming.text.strip():
+            return incoming.text
+        count = len(incoming.attachments)
+        if count == 1:
+            return "[attachment received without caption]"
+        return f"[{count} attachments received without caption]"
 
     # --- /newtopic control command (admin only) ---
 

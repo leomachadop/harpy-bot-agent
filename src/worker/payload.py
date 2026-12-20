@@ -15,6 +15,8 @@ from worker.workspaces import WorkspaceError, validate_telegram_user_id
 PAYLOAD_VERSION = 1
 PROFILES: tuple[str, ...] = ("admin", "guest", "casa", "partner")
 CHAT_TYPES: tuple[str, ...] = ("private", "group", "supergroup")
+ATTACHMENT_KINDS: tuple[str, ...] = ("photo", "document")
+MAX_ATTACHMENTS = 10
 
 
 class PayloadError(Exception):
@@ -23,6 +25,20 @@ class PayloadError(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+@dataclass(frozen=True)
+class Attachment:
+    """Image attachment metadata forwarded by the webhook producer."""
+
+    kind: str
+    file_id: str
+    file_unique_id: str | None = None
+    width: int | None = None
+    height: int | None = None
+    file_name: str | None = None
+    mime_type: str | None = None
+    file_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -38,6 +54,7 @@ class IncomingMessage:
     raw_update: dict[str, Any]
     telegram_user_id: str = ""
     message_thread_id: int | None = None
+    attachments: tuple[Attachment, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.telegram_user_id:
@@ -85,8 +102,15 @@ def parse_payload(body: str | bytes | None) -> IncomingMessage:
     except WorkspaceError:
         raise PayloadError("invalid_telegram_user_id") from None
 
-    text = data.get("text")
-    if not isinstance(text, str) or not text.strip():
+    raw_text = data.get("text")
+    if raw_text is None:
+        text = ""
+    elif isinstance(raw_text, str):
+        text = raw_text
+    else:
+        raise PayloadError("invalid_text")
+    attachments = _parse_attachments(data.get("attachments"))
+    if not text.strip() and not attachments:
         raise PayloadError("invalid_text")
 
     raw_update = data.get("raw_update")
@@ -103,6 +127,7 @@ def parse_payload(body: str | bytes | None) -> IncomingMessage:
         raw_update=raw_update,
         telegram_user_id=telegram_user_id,
         message_thread_id=message_thread_id,
+        attachments=attachments,
     )
 
 
@@ -118,4 +143,54 @@ def _parse_optional_thread_id(value: Any) -> int | None:
         return None
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise PayloadError("invalid_message_thread_id")
+    return value
+
+
+def _parse_attachments(raw: Any) -> tuple[Attachment, ...]:
+    """Validate the optional ``attachments`` list (images from Telegram)."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or len(raw) > MAX_ATTACHMENTS:
+        raise PayloadError("invalid_attachments")
+    parsed: list[Attachment] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise PayloadError("invalid_attachments")
+        kind = item.get("kind")
+        file_id = item.get("file_id")
+        if (
+            not isinstance(kind, str)
+            or kind not in ATTACHMENT_KINDS
+            or not isinstance(file_id, str)
+            or not file_id
+        ):
+            raise PayloadError("invalid_attachments")
+        parsed.append(
+            Attachment(
+                kind=kind,
+                file_id=file_id,
+                file_unique_id=_optional_text(item.get("file_unique_id")),
+                width=_optional_positive_int(item.get("width")),
+                height=_optional_positive_int(item.get("height")),
+                file_name=_optional_text(item.get("file_name")),
+                mime_type=_optional_text(item.get("mime_type")),
+                file_size=_optional_positive_int(item.get("file_size")),
+            )
+        )
+    return tuple(parsed)
+
+
+def _optional_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise PayloadError("invalid_attachments")
+    return value
+
+
+def _optional_positive_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise PayloadError("invalid_attachments")
     return value
