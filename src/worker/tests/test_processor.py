@@ -32,6 +32,9 @@ class FakeTelegram:
         self.created_topics: list[tuple[int, str]] = []
         self.created_topic_id = 42
         self.create_topic_error: BaseException | None = None
+        self.files: dict[str, tuple[str, bytes]] = {}
+        self.file_downloads: list[str] = []
+        self.fail_file_ids: set[str] = set()
         self._lock = threading.Lock()
 
     def count_typing(self) -> int:
@@ -65,6 +68,22 @@ class FakeTelegram:
             self.message_threads.append(message_thread_id)
             self.events.append(("telegram", "sendMessage", chat_id, text))
         return 1
+
+    def get_file(self, file_id: str) -> dict:
+        if file_id in self.fail_file_ids or file_id not in self.files:
+            raise RuntimeError("telegram file unavailable")
+        file_path, content = self.files[file_id]
+        return {"file_path": file_path, "file_size": len(content)}
+
+    def download_file(self, file_path: str, destination: Path) -> int:
+        content = next(
+            (c for p, c in self.files.values() if p == file_path), None
+        )
+        if content is None:
+            raise RuntimeError("telegram file unavailable")
+        destination.write_bytes(content)
+        self.file_downloads.append(file_path)
+        return len(content)
 
 
 class FakeSqs:
@@ -1371,3 +1390,103 @@ def test_newtopic_registration_failure_reports_created_thread_and_deletes(
     assert "OSError" in reply
     assert sqs.deleted == ["rh-topic-cmd"]
     assert all(client.calls == [] for client in clients.values())
+
+
+def test_photo_attachment_is_saved_untouched_and_path_injected(settings):
+    processor, _sqs, telegram, clients, _events = _build(settings)
+    content = b"\xff\xd8\xff\xe0raw-jpeg-bytes"
+    telegram.files["file-1"] = ("photos/file_42.jpg", content)
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            from_id=424242,
+            chat_id=424242,
+            message_id=778,
+            text="legenda da foto",
+            attachments=[
+                {
+                    "kind": "photo",
+                    "file_id": "file-1",
+                    "file_unique_id": "u1",
+                    "width": 1280,
+                    "height": 960,
+                    "file_size": len(content),
+                }
+            ],
+        )
+    )
+
+    assert processor.handle_message(message) == "replied"
+
+    incoming = Path(settings.workspaces_root) / "424242" / "incoming"
+    saved = sorted(incoming.iterdir())
+    assert len(saved) == 1
+    assert saved[0].suffix == ".jpg"
+    assert saved[0].read_bytes() == content
+    assert not list(incoming.glob("*.part"))
+    prompt_text = clients["admin"].calls[0][0]
+    assert f"path={saved[0]}" in prompt_text
+    assert "kind=photo" in prompt_text
+    assert "width=1280" in prompt_text
+    assert "height=960" in prompt_text
+    assert prompt_text.endswith("legenda da foto")
+    assert telegram.file_downloads == ["photos/file_42.jpg"]
+
+
+def test_image_document_without_caption_uses_placeholder_and_metadata(settings):
+    processor, _sqs, telegram, clients, _events = _build(settings)
+    content = b"\x89PNG\r\n\x1a\nraw-png"
+    telegram.files["doc-1"] = ("documents/file_7.png", content)
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            from_id=424242,
+            chat_id=424242,
+            message_id=779,
+            text="",
+            attachments=[
+                {
+                    "kind": "document",
+                    "file_id": "doc-1",
+                    "file_name": "original.png",
+                    "mime_type": "image/png",
+                    "file_size": len(content),
+                }
+            ],
+        )
+    )
+
+    assert processor.handle_message(message) == "replied"
+
+    incoming = Path(settings.workspaces_root) / "424242" / "incoming"
+    saved = sorted(incoming.iterdir())
+    assert len(saved) == 1
+    assert saved[0].suffix == ".png"
+    assert saved[0].read_bytes() == content
+    prompt_text = clients["admin"].calls[0][0]
+    assert "[attachment received without caption]" in prompt_text
+    assert "mime_type=image/png" in prompt_text
+    assert "original_name=original.png" in prompt_text
+
+
+def test_attachment_download_failure_does_not_block_reply(settings, caplog):
+    processor, _sqs, telegram, clients, _events = _build(settings)
+    telegram.fail_file_ids.add("missing")
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            from_id=424242,
+            chat_id=424242,
+            message_id=780,
+            text="ainda responde",
+            attachments=[{"kind": "photo", "file_id": "missing"}],
+        )
+    )
+
+    with caplog.at_level("WARNING"):
+        assert processor.handle_message(message) == "replied"
+
+    assert telegram.messages == [(424242, "Hermes reply")]
+    prompt_text = clients["admin"].calls[0][0]
+    assert "path=" not in prompt_text
+    assert "attachment_failed" in caplog.text

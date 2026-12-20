@@ -804,3 +804,93 @@ def test_oversized_inline_base64_image_is_sent_as_document(monkeypatch):
     fields, files = _parse_multipart(recorded[1])
     assert fields == {"chat_id": "-100999", "message_thread_id": "42"}
     assert files["document"] == ("image.png", "image/png", raw)
+
+
+def test_media_doc_directive_sends_local_file_as_document(tmp_path):
+    photo = tmp_path / "original.jpg"
+    photo.write_bytes(b"\xff\xd8jpeg-bytes")
+    client, recorded = _make_client(_ok, send_interval_seconds=0)
+
+    sent = client.send_message(-100999, f"segue original\nMEDIA_DOC:{photo}")
+
+    assert sent == 2
+    assert len(recorded) == 2
+    assert str(recorded[0].url).endswith("/sendMessage")
+    assert str(recorded[1].url).endswith("/sendDocument")
+    _fields, files = _parse_multipart(recorded[1])
+    assert files["document"] == ("original.jpg", "image/jpeg", b"\xff\xd8jpeg-bytes")
+
+
+def test_media_doc_directive_with_remote_url_uses_json_document():
+    client, recorded = _make_client(_ok, send_interval_seconds=0)
+
+    sent = client.send_message(7, "MEDIA_DOC:https://example.com/original.jpg")
+
+    assert sent == 1
+    assert recorded[0].url.path.endswith("/sendDocument")
+    assert json.loads(recorded[0].content) == {
+        "chat_id": 7,
+        "document": "https://example.com/original.jpg",
+    }
+
+
+def test_parse_media_directives_accepts_media_doc_lines():
+    text, media = parse_media_directives("oi\nMEDIA_DOC:/workspaces/x/original.jpg")
+
+    assert text == "oi"
+    assert media == ["/workspaces/x/original.jpg"]
+
+
+def test_get_file_returns_metadata():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/bot{BOT_TOKEN}/getFile"
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "result": {
+                    "file_id": "f1",
+                    "file_path": "photos/file_1.jpg",
+                    "file_size": 3,
+                },
+            },
+        )
+
+    client, recorded = _make_client(handler)
+
+    info = client.get_file("f1")
+
+    assert info["file_path"] == "photos/file_1.jpg"
+    assert json.loads(recorded[0].content) == {"file_id": "f1"}
+    assert str(recorded[0].url) == f"https://telegram.test/bot{BOT_TOKEN}/getFile"
+
+
+def test_download_file_writes_raw_bytes(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/file/bot{BOT_TOKEN}/photos/file_1.jpg"
+        return httpx.Response(200, content=b"abc123")
+
+    client, _recorded = _make_client(handler)
+    destination = tmp_path / "out.jpg"
+
+    size = client.download_file("photos/file_1.jpg", destination)
+
+    assert size == 6
+    assert destination.read_bytes() == b"abc123"
+
+
+def test_download_file_rejects_files_over_limit(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"x" * 32)
+
+    client, _recorded = _make_client(handler)
+
+    with pytest.raises(TelegramError):
+        client.download_file("photos/file_1.jpg", tmp_path / "out.jpg", max_bytes=16)
+
+
+def test_download_file_rejects_path_traversal(tmp_path):
+    client, _recorded = _make_client(_ok)
+
+    with pytest.raises(TelegramError):
+        client.download_file("../secret", tmp_path / "out.jpg")

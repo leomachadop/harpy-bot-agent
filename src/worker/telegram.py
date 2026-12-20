@@ -1,13 +1,17 @@
 """Minimal Telegram Bot API client (chat actions, text, photos and documents).
 
-Hermes replies may contain ``MEDIA:<path_or_url>`` directive lines and inline
-``![alt](data:image/<subtype>;base64,<payload>)`` images (or ``MEDIA:`` lines
-whose target is a ``data:image/...;base64,...`` URI). Those directives are
-removed from the reply text and each media item is delivered with ``sendPhoto``
-/ ``sendDocument`` (multipart/form-data for local files and decoded base64
+Hermes replies may contain ``MEDIA:<path_or_url>`` directive lines (and
+``MEDIA_DOC:<path_or_url>`` to force delivery as a document without Telegram
+recompression) and inline ``![alt](data:image/<subtype>;base64,<payload>)``
+images (or ``MEDIA:`` lines whose target is a ``data:image/...;base64,...``
+URI). Those directives are removed from the reply text and each media item is
+delivered with ``sendPhoto``/ ``sendDocument`` (multipart/form-data for local files and decoded base64
 images, JSON URL fields for remote media). Local files that do not exist or
 are unreadable fall back to plain text so the reply is never lost. Invalid
 base64 images are replaced by a short notice so the blob never leaks as text.
+
+The client also downloads inbound attachments (``getFile`` + file download)
+for the worker to persist untouched in the sender workspace.
 
 Privacy: the bot token is part of every request URL, so it is never included
 in exception messages, logs or return values. HTTP client logs are silenced
@@ -35,10 +39,12 @@ logger = logging.getLogger("worker.telegram")
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 TELEGRAM_MAX_CAPTION_LENGTH = 1024
 TELEGRAM_MAX_PHOTO_BYTES = 10 * 1024 * 1024
+TELEGRAM_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 TELEGRAM_MAX_TOPIC_NAME_LENGTH = 128
 DEFAULT_API_BASE = "https://api.telegram.org"
 
 _MEDIA_LINE_PREFIX = "MEDIA:"
+_MEDIA_DOC_LINE_PREFIX = "MEDIA_DOC:"
 _PHOTO_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _PHOTO_MIME_TYPES = {
     ".png": "image/png",
@@ -132,15 +138,16 @@ def split_message(text: str, limit: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> list[s
     return chunks
 
 
-def _parse_media_lines(reply: str) -> tuple[list[tuple[bool, str]], bool]:
-    """Split ``reply`` into ``(is_media, value)`` tokens.
+def _parse_media_lines(reply: str) -> tuple[list[tuple[bool, str, bool]], bool]:
+    """Split ``reply`` into ``(is_media, value, as_document)`` tokens.
 
-    ``MEDIA:`` directive lines and inline Markdown data images
+    ``MEDIA:`` / ``MEDIA_DOC:`` directive lines and inline Markdown data images
     (``![alt](data:image/...;base64,...)``) become media tokens; the remaining
     text lines are returned unchanged. For media tokens the value is the
-    trimmed target after ``MEDIA:`` or the data URI of the inline image. The
-    second item reports whether any media was found so callers can leave plain
-    replies untouched.
+    trimmed target after the directive (or the data URI of the inline image).
+    ``as_document`` is True only for ``MEDIA_DOC:`` lines. The second item
+    reports whether any media was found so callers can leave plain replies
+    untouched.
     """
     inline_uris: list[str] = []
 
@@ -149,44 +156,50 @@ def _parse_media_lines(reply: str) -> tuple[list[tuple[bool, str]], bool]:
         return f"{_INLINE_SENTINEL_PREFIX}{len(inline_uris) - 1}\x00"
 
     marked = _INLINE_DATA_IMAGE_RE.sub(_mark_inline, reply)
-    tokens: list[tuple[bool, str]] = []
+    tokens: list[tuple[bool, str, bool]] = []
     has_media_line = False
     for line in marked.splitlines():
         stripped = line.lstrip()
+        if stripped.startswith(_MEDIA_DOC_LINE_PREFIX):
+            has_media_line = True
+            value = stripped[len(_MEDIA_DOC_LINE_PREFIX):].strip()
+            tokens.append((True, value, True))
+            continue
         if stripped.startswith(_MEDIA_LINE_PREFIX):
             has_media_line = True
-            tokens.append((True, stripped[len(_MEDIA_LINE_PREFIX):].strip()))
+            value = stripped[len(_MEDIA_LINE_PREFIX):].strip()
+            tokens.append((True, value, False))
             continue
         if not inline_uris:
-            tokens.append((False, line))
+            tokens.append((False, line, False))
             continue
         sentinel_matches = list(_INLINE_SENTINEL_RE.finditer(line))
         if not sentinel_matches:
-            tokens.append((False, line))
+            tokens.append((False, line, False))
             continue
         has_media_line = True
         for sentinel_match in sentinel_matches:
-            tokens.append((True, inline_uris[int(sentinel_match.group(1))]))
+            tokens.append((True, inline_uris[int(sentinel_match.group(1))], False))
         line_text = _INLINE_SENTINEL_RE.sub("", line)
         line_text = re.sub(r"[ \t]{2,}", " ", line_text).strip()
         if line_text:
-            tokens.append((False, line_text))
+            tokens.append((False, line_text, False))
     return tokens, has_media_line
 
 
 def parse_media_directives(reply: str) -> tuple[str, list[str]]:
     """Return ``(text, media)`` extracted from a reply.
 
-    Extracts ``MEDIA:<path_or_url>`` lines and inline Markdown base64 images
-    (``![alt](data:image/...;base64,...)``, also accepted after ``MEDIA:``).
-    Media is removed from the text; all other lines keep their order. A reply
-    without any media is returned unchanged.
+    Extracts ``MEDIA:<path_or_url>`` / ``MEDIA_DOC:<path_or_url>`` lines and
+    inline Markdown base64 images (``![alt](data:image/...;base64,...)``, also
+    accepted after ``MEDIA:``). Media is removed from the text; all other
+    lines keep their order. A reply without any media is returned unchanged.
     """
     tokens, has_media = _parse_media_lines(reply)
     if not has_media:
         return reply, []
-    media = [value for is_media, value in tokens if is_media and value]
-    text = "\n".join(value for is_media, value in tokens if not is_media).strip()
+    media = [value for is_media, value, _ in tokens if is_media and value]
+    text = "\n".join(value for is_media, value, _ in tokens if not is_media).strip()
     return text, media
 
 
@@ -247,7 +260,7 @@ def _decode_data_uri(target: str) -> tuple[bytes, str] | None:
     return data, suffix
 
 
-def _resolve_media(target: str) -> _MediaItem | None:
+def _resolve_media(target: str, *, as_document: bool = False) -> _MediaItem | None:
     """Resolve ``target`` or return ``None`` when it cannot be delivered."""
     if _is_data_uri(target):
         decoded = _decode_data_uri(target)
@@ -258,14 +271,14 @@ def _resolve_media(target: str) -> _MediaItem | None:
         return _MediaItem(
             target=filename,
             path=None,
-            as_photo=len(data) <= TELEGRAM_MAX_PHOTO_BYTES,
+            as_photo=len(data) <= TELEGRAM_MAX_PHOTO_BYTES and not as_document,
             data=data,
             filename=filename,
             mime_type=_PHOTO_MIME_TYPES[suffix],
         )
 
     if _is_remote_url(target):
-        is_image = _url_extension(target) in _PHOTO_EXTENSIONS
+        is_image = _url_extension(target) in _PHOTO_EXTENSIONS and not as_document
         return _MediaItem(target=target, path=None, as_photo=is_image)
 
     path = Path(target)
@@ -276,7 +289,11 @@ def _resolve_media(target: str) -> _MediaItem | None:
     except OSError:
         return None
     suffix = path.suffix.lower()
-    as_photo = suffix in _PHOTO_EXTENSIONS and size <= TELEGRAM_MAX_PHOTO_BYTES
+    as_photo = (
+        suffix in _PHOTO_EXTENSIONS
+        and size <= TELEGRAM_MAX_PHOTO_BYTES
+        and not as_document
+    )
     return _MediaItem(target=target, path=path, as_photo=as_photo)
 
 
@@ -394,6 +411,61 @@ class TelegramClient:
 
         raise TelegramError("telegram api rate limited", status_code=429)
 
+    def get_file(self, file_id: str) -> dict[str, Any]:
+        """Call ``getFile`` and return the Telegram file metadata."""
+        if not isinstance(file_id, str) or not file_id.strip():
+            raise TelegramError("invalid file_id")
+        data = self._post("getFile", {"file_id": file_id})
+        result = data.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("file_path"), str):
+            raise TelegramError("telegram returned no file path")
+        return result
+
+    def download_file(
+        self,
+        file_path: str,
+        destination: Path,
+        *,
+        max_bytes: int = TELEGRAM_MAX_DOWNLOAD_BYTES,
+    ) -> int:
+        """Download a ``getFile`` path to ``destination`` and return its size.
+
+        The Telegram bot token is part of the download URL, so it is never
+        included in error messages. Raises :class:`TelegramError` when the
+        file cannot be fetched or exceeds ``max_bytes``.
+        """
+        if not isinstance(file_path, str) or not file_path or ".." in Path(file_path).parts:
+            raise TelegramError("invalid telegram file path")
+        url = f"{self._api_base}/file/bot{self._token}/{file_path.lstrip('/')}"
+        for attempt in range(self._max_retries + 1):
+            try:
+                with self._client.stream("GET", url) as response:
+                    if response.status_code == 429 and attempt < self._max_retries:
+                        response.read()
+                        self._sleep(_retry_after_seconds(response))
+                        continue
+                    if response.status_code != 200:
+                        response.read()
+                        raise TelegramError(
+                            f"telegram file download returned HTTP {response.status_code}",
+                            status_code=response.status_code,
+                        )
+                    total = 0
+                    with destination.open("wb") as handle:
+                        for chunk in response.iter_bytes():
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise TelegramError("telegram file exceeds size limit")
+                            handle.write(chunk)
+                    return total
+            except httpx.TimeoutException:
+                raise TelegramError("telegram request timed out") from None
+            except httpx.HTTPError as exc:
+                raise TelegramError(f"telegram request failed: {type(exc).__name__}") from None
+        raise TelegramError("telegram api rate limited", status_code=429)
+
     def send_chat_action(
         self,
         chat_id: int,
@@ -434,13 +506,13 @@ class TelegramClient:
 
         kept_lines: list[str] = []
         media: list[_MediaItem] = []
-        for is_media, value in tokens:
+        for is_media, value, as_document in tokens:
             if not is_media:
                 kept_lines.append(value)
                 continue
             if not value:
                 continue
-            item = _resolve_media(value)
+            item = _resolve_media(value, as_document=as_document)
             if item is None:
                 if _is_data_uri(value):
                     # Never echo the base64 blob back as chat text.
