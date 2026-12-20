@@ -91,7 +91,11 @@ from the repo/bundle folder or use `docker compose` directly.
 | `casa` | group / supergroup chats not mapped to another profile | Same safe tools as `guest`, with one shared household memory |
 
 Each profile keeps its own sessions and credentials; profiles never see another profile's
-transcript or memory. The internal `default` profile only serves the API listener.
+transcript or memory. The internal `default` profile only serves the API listener. Every profile
+is seeded with `compression.threshold_tokens: 120000` and `compression.proactive_prune_tokens:
+48000`; the admin profile keeps its `browser.cdp_url` when `HARPY_BROWSER_CDP_URL` is set in `.env`.
+The worker listens to the `harpy-bot-control-queue` (set `SQS_CONTROL_QUEUE_URL` from the
+`harpy-iac` Terraform output) to interrupt running turns out of band.
 
 ### Telegram forum topics
 
@@ -131,6 +135,13 @@ A private forum can be routed to your `admin` profile (with its add-ons and cred
 `harpy-iac` side via the `/harpy-bot/group-profiles` SSM parameter; unmapped supergroups keep the
 `casa` profile. A mapped group only serves senders whose own allowlist profile matches the mapped
 profile.
+
+### Stopping a running task
+
+Send `/stop` or `/cancel` in the same chat/topic to interrupt the task running there; the bot
+acknowledges immediately and confirms “Execution stopped.” once the turn ends (or says nothing is
+running). An admin can send `/stop all` (or `/cancel all`) to stop every active turn. The webhook
+Lambda routes these commands through the out-of-band control queue, never the normal message queue.
 
 ### Restarts during an active turn
 

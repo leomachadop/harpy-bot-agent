@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 
 from worker.channels import ToolContextRegistry
-from worker.hermes import HermesError
+from worker.control import STOPPED_CONFIRMATION_TEXT, ActiveTurnRegistry
+from worker.hermes import HermesError, HermesRunCancelled
 from worker.processor import MessageProcessor, ProcessingHeartbeat, TypingIndicator
 from worker.profiles import ProfileRouter
 from worker.telegram import TelegramError
@@ -1490,3 +1491,259 @@ def test_attachment_download_failure_does_not_block_reply(settings, caplog):
     prompt_text = clients["admin"].calls[0][0]
     assert "path=" not in prompt_text
     assert "attachment_failed" in caplog.text
+
+
+# --- Out-of-band stop (/stop) ---
+
+
+class _StopHandle:
+    def __init__(self, client):
+        self.client = client
+        self.run_id = "run-test"
+        self.stop_calls = 0
+
+    def request_stop(self) -> bool:
+        self.stop_calls += 1
+        self.client.cancelled = True
+        self.client.stop_event.set()
+        return True
+
+
+class _InFlightHermesClient:
+    """Fake Hermes client that blocks until its run handle is stopped."""
+
+    def __init__(self, events, profile):
+        self.events = events
+        self.profile = profile
+        self.calls: list[tuple[str, str, str]] = []
+        self.started = threading.Event()
+        self.stop_event = threading.Event()
+        self.cancelled = False
+        self.handle = None
+
+    def chat(self, *, text, session_id, session_key, on_run_started=None):
+        self.calls.append((text, session_id, session_key))
+        self.events.append(("hermes", self.profile, "chat", session_id, session_key))
+        self.handle = _StopHandle(self)
+        if on_run_started is not None:
+            on_run_started(self.handle)
+        self.started.set()
+        self.stop_event.wait(timeout=3.0)
+        if self.cancelled:
+            raise HermesRunCancelled("stopped")
+        return "Hermes reply"
+
+
+def _build_inflight(settings, *, telegram=None, contexts=None):
+    events: list[tuple] = []
+    telegram = telegram or FakeTelegram(events)
+    sqs = FakeSqs(events)
+    admin = _InFlightHermesClient(events, "admin")
+    clients = {"admin": admin}
+    for name in ("guest", "casa", "partner"):
+        clients[name] = FakeHermesClient(events, name)
+    registry = ActiveTurnRegistry()
+    processor = MessageProcessor(
+        settings,
+        sqs,
+        telegram,
+        ProfileRouter(clients),
+        tool_contexts=contexts,
+        active_turns=registry,
+    )
+    return processor, sqs, telegram, admin, registry, events
+
+
+def test_stop_cancels_in_flight_turn_and_confirms_in_topic(settings, caplog):
+    caplog.set_level(logging.DEBUG)
+    processor, sqs, telegram, admin, registry, _events = _build_inflight(settings)
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            chat_id=CHAT_ID,
+            chat_type="supergroup",
+            from_id=111,
+            message_thread_id=42,
+            text=SECRET_TEXT,
+        ),
+        receipt_handle="rh-stop",
+    )
+    result: dict[str, str] = {}
+
+    def run():
+        result["outcome"] = processor.handle_message(message)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert admin.started.wait(timeout=2.0)
+    assert registry.active_count() == 1
+
+    stop_result = registry.request_stop(
+        scope="topic", chat_id=CHAT_ID, message_thread_id=42
+    )
+    thread.join(timeout=3.0)
+
+    assert not thread.is_alive()
+    assert stop_result.matched == 1
+    assert stop_result.stopping == 1
+    assert admin.handle.stop_calls == 1
+    assert result["outcome"] == "stopped"
+    assert telegram.messages == [(CHAT_ID, STOPPED_CONFIRMATION_TEXT)]
+    assert telegram.message_threads == [42]
+    assert sqs.deleted == ["rh-stop"]
+    assert sqs.visibility_calls == []
+    assert registry.active_count() == 0
+    assert "message_processed profile=admin outcome=stopped" in caplog.text
+    assert SECRET_TEXT not in caplog.text
+
+
+def test_stop_during_preparation_cancels_before_hermes_call(settings):
+    events: list[tuple] = []
+    telegram = FakeTelegram(events)
+    sqs = FakeSqs(events)
+
+    class _NeverCalledClient(FakeHermesClient):
+        def chat(self, **kwargs):
+            raise AssertionError("hermes should not be called")
+
+    clients = {
+        name: _NeverCalledClient(events, name)
+        for name in ("admin", "guest", "casa", "partner")
+    }
+    registry = ActiveTurnRegistry()
+    processor = MessageProcessor(
+        settings, sqs, telegram, ProfileRouter(clients), active_turns=registry
+    )
+
+    def stop_during_attachments(incoming, workspace):
+        registry.request_stop(scope="topic", chat_id=CHAT_ID, message_thread_id=None)
+        return []
+
+    processor._save_attachments = stop_during_attachments
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            chat_id=CHAT_ID,
+            chat_type="private",
+            from_id=111,
+            text="look at this",
+            attachments=[{"kind": "photo", "file_id": "photo-1"}],
+        )
+    )
+
+    outcome = processor.handle_message(message)
+
+    assert outcome == "stopped"
+    assert clients["admin"].calls == []
+    assert telegram.typing_calls == []
+    assert telegram.messages == [(CHAT_ID, STOPPED_CONFIRMATION_TEXT)]
+    assert sqs.deleted == ["receipt-handle-1"]
+    assert registry.active_count() == 0
+
+
+def test_stop_confirmation_failure_still_deletes_message(settings, caplog):
+    caplog.set_level(logging.DEBUG)
+    events: list[tuple] = []
+    telegram = FakeTelegram(events, fail_send_message=1)
+    processor, sqs, telegram, admin, registry, _events = _build_inflight(
+        settings, telegram=telegram
+    )
+    message = make_sqs_message(
+        make_payload(profile="admin", chat_id=CHAT_ID, chat_type="private", text=SECRET_TEXT),
+        receipt_handle="rh-stop-fail",
+    )
+    result: dict[str, str] = {}
+
+    def run():
+        result["outcome"] = processor.handle_message(message)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert admin.started.wait(timeout=2.0)
+    registry.request_stop(scope="topic", chat_id=CHAT_ID, message_thread_id=None)
+    thread.join(timeout=3.0)
+
+    assert result["outcome"] == "stopped"
+    assert sqs.deleted == ["rh-stop-fail"]
+    assert sqs.visibility_calls == []
+    assert "stop_confirmation_failed error_type=RuntimeError" in caplog.text
+    assert registry.active_count() == 0
+
+
+def test_stop_revokes_tool_context_token(settings):
+    _write_topics(
+        settings,
+        "admin",
+        [
+            {
+                "chat_id": -100999,
+                "message_thread_id": 42,
+                "name": "Agenda",
+                "role": "agenda",
+                "tools": ["ask_channel"],
+                "can_notify": True,
+                "owner_user_id": "111",
+            }
+        ],
+    )
+    events: list[tuple] = []
+    telegram = FakeTelegram(events)
+    contexts = ToolContextRegistry()
+    processor, sqs, telegram, admin, registry, _events = _build_inflight(
+        settings, telegram=telegram, contexts=contexts
+    )
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            chat_id=-100999,
+            chat_type="supergroup",
+            from_id=111,
+            message_thread_id=42,
+            text="organize minha agenda",
+        ),
+        receipt_handle="rh-stop-token",
+    )
+    result: dict[str, str] = {}
+
+    def run():
+        result["outcome"] = processor.handle_message(message)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert admin.started.wait(timeout=2.0)
+    assert contexts.active_count() == 1
+
+    registry.request_stop(scope="topic", chat_id=-100999, message_thread_id=42)
+    thread.join(timeout=3.0)
+
+    assert result["outcome"] == "stopped"
+    assert contexts.active_count() == 0
+    assert sqs.deleted == ["rh-stop-token"]
+    assert telegram.messages == [(-100999, STOPPED_CONFIRMATION_TEXT)]
+    assert telegram.message_threads == [42]
+
+
+def test_stop_targeting_other_topic_does_not_cancel_in_flight_turn(settings):
+    processor, _sqs, _telegram, admin, registry, _events = _build_inflight(settings)
+    message = make_sqs_message(
+        make_payload(profile="admin", chat_id=CHAT_ID, chat_type="supergroup", message_thread_id=42),
+        receipt_handle="rh-other-topic",
+    )
+    result: dict[str, str] = {}
+
+    def run():
+        result["outcome"] = processor.handle_message(message)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert admin.started.wait(timeout=2.0)
+
+    no_match = registry.request_stop(
+        scope="topic", chat_id=CHAT_ID, message_thread_id=99
+    )
+    assert no_match.matched == 0
+    admin.stop_event.set()
+    thread.join(timeout=3.0)
+
+    assert result["outcome"] == "replied"
+    assert admin.handle.stop_calls == 0

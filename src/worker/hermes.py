@@ -1,24 +1,34 @@
 """HTTP client for the Hermes Agent OpenAI-compatible API server.
 
 Each profile is served by the multiplexed Hermes gateway under
-``/p/<profile>/v1/chat/completions`` and authenticated with its own
-``API_SERVER_KEY``. Session continuity (``X-Hermes-Session-Id``) makes Hermes
-load and persist the transcript in its own ``state.db``; the worker only sends
-the new user message.
+``/p/<profile>/...`` and authenticated with its own ``API_SERVER_KEY``.
+Turns use the asynchronous runs API (``POST /v1/runs``, ``GET /v1/runs/{id}``)
+so an out-of-band ``/stop`` can interrupt a running turn through
+``POST /v1/runs/{id}/stop`` while the worker keeps polling the run status.
+Session continuity (body ``session_id`` and ``X-Hermes-Session-Key``) makes
+Hermes load and persist the transcript in its own ``state.db``; the worker
+only sends the new user message.
 """
 
 from __future__ import annotations
 
+import logging
 import re
-from typing import Any
+import time
+from typing import Any, Callable
 from urllib.parse import quote
 
 import httpx
 
+logger = logging.getLogger("worker.hermes")
+
 DEFAULT_MODEL_ALIAS = "hermes-agent"
+DEFAULT_RUN_POLL_INTERVAL_SECONDS = 0.25
+DEFAULT_STOP_TIMEOUT_SECONDS = 5.0
 
 _ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _SLASH_COMMAND_RE = re.compile(r"^/[^\s/]+(?:\s|$)")
+_TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 
 
 class HermesError(Exception):
@@ -40,6 +50,30 @@ class HermesError(Exception):
         self.error_code = error_code
 
 
+class HermesRunCancelled(Exception):
+    """The Hermes run was stopped (hard interrupt) before producing a reply."""
+
+
+class HermesRunHandle:
+    """Handle for a Hermes run started on ``/v1/runs``."""
+
+    def __init__(self, client: "HermesClient", run_id: str) -> None:
+        self._client = client
+        self.run_id = run_id
+
+    def request_stop(self) -> bool:
+        try:
+            self._client.stop_run(self.run_id)
+        except HermesError as exc:
+            logger.warning(
+                "hermes_run_stop_failed status_code=%s error_type=%s",
+                exc.status_code,
+                type(exc).__name__,
+            )
+            return False
+        return True
+
+
 class HermesClient:
     """Client bound to one Hermes profile prefix (e.g. ``http://hermes:8642/p/admin``)."""
 
@@ -51,11 +85,16 @@ class HermesClient:
         model_alias: str = DEFAULT_MODEL_ALIAS,
         timeout_seconds: float = 300.0,
         connect_timeout_seconds: float = 10.0,
+        poll_interval_seconds: float = DEFAULT_RUN_POLL_INTERVAL_SECONDS,
+        stop_timeout_seconds: float = DEFAULT_STOP_TIMEOUT_SECONDS,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
-        self._endpoint = f"{self._base_url}/v1/chat/completions"
+        self._runs_url = f"{self._base_url}/v1/runs"
         self._model_alias = model_alias
+        self._timeout_seconds = timeout_seconds
+        self._poll_interval_seconds = max(0.0, poll_interval_seconds)
+        self._stop_timeout_seconds = max(0.001, stop_timeout_seconds)
         self._client = httpx.Client(
             timeout=httpx.Timeout(
                 timeout_seconds, connect=min(connect_timeout_seconds, timeout_seconds)
@@ -77,46 +116,120 @@ class HermesClient:
         session_id: str,
         session_key: str,
         context: str | None = None,
+        on_run_started: Callable[[HermesRunHandle], None] | None = None,
     ) -> str:
-        """Send one user turn and return the assistant's final text reply.
+        """Start one Hermes run, wait for its terminal status and return the reply.
 
         ``context`` is an optional request-context block (for example the
         resolved per-user workspace path) prepended to the user message.
+        ``on_run_started`` receives the run handle immediately after admission
+        so an out-of-band stop can cancel the run while this call polls.
         """
         content = f"{context}\n\n{text}" if context else text
+        run_id = self._start_run(
+            text=content, session_id=session_id, session_key=session_key
+        )
+        handle = HermesRunHandle(self, run_id)
+        if on_run_started is not None:
+            on_run_started(handle)
+        return self._wait_for_run(run_id)
+
+    def stop_run(self, run_id: str) -> None:
+        """Ask Hermes to hard-interrupt a run (idempotent for finished runs)."""
+        encoded = quote(run_id, safe="")
+        endpoint = f"{self._runs_url}/{encoded}/stop"
+        try:
+            response = self._client.post(
+                endpoint,
+                timeout=min(self._stop_timeout_seconds, self._timeout_seconds),
+            )
+        except httpx.TimeoutException:
+            raise HermesError("hermes request timed out") from None
+        except httpx.HTTPError as exc:
+            raise HermesError(f"hermes request failed: {type(exc).__name__}") from None
+        if response.status_code in (200, 202, 404, 409):
+            return
+        raise HermesError(
+            f"hermes returned HTTP {response.status_code}",
+            status_code=response.status_code,
+            error_code=extract_error_code(response),
+        )
+
+    def _start_run(self, *, text: str, session_id: str, session_key: str) -> str:
         payload = {
             "model": self._model_alias,
-            "messages": [{"role": "user", "content": content}],
-            "stream": False,
+            "input": text,
+            "session_id": session_id,
         }
-        headers = {
-            "X-Hermes-Session-Id": session_id,
-            "X-Hermes-Session-Key": session_key,
-        }
+        headers = {"X-Hermes-Session-Key": session_key}
         try:
-            response = self._client.post(self._endpoint, json=payload, headers=headers)
+            response = self._client.post(self._runs_url, json=payload, headers=headers)
         except httpx.TimeoutException:
             raise HermesError("hermes request timed out") from None
         except httpx.HTTPError as exc:
             raise HermesError(f"hermes request failed: {type(exc).__name__}") from None
 
-        if response.status_code != 200:
+        if response.status_code not in (200, 202):
             raise HermesError(
                 f"hermes returned HTTP {response.status_code}",
                 status_code=response.status_code,
                 error_code=extract_error_code(response),
             )
-        try:
-            data = response.json()
-        except ValueError:
+        data = _json_object(response, "hermes returned invalid JSON")
+        run_id = data.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
             raise HermesError(
-                "hermes returned invalid JSON", status_code=response.status_code
-            ) from None
+                "hermes returned an invalid run response",
+                status_code=response.status_code,
+            )
+        return run_id
 
-        reply = extract_reply_text(data)
-        if not reply:
-            raise HermesError("hermes returned an empty response")
-        return reply
+    def _wait_for_run(self, run_id: str) -> str:
+        encoded = quote(run_id, safe="")
+        endpoint = f"{self._runs_url}/{encoded}"
+        deadline = time.monotonic() + self._timeout_seconds
+        while True:
+            try:
+                response = self._client.get(endpoint)
+            except httpx.TimeoutException:
+                raise HermesError("hermes request timed out") from None
+            except httpx.HTTPError as exc:
+                raise HermesError(f"hermes request failed: {type(exc).__name__}") from None
+
+            if response.status_code != 200:
+                raise HermesError(
+                    f"hermes returned HTTP {response.status_code}",
+                    status_code=response.status_code,
+                    error_code=extract_error_code(response),
+                )
+            data = _json_object(response, "hermes returned invalid JSON")
+            status = data.get("status")
+            if not isinstance(status, str):
+                raise HermesError("hermes returned an invalid run response")
+            if status in ("cancelled", "interrupted"):
+                raise HermesRunCancelled("hermes run stopped")
+            if status == "failed":
+                raise HermesError("hermes run failed")
+            if status == "completed":
+                output = data.get("output")
+                if not isinstance(output, str) or not output.strip():
+                    raise HermesError("hermes returned an empty response")
+                return output.strip()
+            if status not in _TERMINAL_RUN_STATUSES and time.monotonic() >= deadline:
+                self._stop_best_effort(run_id)
+                raise HermesError("hermes request timed out")
+            if self._poll_interval_seconds > 0:
+                time.sleep(self._poll_interval_seconds)
+
+    def _stop_best_effort(self, run_id: str) -> None:
+        try:
+            self.stop_run(run_id)
+        except HermesError as exc:
+            logger.warning(
+                "hermes_run_stop_failed status_code=%s error_type=%s",
+                exc.status_code,
+                type(exc).__name__,
+            )
 
     def fork_session(self, *, source_session_id: str, new_session_id: str) -> None:
         """Fork a Hermes session transcript into a fresh session id.
@@ -141,6 +254,16 @@ class HermesClient:
                 status_code=response.status_code,
                 error_code=extract_error_code(response),
             )
+
+
+def _json_object(response: httpx.Response, error_message: str) -> dict[str, Any]:
+    try:
+        data = response.json()
+    except ValueError:
+        raise HermesError(error_message, status_code=response.status_code) from None
+    if not isinstance(data, dict):
+        raise HermesError(error_message, status_code=response.status_code)
+    return data
 
 
 def extract_error_code(response: httpx.Response) -> str | None:

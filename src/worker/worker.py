@@ -29,12 +29,14 @@ class Worker:
         router: Any,
         processor: MessageProcessor | None = None,
         tools_server: Any | None = None,
+        control_listener: Any | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
         self.telegram = telegram
         self.router = router
         self.tools_server = tools_server
+        self.control_listener = control_listener
         self._stop_event = threading.Event()
         self._heartbeat_failed = False
         self.processor = processor or MessageProcessor(
@@ -51,11 +53,30 @@ class Worker:
         self._stop_event.set()
 
     def close(self) -> None:
+        self._stop_control_listener()
         self._stop_tools_server()
         for resource in (self.telegram, self.router):
             close = getattr(resource, "close", None)
             if callable(close):
                 close()
+
+    def _start_control_listener(self) -> None:
+        if self.control_listener is None:
+            return
+        try:
+            self.control_listener.start()
+        except Exception as exc:  # noqa: BLE001 - best effort; the main loop keeps working
+            logger.warning("control_listener_failed error_type=%s", type(exc).__name__)
+            self.control_listener = None
+
+    def _stop_control_listener(self) -> None:
+        listener, self.control_listener = self.control_listener, None
+        if listener is None:
+            return
+        try:
+            listener.stop()
+        except Exception as exc:  # noqa: BLE001 - best effort on shutdown
+            logger.warning("control_listener_stop_failed error_type=%s", type(exc).__name__)
 
     def _start_tools_server(self) -> None:
         if self.tools_server is None:
@@ -112,6 +133,7 @@ class Worker:
                     pass
         self.touch_heartbeat()
         self._start_tools_server()
+        self._start_control_listener()
         logger.info("worker_started region=%s", self.settings.aws_region)
         try:
             while not self._stop_event.is_set():
@@ -129,6 +151,7 @@ class Worker:
                     )
                     self._stop_event.wait(self.settings.poll_error_backoff_seconds)
         finally:
+            self._stop_control_listener()
             self._stop_tools_server()
             logger.info("worker_stopped")
 

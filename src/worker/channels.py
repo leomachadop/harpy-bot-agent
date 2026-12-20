@@ -39,6 +39,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from worker.hermes import HermesRunCancelled
 from worker.logging_setup import error_status_code
 from worker.profiles import PROFILE_NAMES, session_key_for
 from worker.sessions import SessionRegistry
@@ -240,6 +241,7 @@ class ChannelTools:
         sessions: SessionRegistry,
         topics: TopicRegistry,
         tool_contexts: ToolContextRegistry,
+        active_turns: Any | None = None,
     ) -> None:
         self._settings = settings
         self._router = router
@@ -247,6 +249,7 @@ class ChannelTools:
         self._sessions = sessions
         self._topics = topics
         self._contexts = tool_contexts
+        self._active_turns = active_turns
         self._workspaces_root = getattr(settings, "workspaces_root", DEFAULT_WORKSPACES_ROOT)
         self._nested_lock = threading.Lock()
 
@@ -431,29 +434,59 @@ class ChannelTools:
                 ),
             )
             prompt_text = build_prompt_with_context(instruction, context_block)
-            try:
-                return chat_with_recovery(
-                    client=client,
-                    sessions=self._sessions,
+            turn = None
+            if self._active_turns is not None:
+                turn = self._active_turns.register(
                     profile=profile,
-                    chat_id=destination.chat_id,
-                    message_thread_id=destination.message_thread_id,
-                    text=prompt_text,
-                    session_id=session_id,
-                    session_key=session_key,
-                    log=logger,
+                    chat_id=context.chat_id,
+                    message_thread_id=context.message_thread_id,
                 )
-            except Exception as exc:  # noqa: BLE001 - map to a safe tool error
-                logger.warning(
-                    "channel_tool_failed tool=%s stage=hermes error_type=%s status_code=%s",
-                    tool_name,
-                    type(exc).__name__,
-                    error_status_code(exc),
-                )
-                raise ChannelToolError(
-                    "channel_call_failed",
-                    "The destination channel agent could not complete the request right now.",
-                ) from None
+            try:
+                on_run_started = None
+                if turn is not None:
+                    active_turns = self._active_turns
+
+                    def on_run_started(handle: Any, _turn: Any = turn) -> None:
+                        active_turns.attach_run(_turn, handle)
+
+                    if turn.cancel_event.is_set():
+                        raise HermesRunCancelled("channel turn stopped before start")
+                try:
+                    return chat_with_recovery(
+                        client=client,
+                        sessions=self._sessions,
+                        profile=profile,
+                        chat_id=destination.chat_id,
+                        message_thread_id=destination.message_thread_id,
+                        text=prompt_text,
+                        session_id=session_id,
+                        session_key=session_key,
+                        log=logger,
+                        on_run_started=on_run_started,
+                    )
+                except HermesRunCancelled:
+                    logger.info(
+                        "channel_tool_stopped tool=%s profile=%s",
+                        tool_name,
+                        context.profile,
+                    )
+                    raise ChannelToolError(
+                        "channel_call_cancelled", "The request was stopped."
+                    ) from None
+                except Exception as exc:  # noqa: BLE001 - map to a safe tool error
+                    logger.warning(
+                        "channel_tool_failed tool=%s stage=hermes error_type=%s status_code=%s",
+                        tool_name,
+                        type(exc).__name__,
+                        error_status_code(exc),
+                    )
+                    raise ChannelToolError(
+                        "channel_call_failed",
+                        "The destination channel agent could not complete the request right now.",
+                    ) from None
+            finally:
+                if turn is not None:
+                    self._active_turns.unregister(turn)
         finally:
             self._nested_lock.release()
 

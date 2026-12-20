@@ -42,7 +42,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from worker.hermes import is_hermes_command
+from worker.control import STOPPED_CONFIRMATION_TEXT, ActiveTurnRegistry
+from worker.hermes import HermesRunCancelled, is_hermes_command
 from worker.logging_setup import error_status_code
 from worker.payload import Attachment, IncomingMessage, PayloadError, parse_payload
 from worker.profiles import session_key_for
@@ -245,6 +246,7 @@ class MessageProcessor:
         session_registry: SessionRegistry | None = None,
         topic_registry: TopicRegistry | None = None,
         tool_contexts: Any | None = None,
+        active_turns: ActiveTurnRegistry | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
@@ -258,6 +260,7 @@ class MessageProcessor:
             getattr(settings, "workspaces_root", DEFAULT_WORKSPACES_ROOT)
         )
         self._tool_contexts = tool_contexts
+        self._active_turns = active_turns
         self._failures: dict[str, int] = {}
         self._activity_warned = False
 
@@ -295,100 +298,155 @@ class MessageProcessor:
                 self._failures.pop(sqs_message_id, None)
                 return "topic_failed"
 
-        try:
-            client = self.router.client_for(profile)
-            session_id = self._sessions.current(profile, incoming.chat_id, message_thread_id)
-            session_key = session_key_for(profile, incoming.chat_id, message_thread_id)
-            workspace = ensure_workspace(
-                profile,
-                incoming.telegram_user_id,
-                workspaces_root=getattr(
-                    self.settings, "workspaces_root", DEFAULT_WORKSPACES_ROOT
-                ),
+        active_turn = None
+        if self._active_turns is not None:
+            active_turn = self._active_turns.register(
+                profile=profile,
+                chat_id=incoming.chat_id,
+                message_thread_id=message_thread_id,
             )
-            topic = self._topics.resolve(profile, incoming.chat_id, message_thread_id)
-            tool_context_token: str | None = None
-            if is_hermes_command(incoming.text):
-                # Hermes slash control commands must reach the API untouched so
-                # any build that dispatches them recognizes the leading slash.
-                prompt_text = incoming.text
-            else:
-                attachment_lines: list[str] = []
-                if incoming.attachments:
-                    attachment_lines = format_attachments_context(
-                        self._save_attachments(incoming, workspace)
-                    )
-                extra_lines: list[str] = []
-                if (
-                    self._tool_contexts is not None
-                    and topic is not None
-                    and message_thread_id is not None
-                ):
-                    tool_context_token = self._tool_contexts.register(
-                        profile=profile,
-                        chat_id=incoming.chat_id,
-                        message_thread_id=message_thread_id,
-                        owner_user_id=incoming.telegram_user_id,
-                        topic=topic,
-                    )
-                    extra_lines = [
-                        f"owner_user_id: {incoming.telegram_user_id}",
-                        f"tool_context_token: {tool_context_token}",
-                    ]
-                context_block = build_context_with_topic(
-                    format_workspace_context(workspace),
-                    topic,
-                    extra_lines=extra_lines + attachment_lines,
-                )
-                prompt_text = build_prompt_with_context(
-                    self._prompt_text_for(incoming), context_block
-                )
+        try:
             try:
-                with ProcessingHeartbeat(
-                    self.sqs,
-                    queue_url=self.settings.sqs_queue_url,
-                    receipt_handle=receipt_handle,
-                    interval_seconds=self.settings.sqs_visibility_heartbeat_seconds,
-                    visibility_seconds=self.settings.sqs_processing_visibility_seconds,
-                    on_beat=self._on_beat,
-                ):
-                    with TypingIndicator(
-                        self.telegram,
-                        incoming.chat_id,
-                        self.settings.typing_interval_seconds,
-                        message_thread_id=message_thread_id,
+                client = self.router.client_for(profile)
+                session_id = self._sessions.current(profile, incoming.chat_id, message_thread_id)
+                session_key = session_key_for(profile, incoming.chat_id, message_thread_id)
+                workspace = ensure_workspace(
+                    profile,
+                    incoming.telegram_user_id,
+                    workspaces_root=getattr(
+                        self.settings, "workspaces_root", DEFAULT_WORKSPACES_ROOT
+                    ),
+                )
+                topic = self._topics.resolve(profile, incoming.chat_id, message_thread_id)
+                tool_context_token: str | None = None
+                if is_hermes_command(incoming.text):
+                    # Hermes slash control commands must reach the API untouched so
+                    # any build that dispatches them recognizes the leading slash.
+                    prompt_text = incoming.text
+                else:
+                    attachment_lines: list[str] = []
+                    if incoming.attachments:
+                        attachment_lines = format_attachments_context(
+                            self._save_attachments(incoming, workspace)
+                        )
+                    extra_lines: list[str] = []
+                    if (
+                        self._tool_contexts is not None
+                        and topic is not None
+                        and message_thread_id is not None
                     ):
-                        reply_text = chat_with_recovery(
-                            client=client,
-                            sessions=self._sessions,
+                        tool_context_token = self._tool_contexts.register(
                             profile=profile,
                             chat_id=incoming.chat_id,
                             message_thread_id=message_thread_id,
-                            text=prompt_text,
-                            session_id=session_id,
-                            session_key=session_key,
-                            log=logger,
+                            owner_user_id=incoming.telegram_user_id,
+                            topic=topic,
                         )
-                    self._touch_activity()
-                    self.telegram.send_message(
-                        incoming.chat_id, reply_text, message_thread_id=message_thread_id
+                        extra_lines = [
+                            f"owner_user_id: {incoming.telegram_user_id}",
+                            f"tool_context_token: {tool_context_token}",
+                        ]
+                    context_block = build_context_with_topic(
+                        format_workspace_context(workspace),
+                        topic,
+                        extra_lines=extra_lines + attachment_lines,
                     )
-            finally:
-                if tool_context_token is not None and self._tool_contexts is not None:
-                    self._tool_contexts.revoke(tool_context_token)
-        except Exception as exc:  # noqa: BLE001 - every failure follows the retry/poison policy
-            return self._handle_failure(
-                incoming=incoming,
-                sqs_message_id=sqs_message_id,
-                receipt_handle=receipt_handle,
-                attempt=attempt,
-                exc=exc,
-            )
+                    prompt_text = build_prompt_with_context(
+                        self._prompt_text_for(incoming), context_block
+                    )
+                on_run_started = self._run_started_callback(active_turn)
+                try:
+                    if active_turn is not None and active_turn.cancel_event.is_set():
+                        raise HermesRunCancelled("turn stopped before start")
+                    with ProcessingHeartbeat(
+                        self.sqs,
+                        queue_url=self.settings.sqs_queue_url,
+                        receipt_handle=receipt_handle,
+                        interval_seconds=self.settings.sqs_visibility_heartbeat_seconds,
+                        visibility_seconds=self.settings.sqs_processing_visibility_seconds,
+                        on_beat=self._on_beat,
+                    ):
+                        with TypingIndicator(
+                            self.telegram,
+                            incoming.chat_id,
+                            self.settings.typing_interval_seconds,
+                            message_thread_id=message_thread_id,
+                        ):
+                            reply_text = chat_with_recovery(
+                                client=client,
+                                sessions=self._sessions,
+                                profile=profile,
+                                chat_id=incoming.chat_id,
+                                message_thread_id=message_thread_id,
+                                text=prompt_text,
+                                session_id=session_id,
+                                session_key=session_key,
+                                log=logger,
+                                on_run_started=on_run_started,
+                            )
+                        self._touch_activity()
+                        self.telegram.send_message(
+                            incoming.chat_id, reply_text, message_thread_id=message_thread_id
+                        )
+                finally:
+                    if tool_context_token is not None and self._tool_contexts is not None:
+                        self._tool_contexts.revoke(tool_context_token)
+            except HermesRunCancelled:
+                return self._handle_stopped(
+                    incoming=incoming,
+                    sqs_message_id=sqs_message_id,
+                    receipt_handle=receipt_handle,
+                )
+            except Exception as exc:  # noqa: BLE001 - every failure follows the retry/poison policy
+                return self._handle_failure(
+                    incoming=incoming,
+                    sqs_message_id=sqs_message_id,
+                    receipt_handle=receipt_handle,
+                    attempt=attempt,
+                    exc=exc,
+                )
 
-        self._delete(receipt_handle, context="replied")
+            self._delete(receipt_handle, context="replied")
+            self._failures.pop(sqs_message_id, None)
+            logger.info("message_processed profile=%s", profile)
+            return "replied"
+        finally:
+            if active_turn is not None and self._active_turns is not None:
+                self._active_turns.unregister(active_turn)
+
+    def _run_started_callback(self, active_turn: Any) -> Any:
+        if active_turn is None or self._active_turns is None:
+            return None
+
+        def _attach(handle: Any) -> None:
+            self._active_turns.attach_run(active_turn, handle)
+
+        return _attach
+
+    def _handle_stopped(
+        self,
+        *,
+        incoming: IncomingMessage,
+        sqs_message_id: str,
+        receipt_handle: str,
+    ) -> str:
         self._failures.pop(sqs_message_id, None)
-        logger.info("message_processed profile=%s", profile)
-        return "replied"
+        try:
+            self.telegram.send_message(
+                incoming.chat_id,
+                STOPPED_CONFIRMATION_TEXT,
+                message_thread_id=incoming.message_thread_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - the stopped message is still deleted
+            logger.warning(
+                "stop_confirmation_failed error_type=%s status_code=%s",
+                type(exc).__name__,
+                _status_code(exc),
+            )
+        self._delete(receipt_handle, context="stopped")
+        self._touch_activity()
+        logger.info("message_processed profile=%s outcome=stopped", incoming.profile)
+        return "stopped"
 
     def _save_attachments(
         self, incoming: IncomingMessage, workspace: Any

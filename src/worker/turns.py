@@ -13,7 +13,7 @@ codes; never prompts, session ids or tokens.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from worker.hermes import HermesError
 from worker.logging_setup import error_status_code
@@ -42,11 +42,18 @@ def chat_with_recovery(
     session_id: str,
     session_key: str,
     log: logging.Logger | None = None,
+    on_run_started: Callable[[Any], None] | None = None,
 ) -> str:
     """Send the turn; transparently recover a paused session once and retry."""
     log = log or _default_logger
     try:
-        return client.chat(text=text, session_id=session_id, session_key=session_key)
+        return _call_chat(
+            client,
+            text=text,
+            session_id=session_id,
+            session_key=session_key,
+            on_run_started=on_run_started,
+        )
     except HermesError as exc:
         if not is_paused_session_error(exc):
             raise
@@ -60,7 +67,26 @@ def chat_with_recovery(
         session_key=session_key,
         text=text,
         log=log,
+        on_run_started=on_run_started,
     )
+
+
+def _call_chat(
+    client: Any,
+    *,
+    text: str,
+    session_id: str,
+    session_key: str,
+    on_run_started: Callable[[Any], None] | None = None,
+) -> str:
+    kwargs: dict[str, Any] = {
+        "text": text,
+        "session_id": session_id,
+        "session_key": session_key,
+    }
+    if on_run_started is not None:
+        kwargs["on_run_started"] = on_run_started
+    return client.chat(**kwargs)
 
 
 def _recover_paused_session(
@@ -74,6 +100,7 @@ def _recover_paused_session(
     session_key: str,
     text: str,
     log: logging.Logger,
+    on_run_started: Callable[[Any], None] | None = None,
 ) -> str:
     """Continue a paused session on a new id and retry the original turn once.
 
@@ -104,8 +131,12 @@ def _recover_paused_session(
             )
     sessions.activate(profile, chat_id, new_session_id, message_thread_id)
     try:
-        reply = client.chat(
-            text=text, session_id=new_session_id, session_key=session_key
+        reply = _call_chat(
+            client,
+            text=text,
+            session_id=new_session_id,
+            session_key=session_key,
+            on_run_started=on_run_started,
         )
     except Exception as exc:  # noqa: BLE001 - normal retry/poison policy applies
         log.warning(

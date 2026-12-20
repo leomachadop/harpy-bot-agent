@@ -8,11 +8,13 @@ import pytest
 from worker.hermes import (
     HermesClient,
     HermesError,
+    HermesRunCancelled,
     extract_reply_text,
     is_hermes_command,
 )
 
 API_KEY = "admin-key-0123456789abcdef"
+RUN_ID = "run_test_123"
 
 
 def _make_client(handler, **kwargs):
@@ -20,9 +22,10 @@ def _make_client(handler, **kwargs):
 
     def wrapped(request: httpx.Request) -> httpx.Response:
         recorded.append(request)
-        return handler(request)
+        return handler(request, len(recorded))
 
     transport = httpx.MockTransport(wrapped)
+    kwargs.setdefault("poll_interval_seconds", 0.0)
     client = HermesClient(
         base_url="http://hermes:8642/p/admin",
         api_key=API_KEY,
@@ -32,21 +35,34 @@ def _make_client(handler, **kwargs):
     return client, recorded
 
 
-def _completion(content: str) -> httpx.Response:
+def _accepted(run_id: str = RUN_ID) -> httpx.Response:
     return httpx.Response(
-        200,
-        json={
-            "id": "chatcmpl-test",
-            "object": "chat.completion",
-            "choices": [
-                {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
-            ],
-        },
+        202, json={"run_id": run_id, "status": "started", "replayed": False}
     )
 
 
-def test_chat_posts_openai_payload_with_session_headers():
-    client, recorded = _make_client(lambda _r: _completion("Hello from Hermes"))
+def _run_status(status: str, **extra) -> httpx.Response:
+    return httpx.Response(
+        200, json={"run_id": RUN_ID, "status": status, **extra}
+    )
+
+
+def _completed(output: str) -> httpx.Response:
+    return _run_status("completed", output=output, completed=True)
+
+
+def _sequence(*responses: httpx.Response):
+    queue = list(responses)
+
+    def handler(_request: httpx.Request, _count: int) -> httpx.Response:
+        return queue.pop(0)
+
+    return handler
+
+
+def test_chat_starts_run_polls_status_and_returns_output():
+    handler = _sequence(_accepted(), _run_status("running"), _completed("Hello from Hermes"))
+    client, recorded = _make_client(handler)
 
     reply = client.chat(
         text="Oi, tudo bem?",
@@ -55,22 +71,25 @@ def test_chat_posts_openai_payload_with_session_headers():
     )
 
     assert reply == "Hello from Hermes"
-    assert len(recorded) == 1
-    request = recorded[0]
-    assert request.method == "POST"
-    assert str(request.url) == "http://hermes:8642/p/admin/v1/chat/completions"
-    assert request.headers["authorization"] == f"Bearer {API_KEY}"
-    assert request.headers["x-hermes-session-id"] == "harpy-admin-123"
-    assert request.headers["x-hermes-session-key"] == "harpy-admin-123"
-    assert json.loads(request.content) == {
+    assert len(recorded) == 3
+    start = recorded[0]
+    assert start.method == "POST"
+    assert str(start.url) == "http://hermes:8642/p/admin/v1/runs"
+    assert start.headers["authorization"] == f"Bearer {API_KEY}"
+    assert start.headers["x-hermes-session-key"] == "harpy-admin-123"
+    assert json.loads(start.content) == {
         "model": "hermes-agent",
-        "messages": [{"role": "user", "content": "Oi, tudo bem?"}],
-        "stream": False,
+        "input": "Oi, tudo bem?",
+        "session_id": "harpy-admin-123",
     }
+    for poll in recorded[1:]:
+        assert poll.method == "GET"
+        assert str(poll.url) == f"http://hermes:8642/p/admin/v1/runs/{RUN_ID}"
+        assert poll.headers["authorization"] == f"Bearer {API_KEY}"
 
 
 def test_chat_prepends_optional_context_block():
-    client, recorded = _make_client(lambda _r: _completion("Hello"))
+    client, recorded = _make_client(_sequence(_accepted(), _completed("Hello")))
 
     client.chat(
         text="Oi",
@@ -80,35 +99,46 @@ def test_chat_prepends_optional_context_block():
     )
 
     body = json.loads(recorded[0].content)
-    assert body["messages"] == [
-        {
-            "role": "user",
-            "content": "[HarpyBot request context]\nworkspace: /workspaces/123\n\nOi",
-        }
-    ]
+    assert body["input"] == (
+        "[HarpyBot request context]\nworkspace: /workspaces/123\n\nOi"
+    )
 
 
 def test_chat_uses_trailing_slash_base_and_custom_alias():
     recorded: list[httpx.Request] = []
+    responses = [_accepted(), _completed("ok")]
 
     def handler(request: httpx.Request) -> httpx.Response:
         recorded.append(request)
-        return _completion("ok")
+        return responses.pop(0)
 
     client = HermesClient(
         base_url="http://hermes:8642/p/casa/",
         api_key="casa-key",
-        model_alias="hermes-agent",
+        model_alias="custom-model",
         transport=httpx.MockTransport(handler),
+        poll_interval_seconds=0.0,
     )
     client.chat(text="hi", session_id="harpy-casa-1", session_key="harpy-casa-household")
 
-    assert str(recorded[0].url) == "http://hermes:8642/p/casa/v1/chat/completions"
+    assert str(recorded[0].url) == "http://hermes:8642/p/casa/v1/runs"
+    assert json.loads(recorded[0].content)["model"] == "custom-model"
+    assert str(recorded[1].url) == f"http://hermes:8642/p/casa/v1/runs/{RUN_ID}"
 
 
-def test_non_200_raises_error_with_status_only():
+def test_media_directives_are_returned_untouched():
+    output = "Here is the file\nMEDIA:/opt/data/report.png\nMEDIA_DOC:/opt/data/archive.zip"
+    client, _ = _make_client(_sequence(_accepted(), _completed(output)))
+
+    assert (
+        client.chat(text="hi", session_id="s", session_key="k")
+        == output
+    )
+
+
+def test_non_200_start_raises_error_with_status_only():
     client, _ = _make_client(
-        lambda _r: httpx.Response(500, text="internal traceback with " + API_KEY)
+        lambda _r, _n: httpx.Response(500, text="internal traceback with " + API_KEY)
     )
 
     with pytest.raises(HermesError) as excinfo:
@@ -122,7 +152,9 @@ def test_non_200_raises_error_with_status_only():
 
 def test_unauthorized_and_conflict_statuses_are_preserved():
     for status in (401, 404, 409, 429):
-        client, _ = _make_client(lambda _r, s=status: httpx.Response(s, json={"error": {}}))
+        client, _ = _make_client(
+            lambda _r, _n, s=status: httpx.Response(s, json={"error": {}})
+        )
         with pytest.raises(HermesError) as excinfo:
             client.chat(text="hi", session_id="s", session_key="k")
         assert excinfo.value.status_code == status
@@ -130,7 +162,7 @@ def test_unauthorized_and_conflict_statuses_are_preserved():
 
 def test_409_unknown_execution_exposes_only_safe_error_code():
     client, _ = _make_client(
-        lambda _r: httpx.Response(
+        lambda _r, _n: httpx.Response(
             409,
             json={
                 "error": {
@@ -166,7 +198,7 @@ def test_409_unknown_execution_exposes_only_safe_error_code():
     ],
 )
 def test_error_code_is_none_when_missing_or_invalid(response):
-    client, _ = _make_client(lambda _r: response)
+    client, _ = _make_client(lambda _r, _n: response)
 
     with pytest.raises(HermesError) as excinfo:
         client.chat(text="hi", session_id="s", session_key="k")
@@ -175,9 +207,165 @@ def test_error_code_is_none_when_missing_or_invalid(response):
     assert excinfo.value.error_code is None
 
 
+def test_poll_non_200_preserves_status_and_error_code():
+    client, _ = _make_client(
+        _sequence(
+            _accepted(),
+            httpx.Response(404, json={"error": {"code": "run_not_found"}}),
+        )
+    )
+
+    with pytest.raises(HermesError) as excinfo:
+        client.chat(text="hi", session_id="s", session_key="k")
+
+    assert excinfo.value.status_code == 404
+    assert excinfo.value.error_code == "run_not_found"
+
+
+@pytest.mark.parametrize("status", ["cancelled", "interrupted"])
+def test_cancelled_or_interrupted_run_raises_run_cancelled(status):
+    client, _ = _make_client(
+        _sequence(_accepted(), _run_status(status, interrupted=True, completed=False))
+    )
+
+    with pytest.raises(HermesRunCancelled):
+        client.chat(text="hi", session_id="s", session_key="k")
+
+
+def test_failed_run_raises_safe_error():
+    client, _ = _make_client(
+        _sequence(_accepted(), _run_status("failed", error="secret body " + API_KEY))
+    )
+
+    with pytest.raises(HermesError) as excinfo:
+        client.chat(text="hi", session_id="s", session_key="k")
+
+    assert "failed" in str(excinfo.value)
+    assert API_KEY not in str(excinfo.value)
+    assert "secret body" not in str(excinfo.value)
+
+
+def test_on_run_started_receives_handle_and_can_request_stop():
+    responses = [
+        _accepted("run_stop_me"),
+        httpx.Response(200, json={"run_id": "run_stop_me", "status": "stopping"}),
+        _run_status("running"),
+        _run_status("cancelled", interrupted=True, completed=False),
+    ]
+    recorded: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded.append(request)
+        return responses.pop(0)
+
+    client = HermesClient(
+        base_url="http://hermes:8642/p/admin",
+        api_key=API_KEY,
+        transport=httpx.MockTransport(handler),
+        poll_interval_seconds=0.0,
+    )
+    handles = []
+    stop_results = []
+
+    def on_started(handle):
+        handles.append(handle)
+        stop_results.append(handle.request_stop())
+
+    with pytest.raises(HermesRunCancelled):
+        client.chat(
+            text="long task",
+            session_id="s",
+            session_key="k",
+            on_run_started=on_started,
+        )
+
+    assert len(handles) == 1
+    assert handles[0].run_id == "run_stop_me"
+    assert stop_results == [True]
+    stop_request = recorded[1]
+    assert stop_request.method == "POST"
+    assert str(stop_request.url) == "http://hermes:8642/p/admin/v1/runs/run_stop_me/stop"
+    assert stop_request.headers["authorization"] == f"Bearer {API_KEY}"
+
+
+def test_wait_timeout_calls_stop_best_effort_and_raises_safe_error():
+    recorded: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded.append(request)
+        if request.method == "POST" and str(request.url).endswith("/v1/runs"):
+            return _accepted("run_slow")
+        if request.method == "POST" and str(request.url).endswith("/stop"):
+            return httpx.Response(200, json={"run_id": "run_slow", "status": "stopping"})
+        return _run_status("running")
+
+    client = HermesClient(
+        base_url="http://hermes:8642/p/admin",
+        api_key=API_KEY,
+        transport=httpx.MockTransport(handler),
+        poll_interval_seconds=0.001,
+        timeout_seconds=0.02,
+    )
+
+    with pytest.raises(HermesError) as excinfo:
+        client.chat(text="hi", session_id="s", session_key="k")
+
+    assert "timed out" in str(excinfo.value)
+    stop_requests = [
+        r for r in recorded if r.method == "POST" and str(r.url).endswith("/stop")
+    ]
+    assert len(stop_requests) == 1
+    assert str(stop_requests[0].url).endswith("/v1/runs/run_slow/stop")
+
+
+@pytest.mark.parametrize("status_code", [200, 202, 404, 409])
+def test_stop_run_treats_accepted_and_finished_as_success(status_code):
+    client, recorded = _make_client(lambda _r, _n: httpx.Response(status_code, json={}))
+
+    client.stop_run("run_x")
+
+    assert recorded[0].method == "POST"
+    assert str(recorded[0].url) == "http://hermes:8642/p/admin/v1/runs/run_x/stop"
+
+
+def test_stop_run_server_error_raises_safe_error():
+    client, _ = _make_client(
+        lambda _r, _n: httpx.Response(500, text="traceback " + API_KEY)
+    )
+
+    with pytest.raises(HermesError) as excinfo:
+        client.stop_run("run_x")
+
+    assert excinfo.value.status_code == 500
+    assert API_KEY not in str(excinfo.value)
+    assert "traceback" not in str(excinfo.value)
+
+
+def test_request_stop_returns_false_on_transport_failure():
+    def handler(request: httpx.Request, _count: int) -> httpx.Response:
+        raise httpx.ConnectError("refused " + str(request.url), request=request)
+
+    client, _ = _make_client(handler)
+    from worker.hermes import HermesRunHandle
+
+    handle = HermesRunHandle(client, "run_x")
+
+    assert handle.request_stop() is False
+
+
+def test_missing_or_invalid_run_id_raises_invalid_run_response():
+    for body in ({"status": "started"}, {"run_id": ""}, {"run_id": 123}, ["run"]):
+        client, _ = _make_client(
+            lambda _r, _n, b=body: httpx.Response(202, json=b)
+        )
+        with pytest.raises(HermesError) as excinfo:
+            client.chat(text="hi", session_id="s", session_key="k")
+        assert "invalid" in str(excinfo.value)
+
+
 def test_fork_session_posts_to_profile_fork_endpoint():
     client, recorded = _make_client(
-        lambda _r: httpx.Response(201, json={"object": "hermes.session"})
+        lambda _r, _n: httpx.Response(201, json={"object": "hermes.session"})
     )
 
     client.fork_session(
@@ -200,7 +388,7 @@ def test_fork_session_error_is_safe_and_preserves_error_code():
         httpx.Response(409, json={"error": {"code": "unknown_execution"}}),
         httpx.Response(500, text="internal traceback with " + API_KEY),
     ]
-    client, _ = _make_client(lambda _r: responses.pop(0))
+    client, _ = _make_client(lambda _r, _n: responses.pop(0))
 
     with pytest.raises(HermesError) as conflict:
         client.fork_session(source_session_id="s", new_session_id="n")
@@ -234,8 +422,8 @@ def test_is_hermes_command_detection(text, expected):
     assert is_hermes_command(text) is expected
 
 
-def test_empty_choices_raise_empty_response():
-    client, _ = _make_client(lambda _r: httpx.Response(200, json={"choices": []}))
+def test_empty_output_raises_empty_response():
+    client, _ = _make_client(_sequence(_accepted(), _completed("")))
 
     with pytest.raises(HermesError) as excinfo:
         client.chat(text="hi", session_id="s", session_key="k")
@@ -243,24 +431,34 @@ def test_empty_choices_raise_empty_response():
     assert "empty" in str(excinfo.value)
 
 
-def test_whitespace_only_content_raises_empty_response():
-    client, _ = _make_client(lambda _r: _completion("   \n "))
+def test_whitespace_only_output_raises_empty_response():
+    client, _ = _make_client(_sequence(_accepted(), _completed("   \n ")))
 
     with pytest.raises(HermesError):
         client.chat(text="hi", session_id="s", session_key="k")
 
 
-def test_invalid_json_raises_safe_error():
-    client, _ = _make_client(lambda _r: httpx.Response(200, text="not json"))
+@pytest.mark.parametrize(
+    "responses",
+    [
+        [httpx.Response(202, text="not json")],
+        [_accepted(), httpx.Response(200, text="not json")],
+        [_accepted(), httpx.Response(200, json=["not", "object"])],
+        [_accepted(), httpx.Response(200, json={"status": 123})],
+    ],
+)
+def test_invalid_json_or_shape_raises_safe_error(responses):
+    queue = list(responses)
+    client, _ = _make_client(lambda _r, _n: queue.pop(0))
 
     with pytest.raises(HermesError) as excinfo:
         client.chat(text="hi", session_id="s", session_key="k")
 
-    assert "JSON" in str(excinfo.value)
+    assert API_KEY not in str(excinfo.value)
 
 
 def test_timeout_raises_safe_error():
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request, _count: int) -> httpx.Response:
         raise httpx.ReadTimeout("timed out " + str(request.url), request=request)
 
     client, _ = _make_client(handler)
@@ -273,7 +471,7 @@ def test_timeout_raises_safe_error():
 
 
 def test_connection_error_raises_safe_error():
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request, _count: int) -> httpx.Response:
         raise httpx.ConnectError("refused " + str(request.url), request=request)
 
     client, _ = _make_client(handler)

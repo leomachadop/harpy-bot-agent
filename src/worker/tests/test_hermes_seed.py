@@ -446,6 +446,10 @@ def test_render_config_quotes_values_and_optional_fallback_safely(seed_module):
         "base_url: __LLM_BASE_URL__\n\n"
         "__FALLBACK_BLOCK__\n"
         "platforms: {}\n"
+        "__COMPRESSION_BLOCK__\n"
+    )
+    compression = (
+        "compression:\n  threshold_tokens: 120000\n  proactive_prune_tokens: 48000\n"
     )
     rendered = seed_module.render_config(
         template,
@@ -459,6 +463,7 @@ def test_render_config_quotes_values_and_optional_fallback_safely(seed_module):
         'model: "weird\\"model"\n'
         'base_url: "https://example.test/v1"\n\n'
         "platforms: {}\n"
+        + compression
     )
 
     with_fallback = seed_module.render_config(
@@ -473,14 +478,18 @@ def test_render_config_quotes_values_and_optional_fallback_safely(seed_module):
         },
     )
     assert 'fallback_providers:\n  - provider: "xai"\n    model: "grok-4.7"\n' in with_fallback
-    assert with_fallback.endswith("https://api.x.ai/v1\"\n\nplatforms: {}\n")
+    assert with_fallback.endswith(
+        "https://api.x.ai/v1\"\n\nplatforms: {}\n" + compression
+    )
     assert "__FALLBACK_BLOCK__" not in with_fallback
+    assert "__COMPRESSION_BLOCK__" not in with_fallback
 
     for missing in (
         "__LLM_PROVIDER__",
         "__LLM_MODEL__",
         "__LLM_BASE_URL__",
         "__FALLBACK_BLOCK__",
+        "__COMPRESSION_BLOCK__",
     ):
         broken = template.replace(missing, "")
         with pytest.raises(seed_module.SeedError, match=missing):
@@ -578,6 +587,7 @@ def test_render_config_inserts_or_removes_optional_mcp_block(seed_module):
         "__FALLBACK_BLOCK__\n"
         "__MCP_BLOCK__\n"
         "platforms: {}\n"
+        "__COMPRESSION_BLOCK__\n"
     )
     block = 'mcp_servers:\n  harpy_channels:\n    url: "http://worker:8787/mcp"\n\n'
 
@@ -593,10 +603,97 @@ def test_render_config_inserts_or_removes_optional_mcp_block(seed_module):
         in rendered
     )
     assert "__MCP_BLOCK__" not in rendered
+    assert "compression:\n  threshold_tokens: 120000\n" in rendered
 
     without = seed_module.render_config(
         template, provider="deepseek", model="m", base_url="https://x"
     )
     assert "mcp_servers" not in without
-    assert without.endswith("\nplatforms: {}\n")
+    assert without.endswith(
+        "\ncompression:\n  threshold_tokens: 120000\n  proactive_prune_tokens: 48000\n"
+    )
     assert "__MCP_BLOCK__" not in without
+    assert "__COMPRESSION_BLOCK__" not in without
+
+
+# --- Compression defaults and admin browser preservation ---
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_every_profile_renders_compression_defaults(seed_module, tmp_path, profile):
+    seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
+    config = (_profile_dir(tmp_path, profile) / "config.yaml").read_text(encoding="utf-8")
+
+    assert (
+        "compression:\n"
+        "  threshold_tokens: 120000\n"
+        "  proactive_prune_tokens: 48000\n"
+    ) in config
+    assert "__COMPRESSION_BLOCK__" not in config
+
+
+def test_compression_defaults_survive_reseed(seed_module, tmp_path):
+    seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
+    seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
+
+    for profile in PROFILES:
+        config = (_profile_dir(tmp_path, profile) / "config.yaml").read_text(encoding="utf-8")
+        assert config.count("threshold_tokens: 120000") == 1
+        assert config.count("proactive_prune_tokens: 48000") == 1
+
+
+def test_compression_block_constants_are_rendered_by_default(seed_module):
+    assert seed_module.DEFAULT_COMPRESSION_THRESHOLD_TOKENS == 120000
+    assert seed_module.DEFAULT_PROACTIVE_PRUNE_TOKENS == 48000
+    assert seed_module._render_compression_block() == (
+        "compression:\n"
+        "  threshold_tokens: 120000\n"
+        "  proactive_prune_tokens: 48000\n"
+    )
+
+
+def test_admin_browser_cdp_url_is_rendered_only_when_configured(seed_module, tmp_path):
+    seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=tmp_path)
+    admin_config = (tmp_path / "profiles" / "admin" / "config.yaml").read_text(encoding="utf-8")
+    assert "__BROWSER_BLOCK__" not in admin_config
+    assert "browser:" not in admin_config
+
+    browser_home = tmp_path / "with-browser"
+    seed_module.seed(
+        _env(HARPY_BROWSER_CDP_URL="http://172.19.0.240:9223"),
+        seed_dir=SEED_DIR,
+        hermes_home=browser_home,
+    )
+    admin_config = (browser_home / "profiles" / "admin" / "config.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert 'browser:\n  cdp_url: "http://172.19.0.240:9223"\n' in admin_config
+    assert "__BROWSER_BLOCK__" not in admin_config
+    # Safe profiles keep their templates unchanged (no browser placeholder).
+    for profile in ("default", "guest", "casa", "partner"):
+        config = (_profile_dir(browser_home, profile) / "config.yaml").read_text(
+            encoding="utf-8"
+        )
+        assert "browser:" not in config
+
+
+def test_placeholder_browser_cdp_url_is_treated_as_unset(seed_module, tmp_path):
+    seed_module.seed(
+        _env(HARPY_BROWSER_CDP_URL="replace-with-cdp-url"),
+        seed_dir=SEED_DIR,
+        hermes_home=tmp_path,
+    )
+    admin_config = (tmp_path / "profiles" / "admin" / "config.yaml").read_text(encoding="utf-8")
+    assert "browser:" not in admin_config
+
+
+@pytest.mark.parametrize("bad_url", ["ftp://example.test", "not-a-url", "http://x\ninjected: 1"])
+def test_invalid_browser_cdp_url_fails_before_writing(seed_module, tmp_path, bad_url):
+    with pytest.raises(seed_module.SeedError) as excinfo:
+        seed_module.seed(
+            _env(HARPY_BROWSER_CDP_URL=bad_url),
+            seed_dir=SEED_DIR,
+            hermes_home=tmp_path,
+        )
+    assert "HARPY_BROWSER_CDP_URL" in str(excinfo.value)
+    assert list(tmp_path.iterdir()) == []

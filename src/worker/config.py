@@ -23,6 +23,11 @@ DEFAULT_SESSION_STATE_PATH = "/state/hermes-sessions.json"
 DEFAULT_TOOLS_SERVER_HOST = "0.0.0.0"
 DEFAULT_TOOLS_SERVER_PORT = 8787
 DEFAULT_TOOL_CONTEXT_TTL_SECONDS = 900.0
+DEFAULT_HERMES_RUN_POLL_INTERVAL_SECONDS = 0.25
+DEFAULT_CONTROL_WAIT_TIME_SECONDS = 20
+DEFAULT_CONTROL_MAX_MESSAGES = 10
+DEFAULT_CONTROL_POLL_ERROR_BACKOFF_SECONDS = 5.0
+DEFAULT_CONTROL_STOP_MAX_AGE_SECONDS = 60.0
 DEFAULT_ERROR_REPLY_TEXT = (
     "Sorry, I could not process your message right now. "
     "Please try again in a few minutes."
@@ -54,6 +59,7 @@ class Settings:
     hermes_model_alias: str = DEFAULT_HERMES_MODEL_ALIAS
     hermes_timeout_seconds: float = 300.0
     hermes_connect_timeout_seconds: float = 10.0
+    hermes_run_poll_interval_seconds: float = DEFAULT_HERMES_RUN_POLL_INTERVAL_SECONDS
 
     sqs_wait_time_seconds: int = 20
     sqs_max_messages: int = 1
@@ -62,6 +68,12 @@ class Settings:
     sqs_retry_delay_seconds: int = 15
     max_message_attempts: int = 3
     poll_error_backoff_seconds: float = 5.0
+
+    sqs_control_queue_url: str = ""
+    control_wait_time_seconds: int = DEFAULT_CONTROL_WAIT_TIME_SECONDS
+    control_max_messages: int = DEFAULT_CONTROL_MAX_MESSAGES
+    control_poll_error_backoff_seconds: float = DEFAULT_CONTROL_POLL_ERROR_BACKOFF_SECONDS
+    control_stop_max_age_seconds: float = DEFAULT_CONTROL_STOP_MAX_AGE_SECONDS
 
     error_reply_text: str = DEFAULT_ERROR_REPLY_TEXT
     heartbeat_path: str = DEFAULT_HEARTBEAT_PATH
@@ -109,6 +121,12 @@ class Settings:
             hermes_connect_timeout_seconds=_number(
                 source, "HERMES_CONNECT_TIMEOUT_SECONDS", 10.0, minimum=1.0
             ),
+            hermes_run_poll_interval_seconds=_number(
+                source,
+                "HERMES_RUN_POLL_INTERVAL_SECONDS",
+                DEFAULT_HERMES_RUN_POLL_INTERVAL_SECONDS,
+                minimum=0.0,
+            ),
             sqs_wait_time_seconds=_integer(
                 source, "SQS_WAIT_TIME_SECONDS", 20, minimum=0, maximum=20
             ),
@@ -125,6 +143,33 @@ class Settings:
             max_message_attempts=_integer(source, "MAX_MESSAGE_ATTEMPTS", 3, minimum=1),
             poll_error_backoff_seconds=_number(
                 source, "POLL_ERROR_BACKOFF_SECONDS", 5.0, minimum=0.0
+            ),
+            sqs_control_queue_url=_optional(source, "SQS_CONTROL_QUEUE_URL", ""),
+            control_wait_time_seconds=_integer(
+                source,
+                "CONTROL_WAIT_TIME_SECONDS",
+                DEFAULT_CONTROL_WAIT_TIME_SECONDS,
+                minimum=0,
+                maximum=20,
+            ),
+            control_max_messages=_integer(
+                source,
+                "CONTROL_MAX_MESSAGES",
+                DEFAULT_CONTROL_MAX_MESSAGES,
+                minimum=1,
+                maximum=10,
+            ),
+            control_poll_error_backoff_seconds=_number(
+                source,
+                "CONTROL_POLL_ERROR_BACKOFF_SECONDS",
+                DEFAULT_CONTROL_POLL_ERROR_BACKOFF_SECONDS,
+                minimum=0.0,
+            ),
+            control_stop_max_age_seconds=_number(
+                source,
+                "CONTROL_STOP_MAX_AGE_SECONDS",
+                DEFAULT_CONTROL_STOP_MAX_AGE_SECONDS,
+                minimum=0.0,
             ),
             error_reply_text=_optional(source, "ERROR_REPLY_TEXT", DEFAULT_ERROR_REPLY_TEXT),
             heartbeat_path=_optional(source, "WORKER_HEARTBEAT_PATH", DEFAULT_HEARTBEAT_PATH),

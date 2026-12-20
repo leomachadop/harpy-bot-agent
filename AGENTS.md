@@ -15,17 +15,19 @@ Telegram (@harpy_leo_bot)
    │  webhook
    ▼
 harpy-iac: Lambda → SQS harpy-bot-queue (sa-east-1, payload v=1, visibility 60s)
+harpy-iac: Lambda → SQS harpy-bot-control-queue (/stop, /cancel, /stop all, 60s retention)
                         │  long polling (WaitTimeSeconds=20, MaxNumberOfMessages=1)
                         ▼
 Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on 127.0.0.1:80
 ┌────────────────────────────────────────────────────────────────────────────────────────────┐
 │ worker (python:3.15-slim, non-root uid 10001)                                              │
 │   validate v=1 payload → ProfileRouter → TypingIndicator (sendChatAction typing)           │
-│   → POST http://hermes:8642/p/<profile>/v1/chat/completions                                │
+│   → POST http://hermes:8642/p/<profile>/v1/runs → poll GET /v1/runs/<id> (cancellable)     │
 │   → TelegramClient.sendMessage(chat_id, reply)  (split ≤ 4096 UTF-16 units, paced)         │
-│   → sqs.delete_message   (only after the reply was delivered)                              │
+│   → sqs.delete_message   (delivered reply, poisoned message, or stopped turn)              │
 │   failures: change_message_visibility(15s) → 3rd consecutive failure: error reply + delete │
 │   ProcessingHeartbeat thread: change_message_visibility(360s) + worker heartbeat / 20s     │
+│   ControlListener thread: long-polls harpy-bot-control-queue → POST /v1/runs/<id>/stop     │
 │   internal MCP endpoint :8787 (compose network only): ask_channel / dispatch_to_channel    │
 │   admin /newtopic: createForumTopic → register topic in /workspaces/admin/topics.json     │
 │                              │ compose network, hermes:8642                                │
@@ -33,6 +35,7 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │ hermes (ghcr.io/leomachadop/harpy-bot-hermes:$HARPY_VERSION ← hermes-agent:v1.0.7)         │
 │   command: gateway run (s6-supervised multiplexed gateway)                                  │
 │   /opt/data  ── named volume harpy_hermes_data (config, memory, sessions, state.db)        │
+│     ├─ config.yaml rendered every boot (compression 120000/48000; admin browser.cdp_url)   │
 │     ├─ default  owns API listener :8642, /p/default, safe toolset (not user-facing)        │
 │     ├─ admin    /p/admin  full toolset ── /state, /workspaces, /addons (bind mounts)       │
 │     ├─ guest    /p/guest  web, memory, todo, skills, cronjob                               │
@@ -83,6 +86,7 @@ docker/hermes/
 src/worker/
   __main__.py main.py              # python -m worker entrypoint, client wiring
   config.py                        # Settings.from_env (errors name variables only)
+  control.py                       # out-of-band control payload parser, ActiveTurnRegistry, ControlListener
   payload.py                       # parse_payload + IncomingMessage (v=1 contract, optional message_thread_id)
   profiles.py                      # PROFILE_NAMES, session_id_for/session_key_for (chat + topic), ProfileRouter
   sessions.py                      # active session ids per chat/topic + persisted 409 recovery overrides
@@ -93,8 +97,8 @@ src/worker/
   turns.py                         # shared Hermes turn runner with 409 paused-session recovery
   workspaces.py                    # /workspaces/<telegram_user_id> validation + context injection
   telegram.py                      # TelegramClient, split_message, message_thread_id replies, createForumTopic
-  hermes.py                        # HermesClient, fork_session, extract_reply_text, error codes
-  processor.py                     # TypingIndicator, ProcessingHeartbeat, MessageProcessor, /newtopic
+  hermes.py                        # HermesClient (/v1/runs + stop), HermesRunHandle, fork_session, error codes
+  processor.py                     # TypingIndicator, ProcessingHeartbeat, MessageProcessor, /newtopic, stop
   worker.py                        # Worker: long-poll loop, heartbeat file, signals, MCP server lifecycle
   healthcheck.py                   # python -m worker.healthcheck
   logging_setup.py                 # root logging + noisy-logger suppression
@@ -319,6 +323,28 @@ tool / invalid params → `-32602`, malformed JSON → `-32700`, non-object → 
 valid bearer get `401`. Bind failures at startup log `tools_server_failed error_type=…` and the
 poll loop continues without the MCP endpoint; `Worker.run` stops the server in its `finally`.
 
+**Out-of-band stop commands (`src/worker/control.py`):** `/stop` and `/cancel` (topic-scoped)
+and `/stop all` (admin profile only) are intercepted by the `harpy-iac` Lambda and written to
+`harpy-bot-control-queue`; they never enter the main queue. The payload is versioned
+(`v: 1`, `command: "stop"`, `scope: "topic"|"all"`, `profile`, `chat_id`, `chat_type`,
+`from_id`, `message_id`, `message_thread_id`, `requested_at`) and validated strictly by
+`parse_control_payload` (invalid payloads are discarded without a Telegram reply). A daemon
+`ControlListener` thread long-polls the control queue (enabled only when
+`SQS_CONTROL_QUEUE_URL` is set) and asks `ActiveTurnRegistry` to stop matching turns via
+`HermesRunHandle.request_stop()` (`POST /p/<profile>/v1/runs/<run_id>/stop`). The processor
+and `ChannelTools` register each active turn (nested channel turns are keyed by their parent
+topic, so a topic stop cancels them together with the main turn) and attach the run handle
+through `on_run_started`; a stop requested before the run starts is delivered as soon as the
+handle is attached. Outcomes: `stop_requested` (no listener reply; the processor sends
+“Execution stopped.” in the topic, deletes the main SQS message without retry and logs
+`message_processed profile=… outcome=stopped`), `nothing_running` (“Nothing is running right
+now.”), `already_stopping` (“A stop request is already in progress.”) and `stop_failed`
+(“Could not stop the running task right now. Please try again.”). Commands older than
+`CONTROL_STOP_MAX_AGE_SECONDS` are discarded silently. Tuning env vars:
+`SQS_CONTROL_QUEUE_URL`, `CONTROL_WAIT_TIME_SECONDS`, `CONTROL_MAX_MESSAGES`,
+`CONTROL_POLL_ERROR_BACKOFF_SECONDS`, `CONTROL_STOP_MAX_AGE_SECONDS`,
+`HERMES_RUN_POLL_INTERVAL_SECONDS`. Logs never contain chat ids, tokens or message text.
+
 **Hermes wiring (verified against `nousresearch/hermes-agent:v1.0.7` / MCP SDK 2.3.0):** `seed.py`
 renders a native `mcp_servers.harpy_channels` block into every named profile's `config.yaml`
 (`url: http://worker:8787/mcp`, `protocol: legacy`, `trust: full`, `timeout: 300`, `headers:
@@ -356,8 +382,12 @@ the shared `turns.chat_with_recovery`), with the destination's request-context b
 it returns the answer (truncated to 8000 chars) and posts **nothing** to Telegram.
 `dispatch_to_channel(canal, acao)` runs the same kind of turn and then posts the result in the
 destination topic with `send_message(chat_id, result, message_thread_id=…)`; it returns a short
-confirmation. Hermes failures → `channel_call_failed`; Telegram send failure after the action ran
-→ `dispatch_delivery_failed` (the message states the action was executed). Logs:
+confirmation. Hermes failures → `channel_call_failed`; a stop requested for the source topic
+cancels the nested run too → `channel_call_cancelled`; Telegram send failure after the action ran
+→ `dispatch_delivery_failed` (the message states the action was executed). Nested turns are
+registered in `ActiveTurnRegistry` under the source topic key (`context.chat_id`,
+`context.message_thread_id`) so `/stop` for that topic cancels the parent turn and its in-flight
+nested channel turns together. Logs:
 `channel_tool tool=… profile=… outcome=ok`, `channel_tool_failed tool=… stage=hermes|telegram_send
 error_type=… status_code=…`, `mcp_tool_call tool=… profile=… outcome=ok|denied reason=…`,
 `mcp_tool_call_failed tool=… profile=… error_type=…` — never tokens, prompts, chat/user ids or
@@ -365,14 +395,21 @@ message text.
 
 ### 3. Hermes bridge (`src/worker/hermes.py`)
 
-- Endpoint: `POST {HERMES_BASE_URL}/p/{profile}/v1/chat/completions`, default
-  `HERMES_BASE_URL=http://hermes:8642`.
-- Headers: `Authorization: Bearer <HERMES_<PROFILE>_API_KEY>`, `Content-Type: application/json`,
-  `X-Hermes-Session-Id`, `X-Hermes-Session-Key`.
-- Body: `{"model": HERMES_MODEL_ALIAS, "messages": [{"role": "user", "content": text}], "stream": false}`.
+- Endpoints (runs API): `POST {HERMES_BASE_URL}/p/{profile}/v1/runs` (default
+  `HERMES_BASE_URL=http://hermes:8642`) returns `202 {"run_id", "status": "started"}`;
+  `GET .../v1/runs/{run_id}` is polled every `HERMES_RUN_POLL_INTERVAL_SECONDS` (default 0.25s)
+  until a terminal status (`completed` → `output`, `cancelled`/`interrupted` →
+  `HermesRunCancelled`, `failed` → `HermesError`); `POST .../v1/runs/{run_id}/stop` requests a
+  hard interrupt (200/202 accepted, 404/409 treated as already finished). `HERMES_TIMEOUT_SECONDS`
+  (default 300s) bounds the wait and triggers a best-effort stop before raising `HermesError`.
+- Headers/body: `Authorization: Bearer <HERMES_<PROFILE>_API_KEY>`, `Content-Type: application/json`,
+  `X-Hermes-Session-Key`; body `{"model": HERMES_MODEL_ALIAS, "input": text, "session_id": session_id}`.
   `HERMES_MODEL_ALIAS` defaults to `hermes-agent`, which matches the host profile's
   `API_SERVER_MODEL_NAME` (the "virtual model" alias) so Hermes runs each profile with the model
-  configured in that profile's `config.yaml`.
+  configured in that profile's `config.yaml`. `chat()` accepts `on_run_started(handle)` so the
+  worker can attach the run handle to its active turn before polling; the reply `output` is
+  returned stripped and still carries `MEDIA:`/`MEDIA_DOC:` lines untouched for the Telegram
+  client.
 - Request context: the worker prepends a `[HarpyBot request context]` block to the user message
   with `profile`, `telegram_user_id`, the resolved `workspace` path
   (`/workspaces/<telegram_user_id>`) and, for `casa`, `shared_workspace` (`/workspaces/shared/casa`).
@@ -403,6 +440,10 @@ Per SQS message (`MessageProcessor.handle_message`):
 4. Resolve and create the sender workspace: validate `telegram_user_id` (digits/alphanumeric
    only, path traversal rejected), `mkdir -p /workspaces/<telegram_user_id>` (plus
    `/workspaces/shared/casa` for `casa`) and build the workspace request-context block.
+   The turn is registered in `ActiveTurnRegistry` (when wired) and unregistered in a
+   `finally` block; `HermesRunCancelled` (from `/stop`) skips the Hermes reply and retry
+   policy, sends “Execution stopped.” in the same topic, deletes the SQS message and returns
+   outcome `stopped`.
 5. Start `ProcessingHeartbeat`: every `SQS_VISIBILITY_HEARTBEAT_SECONDS` (default 20 s) it calls
    `sqs.change_message_visibility(VisibilityTimeout=SQS_PROCESSING_VISIBILITY_SECONDS)` (default
    360 s) and refreshes the worker heartbeat file. This is required because `harpy-iac`'s queue
@@ -449,7 +490,9 @@ Loop (`Worker.run`): installs `SIGTERM`/`SIGINT` handlers that set a stop event 
 message is allowed to finish; a message interrupted by container stop is not deleted and is
 redelivered later), calls `poll_once` repeatedly (`receive_message(QueueUrl, MaxNumberOfMessages,
 WaitTimeSeconds, MessageSystemAttributeNames=["ApproximateReceiveCount"])`), and backs off
-`POLL_ERROR_BACKOFF_SECONDS` (default 5 s) after poll errors.
+`POLL_ERROR_BACKOFF_SECONDS` (default 5 s) after poll errors. It also starts/stops the
+`ControlListener` thread when `SQS_CONTROL_QUEUE_URL` is set (a listener failure is logged as
+`control_listener_failed` and the main poll loop keeps running).
 
 Healthcheck: `python -m worker.healthcheck` exits 0 when `WORKER_HEARTBEAT_PATH` (default
 `/tmp/worker-heartbeat`) was modified within `WORKER_HEARTBEAT_MAX_AGE_SECONDS` (default 90 s). The
@@ -578,7 +621,12 @@ the values live in the generated `.env` files (Hermes loads `$HERMES_HOME/.env` 
   the default profile template has no MCP placeholder and renders no `mcp_servers`;
   `platforms.api_server.enabled: true`, `platform_toolsets`, optional
   `terminal` (admin: `backend: local`, `cwd: /opt/data`), optional `agent.disabled_toolsets` (safe
-  profiles).
+  profiles). Every template carries the required `__COMPRESSION_BLOCK__` placeholder, rendered as
+  `compression.threshold_tokens: 120000` and `compression.proactive_prune_tokens: 48000` from the
+  constants in `seed.py` (a template without the placeholder fails the seed visibly). The admin
+  template carries the optional `__BROWSER_BLOCK__` placeholder, rendered as
+  `browser.cdp_url: <HARPY_BROWSER_CDP_URL>` when that env var is set (empty/placeholder omits the
+  block) so the browser endpoint survives container rebuilds.
 - `SOUL.md`: admin persona with the shutdown-signal procedure, workspace rules and admin-only
   add-ons/Docker autonomy guardrails (prebuilt images first, no unapproved builds, `--rm` and
   zero leftover temporary containers, strict `/addons/<name>/` Compose standard, plan-before-act
@@ -1145,8 +1193,15 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     multipart `sendPhoto`/`sendDocument` (caption, multiple media, >10 MB document, URL media,
     thread id), missing-file text fallback and inline base64 data images (single with caption,
     multiple, >10 MB document, invalid base64 replaced by notice without leaking the blob).
-  - `test_hermes.py` — request shape, headers, URL prefix, error mapping, safe `error_code`
-    extraction, session fork endpoint/error safety, slash-command detection, response extraction.
+  - `test_hermes.py` — runs API start/poll/stop request shape, headers, URL prefix, terminal
+    statuses (`completed` output with `MEDIA:`/`MEDIA_DOC:` untouched, `cancelled`/`interrupted`
+    → `HermesRunCancelled`, `failed`), safe error mapping and `error_code` extraction, timeout
+    best-effort stop, `on_run_started` handle/stop, `stop_run` status handling, session fork
+    endpoint/error safety, slash-command detection, response extraction.
+  - `test_control.py` — control payload validation branches, `ActiveTurnRegistry` topic/all
+    matching, pending stop before run start, already-stopping, retry after failure, nested-turn
+    keys, handle errors without leaking details, and `ControlListener` replies/deletion/stale/
+    invalid payloads/backoff/start-stop lifecycle.
   - `test_processor.py` — success ordering, typing refresh/stop, retry/poison-pill paths, local
     failure counter, visibility heartbeat, invalid payload discard, delete/visibility failures,
     activity file, privacy of logs, 409 `unknown_execution` auto-recovery (fork + retry, fresh
@@ -1154,16 +1209,19 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     command passthrough without context prefix, plus forum topics (topic-scoped session/key,
     topic context lines, `unassigned` defaults, typing/reply/poison-pill reply in the topic,
     topic-scoped 409 recovery, general-topic isolation), plus `tool_context_token` injection and
-    revocation (success, slash/non-topic turns, failures) and the `/newtopic` command (create +
-    register + reply in origin chat/topic, private-chat target inference, non-admin rejection,
-    invalid syntax, duplicate alias pre-check, Telegram failure, registration failure reporting
-    the created thread, message deletion and no Hermes call).
+    revocation (success, slash/non-topic turns, failures), `/newtopic` (create + register + reply
+    in origin chat/topic, private-chat target inference, non-admin rejection, invalid syntax,
+    duplicate alias pre-check, Telegram failure, registration failure reporting the created
+    thread, message deletion and no Hermes call), and out-of-band stop (in-flight cancellation
+    with topic confirmation, pre-start cancellation, confirmation failure, token revocation and
+    other-topic isolation).
   - `test_sessions.py` — active session id resolution (chat and topic), recovery id
     format/uniqueness, persisted override reload, corrupt/invalid state-file handling and
     in-memory degradation.
   - `test_worker.py` — receive kwargs (20 s long polling, `ApproximateReceiveCount`), batch
     processing, poll-error recovery, stop/signal handling, heartbeat failure logging, close,
-    tools-server start/stop lifecycle, bind-failure tolerance and heartbeat callback wiring.
+    tools-server start/stop lifecycle, bind-failure tolerance, control-listener start/stop
+    lifecycle and heartbeat callback wiring.
   - `test_healthcheck.py` — fresh/stale/missing heartbeat and env handling.
   - `test_hermes_seed.py` — DeepSeek primary + xAI Grok `fallback_providers` rendering for all
     profiles, DeepSeek-only mode when `XAI_API_KEY` is empty/placeholder, custom model/base URL
@@ -1171,7 +1229,10 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     (including isolated `partner`), toolset policies, workspace/add-ons prompt isolation,
     `HERMES_WRITE_SAFE_ROOT` seeding for every profile, native `mcp_servers.harpy_channels`
     rendering per named profile (per-profile bearer, `protocol: legacy`, `trust: full`, timeout) and
-    its absence on the default profile, env
+    its absence on the default profile, required `__COMPRESSION_BLOCK__` rendering
+    (`threshold_tokens: 120000`, `proactive_prune_tokens: 48000`) for every profile and reseed,
+    admin `__BROWSER_BLOCK__` rendering from `HARPY_BROWSER_CDP_URL` (omitted when unset,
+    placeholder ignored, invalid URL fails before writing), env
     modes (POSIX), declarative re-seed preserving memory/state, validation-before-write, CLI error
     output.
   - `test_local_proxy_config.py` — Caddyfile route, pinned Caddy image bound to `127.0.0.1:80:80`
@@ -1274,8 +1335,12 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   localhost must be free for Caddy (`127.0.0.1:80`). The installer/CLI requires Windows PowerShell
   5.1+ and needs no elevation for User PATH registration (Task Scheduler `SYSTEM`/AtStartup
   registration does require elevation).
-- **AWS/Telegram side:** `harpy-iac` deployed in `sa-east-1` with the `harpy-bot-queue` SQS queue
-  and the Telegram webhook registered; bot token from BotFather (`@harpy_leo_bot`). Minimal IAM
+- **AWS/Telegram side:** `harpy-iac` deployed in `sa-east-1` with the `harpy-bot-queue` and
+  `harpy-bot-control-queue` SQS queues and the Telegram webhook registered; bot token from
+  BotFather (`@harpy_leo_bot`). Set `SQS_CONTROL_QUEUE_URL` from
+  `terraform -chdir=infra output -raw sqs_control_queue_url` in `.env` (empty disables the
+  control listener) and `HARPY_BROWSER_CDP_URL` (optional, e.g. the addon endpoint
+  `http://172.19.0.240:9223`) to keep `browser.cdp_url` in the admin profile. Minimal IAM
   policy for the AWS user whose access key goes into `.env` (queue-only permissions):
 
   ```json
@@ -1292,6 +1357,16 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
           "sqs:ChangeMessageVisibility"
         ],
         "Resource": "arn:aws:sqs:sa-east-1:<AWS_ACCOUNT_ID>:harpy-bot-queue"
+      },
+      {
+        "Sid": "HarpyBotControlQueueConsume",
+        "Effect": "Allow",
+        "Action": [
+          "sqs:ReceiveMessage",
+          "sqs:DeleteMessage",
+          "sqs:GetQueueAttributes"
+        ],
+        "Resource": "arn:aws:sqs:sa-east-1:<AWS_ACCOUNT_ID>:harpy-bot-control-queue"
       }
     ]
   }
