@@ -32,6 +32,8 @@ DEFAULT_ERROR_REPLY_TEXT = (
     "Sorry, I could not process your message right now. "
     "Please try again in a few minutes."
 )
+DEFAULT_TELEGRAM_LONG_REPLY_THRESHOLD_CHARS = 3800
+MAX_TELEGRAM_LONG_REPLY_THRESHOLD_CHARS = 4096
 
 
 class ConfigError(Exception):
@@ -53,6 +55,7 @@ class Settings:
     telegram_timeout_seconds: float = 15.0
     telegram_send_interval_seconds: float = 1.0
     telegram_max_retries: int = 3
+    telegram_long_reply_threshold_chars: int = DEFAULT_TELEGRAM_LONG_REPLY_THRESHOLD_CHARS
     typing_interval_seconds: float = 4.0
 
     hermes_base_url: str = DEFAULT_HERMES_BASE_URL
@@ -114,6 +117,13 @@ class Settings:
                 source, "TELEGRAM_SEND_INTERVAL_SECONDS", 1.0, minimum=0.0
             ),
             telegram_max_retries=_integer(source, "TELEGRAM_MAX_RETRIES", 3, minimum=0),
+            telegram_long_reply_threshold_chars=_integer(
+                source,
+                "TELEGRAM_LONG_REPLY_THRESHOLD_CHARS",
+                DEFAULT_TELEGRAM_LONG_REPLY_THRESHOLD_CHARS,
+                minimum=1,
+                maximum=MAX_TELEGRAM_LONG_REPLY_THRESHOLD_CHARS,
+            ),
             typing_interval_seconds=_number(source, "TYPING_INTERVAL_SECONDS", 4.0, minimum=0.0),
             hermes_base_url=_optional(source, "HERMES_BASE_URL", DEFAULT_HERMES_BASE_URL),
             hermes_model_alias=_optional(source, "HERMES_MODEL_ALIAS", DEFAULT_HERMES_MODEL_ALIAS),

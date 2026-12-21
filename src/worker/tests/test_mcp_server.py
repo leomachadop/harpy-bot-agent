@@ -349,7 +349,7 @@ class _RecordingTelegram:
     def send_chat_action(self, chat_id, action="typing", *, message_thread_id=None) -> None:
         pass
 
-    def send_message(self, chat_id, text, *, message_thread_id=None) -> int:
+    def send_message(self, chat_id, text, *, message_thread_id=None, topic_label=None) -> int:
         self.messages.append((chat_id, text, message_thread_id))
         return 1
 

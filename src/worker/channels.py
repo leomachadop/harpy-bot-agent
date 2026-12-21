@@ -342,6 +342,7 @@ class ChannelTools:
                 destination.chat_id,
                 result_text,
                 message_thread_id=destination.message_thread_id,
+                topic_label=destination.name or destination.role,
             )
         except Exception as exc:  # noqa: BLE001 - surface a safe tool error
             logger.warning(

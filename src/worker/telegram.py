@@ -27,10 +27,13 @@ import mimetypes
 import os
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -42,6 +45,12 @@ TELEGRAM_MAX_PHOTO_BYTES = 10 * 1024 * 1024
 TELEGRAM_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 TELEGRAM_MAX_TOPIC_NAME_LENGTH = 128
 DEFAULT_API_BASE = "https://api.telegram.org"
+DEFAULT_MARKDOWN_TIMEZONE = "America/Sao_Paulo"
+LONG_REPLY_THRESHOLD_CHARS = 3800
+LONG_REPLY_PREVIEW_CHARS = 600
+MARKDOWN_MIME_TYPE = "text/markdown"
+_MARKDOWN_LABEL_MAX_CHARS = 40
+_SAO_PAULO_FALLBACK_TZ = timezone(timedelta(hours=-3), DEFAULT_MARKDOWN_TIMEZONE)
 
 _MEDIA_LINE_PREFIX = "MEDIA:"
 _MEDIA_DOC_LINE_PREFIX = "MEDIA_DOC:"
@@ -308,13 +317,25 @@ class TelegramClient:
         timeout_seconds: float = 15.0,
         send_interval_seconds: float = 1.0,
         max_retries: int = 3,
+        long_reply_threshold_chars: int = LONG_REPLY_THRESHOLD_CHARS,
+        timezone_name: str | None = None,
+        clock: Callable[[], datetime] | None = None,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        if (
+            isinstance(long_reply_threshold_chars, bool)
+            or not isinstance(long_reply_threshold_chars, int)
+            or long_reply_threshold_chars < 1
+        ):
+            raise ValueError("long_reply_threshold_chars must be a positive integer")
         self._token = bot_token
         self._api_base = api_base.rstrip("/")
         self._send_interval_seconds = max(0.0, send_interval_seconds)
         self._max_retries = max(0, max_retries)
+        self._long_reply_threshold_chars = long_reply_threshold_chars
+        self._timezone = _resolve_markdown_timezone(timezone_name)
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._sleep = sleep
         self._client = httpx.Client(
             timeout=httpx.Timeout(timeout_seconds, connect=min(5.0, timeout_seconds)),
@@ -483,26 +504,42 @@ class TelegramClient:
         text: str,
         *,
         message_thread_id: int | None = None,
+        reply_to_message_id: int | None = None,
+        topic_label: str | None = None,
     ) -> int:
-        """Send ``text`` (split when needed) and return the number of messages sent.
+        """Send ``text`` and return the number of Telegram messages sent.
+
+        Replies whose body exceeds the long-reply threshold (default 3800
+        UTF-16 units, or the Telegram 4096 limit) are delivered as a UTF-8
+        Markdown document (``harpy-<topic|general>-YYYYMMDD-HHMMSS.md``) with
+        a short plain-text caption; if ``sendDocument`` fails the original
+        text falls back to chunked ``sendMessage`` calls so nothing is lost.
 
         ``MEDIA:<path_or_url>`` directive lines and inline Markdown base64
         images (``![alt](data:image/...;base64,...)``) are extracted first. A
         short reply (<= 1024 UTF-16 units) with exactly one photo is delivered
         with that text as the photo ``caption``; otherwise the remaining text
-        is sent with ``sendMessage`` and each media item follows with
-        ``sendPhoto`` or ``sendDocument``. Missing local files fall back to
-        plain text lines so the reply is still delivered; invalid base64
-        images are replaced by a short notice and never sent as text. The
-        return value counts text chunks plus media messages.
+        is sent as text (or as the Markdown document when long) and each media
+        item follows with ``sendPhoto`` or ``sendDocument``. Missing local
+        files fall back to plain text lines so the reply is still delivered;
+        invalid base64 images are replaced by a short notice and never sent as
+        text. The return value counts delivered messages.
 
         ``message_thread_id`` targets a forum topic; it is omitted when ``None``
         so private chats, regular groups and the forum General topic keep
-        replying to the main chat history.
+        replying to the main chat history. ``reply_to_message_id`` and
+        ``topic_label`` (readable topic name/role used only in the Markdown
+        filename) are optional and omitted when ``None``.
         """
         tokens, has_media_line = _parse_media_lines(text)
         if not has_media_line:
-            return self._send_text(chat_id, text, message_thread_id=message_thread_id)
+            return self._send_text(
+                chat_id,
+                text,
+                message_thread_id=message_thread_id,
+                reply_to_message_id=reply_to_message_id,
+                topic_label=topic_label,
+            )
 
         kept_lines: list[str] = []
         media: list[_MediaItem] = []
@@ -533,27 +570,45 @@ class TelegramClient:
             and media[0].as_photo
             and body
             and utf16_length(body) <= TELEGRAM_MAX_CAPTION_LENGTH
+            and not self._exceeds_long_text_limit(body)
         ):
             self._send_media_item(
                 chat_id,
                 media[0],
                 caption=body,
                 message_thread_id=message_thread_id,
+                reply_to_message_id=reply_to_message_id,
             )
             return 1
 
         sent_chunks = 0
         if body:
             sent_chunks = self._send_text(
-                chat_id, body, message_thread_id=message_thread_id
+                chat_id,
+                body,
+                message_thread_id=message_thread_id,
+                reply_to_message_id=reply_to_message_id,
+                topic_label=topic_label,
             )
         for index, item in enumerate(media):
             if (body or index > 0) and self._send_interval_seconds > 0:
                 self._sleep(self._send_interval_seconds)
             self._send_media_item(
-                chat_id, item, caption=None, message_thread_id=message_thread_id
+                chat_id,
+                item,
+                caption=None,
+                message_thread_id=message_thread_id,
+                reply_to_message_id=reply_to_message_id,
             )
         return sent_chunks + len(media)
+
+    def _exceeds_long_text_limit(self, text: str) -> bool:
+        """True when the body exceeds the configured threshold or the 4096 limit."""
+        if utf16_length(text) > self._long_reply_threshold_chars:
+            return True
+        # Plain text is sent without parse_mode, so the final formatted payload
+        # equals the body; the check still guards any future formatted variant.
+        return utf16_length(_format_telegram_text(text)) > TELEGRAM_MAX_MESSAGE_LENGTH
 
     def _send_text(
         self,
@@ -561,6 +616,31 @@ class TelegramClient:
         text: str,
         *,
         message_thread_id: int | None = None,
+        reply_to_message_id: int | None = None,
+        topic_label: str | None = None,
+    ) -> int:
+        if self._exceeds_long_text_limit(text):
+            return self._send_long_text_document(
+                chat_id,
+                text,
+                message_thread_id=message_thread_id,
+                reply_to_message_id=reply_to_message_id,
+                topic_label=topic_label,
+            )
+        return self._send_text_chunks(
+            chat_id,
+            text,
+            message_thread_id=message_thread_id,
+            reply_to_message_id=reply_to_message_id,
+        )
+
+    def _send_text_chunks(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        message_thread_id: int | None = None,
+        reply_to_message_id: int | None = None,
     ) -> int:
         chunks = split_message(text)
         if not chunks:
@@ -572,10 +652,71 @@ class TelegramClient:
                 "link_preview_options": {"is_disabled": True},
             }
             _attach_thread(payload, message_thread_id)
+            _attach_reply_to(payload, reply_to_message_id)
             self._post("sendMessage", payload)
             if index < len(chunks) - 1 and self._send_interval_seconds > 0:
                 self._sleep(self._send_interval_seconds)
         return len(chunks)
+
+    def _send_long_text_document(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        message_thread_id: int | None = None,
+        reply_to_message_id: int | None = None,
+        topic_label: str | None = None,
+    ) -> int:
+        filename = self._markdown_document_name(
+            message_thread_id=message_thread_id, topic_label=topic_label
+        )
+        data = text.encode("utf-8")
+        caption = _build_markdown_caption(text, filename)
+        try:
+            self._send_attachment_bytes(
+                "sendDocument",
+                "document",
+                data,
+                filename,
+                MARKDOWN_MIME_TYPE,
+                chat_id,
+                caption=caption,
+                message_thread_id=message_thread_id,
+                reply_to_message_id=reply_to_message_id,
+            )
+            return 1
+        except TelegramError as exc:
+            logger.warning(
+                "long_reply_document_failed error_type=%s status_code=%s",
+                type(exc).__name__,
+                exc.status_code,
+            )
+            return self._send_text_chunks(
+                chat_id,
+                text,
+                message_thread_id=message_thread_id,
+                reply_to_message_id=reply_to_message_id,
+            )
+
+    def _markdown_document_name(
+        self,
+        *,
+        message_thread_id: int | None,
+        topic_label: str | None = None,
+    ) -> str:
+        label = _slugify_label(topic_label)
+        if not label:
+            label = (
+                f"topico-{message_thread_id}"
+                if message_thread_id is not None
+                else "general"
+            )
+        current = self._clock()
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=self._timezone)
+        else:
+            current = current.astimezone(self._timezone)
+        return f"harpy-{label}-{current.strftime('%Y%m%d-%H%M%S')}.md"
 
     def send_photo(
         self,
@@ -584,6 +725,7 @@ class TelegramClient:
         *,
         caption: str | None = None,
         message_thread_id: int | None = None,
+        reply_to_message_id: int | None = None,
     ) -> None:
         """Send a local image file (multipart/form-data) or an image URL."""
         self._send_attachment(
@@ -593,6 +735,7 @@ class TelegramClient:
             chat_id,
             caption=caption,
             message_thread_id=message_thread_id,
+            reply_to_message_id=reply_to_message_id,
         )
 
     def send_document(
@@ -602,6 +745,7 @@ class TelegramClient:
         *,
         caption: str | None = None,
         message_thread_id: int | None = None,
+        reply_to_message_id: int | None = None,
     ) -> None:
         """Send a local file (multipart/form-data) or a URL as a document."""
         self._send_attachment(
@@ -611,6 +755,7 @@ class TelegramClient:
             chat_id,
             caption=caption,
             message_thread_id=message_thread_id,
+            reply_to_message_id=reply_to_message_id,
         )
 
     def _send_media_item(
@@ -620,6 +765,7 @@ class TelegramClient:
         *,
         caption: str | None,
         message_thread_id: int | None,
+        reply_to_message_id: int | None = None,
     ) -> None:
         if item.data is not None:
             if item.as_photo:
@@ -635,6 +781,7 @@ class TelegramClient:
                 chat_id,
                 caption=caption,
                 message_thread_id=message_thread_id,
+                reply_to_message_id=reply_to_message_id,
             )
         elif item.as_photo:
             self.send_photo(
@@ -642,6 +789,7 @@ class TelegramClient:
                 item.path if item.path is not None else item.target,
                 caption=caption,
                 message_thread_id=message_thread_id,
+                reply_to_message_id=reply_to_message_id,
             )
         else:
             self.send_document(
@@ -649,6 +797,7 @@ class TelegramClient:
                 item.path if item.path is not None else item.target,
                 caption=caption,
                 message_thread_id=message_thread_id,
+                reply_to_message_id=reply_to_message_id,
             )
 
     def _send_attachment_bytes(
@@ -662,9 +811,11 @@ class TelegramClient:
         *,
         caption: str | None,
         message_thread_id: int | None,
+        reply_to_message_id: int | None = None,
     ) -> None:
         payload: dict[str, Any] = {"chat_id": chat_id}
         _attach_thread(payload, message_thread_id)
+        _attach_reply_to(payload, reply_to_message_id)
         if caption:
             payload["caption"] = caption
         form_data = {key: str(value) for key, value in payload.items()}
@@ -686,9 +837,11 @@ class TelegramClient:
         *,
         caption: str | None,
         message_thread_id: int | None,
+        reply_to_message_id: int | None = None,
     ) -> None:
         payload: dict[str, Any] = {"chat_id": chat_id}
         _attach_thread(payload, message_thread_id)
+        _attach_reply_to(payload, reply_to_message_id)
         if caption:
             payload["caption"] = caption
 
@@ -729,6 +882,87 @@ def _attach_thread(payload: dict[str, Any], message_thread_id: int | None) -> No
     ):
         raise ValueError("message_thread_id must be a positive integer")
     payload["message_thread_id"] = message_thread_id
+
+
+def _attach_reply_to(payload: dict[str, Any], reply_to_message_id: int | None) -> None:
+    """Add ``reply_to_message_id`` to a Bot API payload when a reply target exists."""
+    if reply_to_message_id is None:
+        return
+    if (
+        isinstance(reply_to_message_id, bool)
+        or not isinstance(reply_to_message_id, int)
+        or reply_to_message_id <= 0
+    ):
+        raise ValueError("reply_to_message_id must be a positive integer")
+    payload["reply_to_message_id"] = reply_to_message_id
+
+
+def _resolve_markdown_timezone(name: str | None) -> tzinfo:
+    """Resolve the Markdown filename timezone: explicit name, ``TZ``, or Sao Paulo."""
+    candidate = (name or "").strip()
+    if not candidate:
+        candidate = (os.environ.get("TZ") or "").strip() or DEFAULT_MARKDOWN_TIMEZONE
+    try:
+        return ZoneInfo(candidate)
+    except Exception:  # noqa: BLE001 - invalid key or missing tzdata
+        if candidate == DEFAULT_MARKDOWN_TIMEZONE:
+            return _SAO_PAULO_FALLBACK_TZ
+        logger.warning("markdown_timezone_unavailable")
+        try:
+            return ZoneInfo(DEFAULT_MARKDOWN_TIMEZONE)
+        except Exception:  # noqa: BLE001 - missing tzdata database
+            return _SAO_PAULO_FALLBACK_TZ
+
+
+def _slugify_label(raw: str | None) -> str:
+    """Return a safe lowercase ASCII filename label (``[a-z0-9-]``, max 40 chars)."""
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    normalized = unicodedata.normalize("NFKD", raw)
+    ascii_text = normalized.encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_text).strip("-")
+    slug = slug[:_MARKDOWN_LABEL_MAX_CHARS].strip("-")
+    return slug
+
+
+def _format_telegram_text(text: str) -> str:
+    """Return text as sent to Telegram; messages use plain text (no parse_mode)."""
+    return text
+
+
+def _truncate_preview(text: str, *, max_chars: int, max_utf16: int) -> str:
+    """Truncate a caption preview by code points and UTF-16 units, adding ``…``."""
+    if max_chars <= 0 or max_utf16 <= 0:
+        return ""
+    if len(text) <= max_chars and utf16_length(text) <= max_utf16:
+        return text
+    budget = max_utf16 - 1  # reserve one UTF-16 unit for the ellipsis
+    kept: list[str] = []
+    units = 0
+    for char in text:
+        if len(kept) >= max_chars - 1:
+            break
+        char_units = 2 if ord(char) > 0xFFFF else 1
+        if units + char_units > budget:
+            break
+        kept.append(char)
+        units += char_units
+    return "".join(kept).rstrip() + "…"
+
+
+def _build_markdown_caption(text: str, filename: str) -> str:
+    """Build the plain-text caption: response preview + attached-file notice (<= 1024)."""
+    notice = f"Full response attached: {filename}"
+    fixed_units = utf16_length(notice) + utf16_length("\n\n")
+    max_preview_units = TELEGRAM_MAX_CAPTION_LENGTH - fixed_units
+    preview = _truncate_preview(
+        text.strip(),
+        max_chars=LONG_REPLY_PREVIEW_CHARS,
+        max_utf16=max_preview_units,
+    )
+    if not preview:
+        return notice
+    return f"{preview}\n\n{notice}"
 
 
 def _retry_after_seconds(response: httpx.Response) -> float:

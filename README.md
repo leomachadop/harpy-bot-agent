@@ -92,8 +92,8 @@ from the repo/bundle folder or use `docker compose` directly.
 
 Each profile keeps its own sessions and credentials; profiles never see another profile's
 transcript or memory. The internal `default` profile only serves the API listener. Every profile
-is seeded with `compression.threshold_tokens: 120000` and `compression.proactive_prune_tokens:
-48000`; the admin profile keeps its `browser.cdp_url` when `HARPY_BROWSER_CDP_URL` is set in `.env`.
+is seeded with `compression.threshold_tokens: 80000` and `compression.proactive_prune_tokens:
+35000`; the admin profile keeps its `browser.cdp_url` when `HARPY_BROWSER_CDP_URL` is set in `.env`.
 The worker listens to the `harpy-bot-control-queue` (set `SQS_CONTROL_QUEUE_URL` from the
 `harpy-iac` Terraform output) to interrupt running turns out of band.
 

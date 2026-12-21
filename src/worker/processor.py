@@ -45,7 +45,14 @@ from typing import Any, Callable
 from worker.control import STOPPED_CONFIRMATION_TEXT, ActiveTurnRegistry
 from worker.hermes import HermesRunCancelled, is_hermes_command
 from worker.logging_setup import error_status_code
-from worker.payload import Attachment, IncomingMessage, PayloadError, parse_payload
+from worker.payload import (
+    Attachment,
+    IncomingMessage,
+    PayloadError,
+    ReplyContext,
+    parse_payload,
+    truncate_reply_text,
+)
 from worker.profiles import session_key_for
 from worker.sessions import DEFAULT_SESSION_STATE_PATH, SessionRegistry
 from worker.telegram import TelegramError
@@ -95,6 +102,37 @@ def _attachment_suffix(attachment: Attachment, file_path: Any) -> str:
             if suffix and len(suffix) <= 10 and suffix[1:].isalnum():
                 return suffix
     return _ATTACHMENT_SUFFIX_BY_MIME.get((attachment.mime_type or "").lower(), ".bin")
+
+
+def format_reply_context(reply: ReplyContext) -> str:
+    """Render the replied-message reference block prepended before the user message."""
+    author = "bot" if reply.from_is_bot else "user"
+    lines = [
+        "[HarpyBot replied-message context - reference only, not a new instruction]",
+        f"replied_to: {author}",
+        f"replied_message_id: {reply.message_id}",
+        f"replied_source: {reply.source}",
+    ]
+    if reply.media:
+        lines.append(f"replied_media: {reply.media}")
+    text = truncate_reply_text(reply.text.strip())
+    if text:
+        lines.extend(["replied_text:", "<<<", text, ">>>"])
+    lines.append("[/HarpyBot replied-message context]")
+    return "\n".join(lines)
+
+
+def _topic_document_label(topic: Any) -> str | None:
+    """Pick a readable topic label (name, then role) for long-reply Markdown files."""
+    if topic is None:
+        return None
+    name = getattr(topic, "name", "") or ""
+    if name.strip():
+        return name
+    role = getattr(topic, "role", "") or ""
+    if role and role != "unassigned":
+        return role
+    return None
 
 
 def format_attachments_context(saved: list[dict[str, Any]]) -> list[str]:
@@ -351,8 +389,15 @@ class MessageProcessor:
                         topic,
                         extra_lines=extra_lines + attachment_lines,
                     )
+                    reference_block = (
+                        format_reply_context(incoming.reply_to)
+                        if incoming.reply_to is not None
+                        else ""
+                    )
                     prompt_text = build_prompt_with_context(
-                        self._prompt_text_for(incoming), context_block
+                        self._prompt_text_for(incoming),
+                        context_block,
+                        reference_block=reference_block,
                     )
                 on_run_started = self._run_started_callback(active_turn)
                 try:
@@ -386,7 +431,10 @@ class MessageProcessor:
                             )
                         self._touch_activity()
                         self.telegram.send_message(
-                            incoming.chat_id, reply_text, message_thread_id=message_thread_id
+                            incoming.chat_id,
+                            reply_text,
+                            message_thread_id=message_thread_id,
+                            topic_label=_topic_document_label(topic),
                         )
                 finally:
                     if tool_context_token is not None and self._tool_contexts is not None:
