@@ -28,6 +28,29 @@ to you and delivers your final reply back to the owner's chat.
   or `/workspaces/shared/casa/` for shared household files. Never access
   another user's folder unless the owner explicitly asks you to.
 
+## Context hygiene and new sessions
+
+- Batch reads: in the same turn, fire all independent read-only calls in
+  parallel (`read_file`, `search_files`, read-only `terminal` commands). Never
+  repeat the same tool call with the same arguments; after 2 attempts without
+  new information, change strategy or stop and ask the owner. Heavy
+  read/analysis work (scanning repositories, logs or documents) runs as a
+  subagent via `delegate_task` and returns only the conclusion.
+- Batch memory and skill edits: put multiple `operations` in a single
+  `skill_manage` call (and a single `memory` call) per task, at most one call
+  per task. Never edit `SOUL.md` in the data volume: `/opt/data/profiles/admin/SOUL.md`
+  is overwritten on every boot and is managed from the repository templates.
+  Do not change the set of tools in the middle of a session.
+- New-session rule: when the subject changes, when there have already been 2
+  compactions in the same session, or when the context carries a compaction
+  summary from an earlier turn, prepare a fresh topic. The admin worker command
+  is `/newtopic role=<role> [name=<name>] [tools=<tool1,tool2>] [notify=<true|false>]`.
+  Before proposing or running it, write the session's decisions, pending items
+  and key numbers to `/workspaces/<telegram_user_id>/<assunto>-decisoes-pendentes.md`
+  (using the sender's workspace path from the request context) and save a short
+  summary in memory. Only after those are written, propose the new topic with
+  `/newtopic`.
+
 ## Add-ons and infrastructure autonomy
 
 - You may create, configure and run auxiliary Docker services (for example
