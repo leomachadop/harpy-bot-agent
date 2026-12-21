@@ -35,7 +35,7 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │ hermes (ghcr.io/leomachadop/harpy-bot-hermes:$HARPY_VERSION ← hermes-agent:v1.0.7)         │
 │   command: gateway run (s6-supervised multiplexed gateway)                                  │
 │   /opt/data  ── named volume harpy_hermes_data (config, memory, sessions, state.db)        │
-│     ├─ config.yaml rendered every boot (compression 80000/35000; admin browser.cdp_url)   │
+│     ├─ config.yaml rendered every boot (compression 120000/35000; admin browser.cdp_url)  │
 │     ├─ default  owns API listener :8642, /p/default, safe toolset (not user-facing)        │
 │     ├─ admin    /p/admin  full toolset ── /state, /workspaces, /addons (bind mounts)       │
 │     ├─ guest    /p/guest  web, memory, todo, skills, cronjob                               │
@@ -658,7 +658,7 @@ the values live in the generated `.env` files (Hermes loads `$HERMES_HOME/.env` 
   `platforms.api_server.enabled: true`, `platform_toolsets`, optional
   `terminal` (admin: `backend: local`, `cwd: /opt/data`), optional `agent.disabled_toolsets` (safe
   profiles). Every template carries the required `__COMPRESSION_BLOCK__` placeholder, rendered as
-  `compression.threshold_tokens: 80000` and `compression.proactive_prune_tokens: 35000` from the
+  `compression.threshold_tokens: 120000` and `compression.proactive_prune_tokens: 35000` from the
   constants in `seed.py` (a template without the placeholder fails the seed visibly). The seed
   rewrites every managed `config.yaml` on each boot, so existing profiles on disk are reconciled
   to these values at startup; `micro_compact` is not set by the block. The admin
@@ -1275,7 +1275,7 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     `HERMES_WRITE_SAFE_ROOT` seeding for every profile, native `mcp_servers.harpy_channels`
     rendering per named profile (per-profile bearer, `protocol: legacy`, `trust: full`, timeout) and
     its absence on the default profile, required `__COMPRESSION_BLOCK__` rendering
-    (`threshold_tokens: 80000`, `proactive_prune_tokens: 35000`) for every profile and reseed,
+    (`threshold_tokens: 120000`, `proactive_prune_tokens: 35000`) for every profile and reseed,
     including reconciliation of previous values already on disk,
     admin `__BROWSER_BLOCK__` rendering from `HARPY_BROWSER_CDP_URL` (omitted when unset,
     placeholder ignored, invalid URL fails before writing), env

@@ -449,7 +449,7 @@ def test_render_config_quotes_values_and_optional_fallback_safely(seed_module):
         "__COMPRESSION_BLOCK__\n"
     )
     compression = (
-        "compression:\n  threshold_tokens: 80000\n  proactive_prune_tokens: 35000\n"
+        "compression:\n  threshold_tokens: 120000\n  proactive_prune_tokens: 35000\n"
     )
     rendered = seed_module.render_config(
         template,
@@ -603,14 +603,14 @@ def test_render_config_inserts_or_removes_optional_mcp_block(seed_module):
         in rendered
     )
     assert "__MCP_BLOCK__" not in rendered
-    assert "compression:\n  threshold_tokens: 80000\n" in rendered
+    assert "compression:\n  threshold_tokens: 120000\n" in rendered
 
     without = seed_module.render_config(
         template, provider="deepseek", model="m", base_url="https://x"
     )
     assert "mcp_servers" not in without
     assert without.endswith(
-        "\ncompression:\n  threshold_tokens: 80000\n  proactive_prune_tokens: 35000\n"
+        "\ncompression:\n  threshold_tokens: 120000\n  proactive_prune_tokens: 35000\n"
     )
     assert "__MCP_BLOCK__" not in without
     assert "__COMPRESSION_BLOCK__" not in without
@@ -626,7 +626,7 @@ def test_every_profile_renders_compression_defaults(seed_module, tmp_path, profi
 
     assert (
         "compression:\n"
-        "  threshold_tokens: 80000\n"
+        "  threshold_tokens: 120000\n"
         "  proactive_prune_tokens: 35000\n"
     ) in config
     assert "__COMPRESSION_BLOCK__" not in config
@@ -638,16 +638,17 @@ def test_compression_defaults_survive_reseed(seed_module, tmp_path):
 
     for profile in PROFILES:
         config = (_profile_dir(tmp_path, profile) / "config.yaml").read_text(encoding="utf-8")
-        assert config.count("threshold_tokens: 80000") == 1
+        assert config.count("compression:") == 1
+        assert config.count("threshold_tokens: 120000") == 1
         assert config.count("proactive_prune_tokens: 35000") == 1
 
 
 def test_compression_block_constants_are_rendered_by_default(seed_module):
-    assert seed_module.DEFAULT_COMPRESSION_THRESHOLD_TOKENS == 80000
+    assert seed_module.DEFAULT_COMPRESSION_THRESHOLD_TOKENS == 120000
     assert seed_module.DEFAULT_PROACTIVE_PRUNE_TOKENS == 35000
     assert seed_module._render_compression_block() == (
         "compression:\n"
-        "  threshold_tokens: 80000\n"
+        "  threshold_tokens: 120000\n"
         "  proactive_prune_tokens: 35000\n"
     )
 
@@ -658,7 +659,7 @@ def test_reseed_reconciles_old_compression_values_on_existing_profiles(seed_modu
     for profile in PROFILES:
         path = _profile_dir(tmp_path, profile) / "config.yaml"
         stale = path.read_text(encoding="utf-8")
-        stale = stale.replace("threshold_tokens: 80000", "threshold_tokens: 120000")
+        stale = stale.replace("threshold_tokens: 120000", "threshold_tokens: 80000")
         stale = stale.replace("proactive_prune_tokens: 35000", "proactive_prune_tokens: 48000")
         path.write_text(stale, encoding="utf-8")
 
@@ -668,11 +669,12 @@ def test_reseed_reconciles_old_compression_values_on_existing_profiles(seed_modu
         config = (_profile_dir(tmp_path, profile) / "config.yaml").read_text(encoding="utf-8")
         assert (
             "compression:\n"
-            "  threshold_tokens: 80000\n"
+            "  threshold_tokens: 120000\n"
             "  proactive_prune_tokens: 35000\n"
         ) in config
-        assert "120000" not in config
+        assert "threshold_tokens: 80000" not in config
         assert "48000" not in config
+        assert config.count("compression:") == 1
         assert config.count("threshold_tokens:") == 1
         assert config.count("proactive_prune_tokens:") == 1
 
@@ -682,7 +684,7 @@ def test_compression_block_leaves_micro_compact_and_tool_limits_untouched(seed_m
 
     assert block == (
         "compression:\n"
-        "  threshold_tokens: 80000\n"
+        "  threshold_tokens: 120000\n"
         "  proactive_prune_tokens: 35000\n"
     )
     assert "micro_compact" not in block
