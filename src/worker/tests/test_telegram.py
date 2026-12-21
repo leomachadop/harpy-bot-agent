@@ -4,6 +4,7 @@ import base64
 import email
 import json
 import logging
+from datetime import datetime, timezone
 
 import httpx
 import pytest
@@ -11,6 +12,9 @@ import pytest
 from worker.logging_setup import configure_logging
 from worker.telegram import (
     INVALID_EMBEDDED_IMAGE_TEXT,
+    LONG_REPLY_PREVIEW_CHARS,
+    LONG_REPLY_THRESHOLD_CHARS,
+    MARKDOWN_MIME_TYPE,
     TELEGRAM_MAX_CAPTION_LENGTH,
     TELEGRAM_MAX_MESSAGE_LENGTH,
     TELEGRAM_MAX_PHOTO_BYTES,
@@ -167,16 +171,22 @@ def test_send_message_sends_single_chunk_without_waiting():
     }
 
 
-def test_send_message_splits_and_paces_chunks():
+def test_send_message_splits_and_paces_chunks_when_markdown_upload_fails():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/sendDocument"):
+            return httpx.Response(500, json={"ok": False})
+        return httpx.Response(200, json={"ok": True, "result": {}})
+
     sleeps: list[float] = []
-    client, recorded = _make_client(_ok, sleeps=sleeps, send_interval_seconds=1.5)
+    client, recorded = _make_client(handler, sleeps=sleeps, send_interval_seconds=1.5)
     text = "\n".join(["paragraph " * 60] * 8)
 
     sent = client.send_message(7, text)
 
-    assert sent == len(recorded) > 1
+    assert str(recorded[0].url).endswith("/sendDocument")
+    assert sent == len(recorded) - 1 > 1
     assert sleeps == [1.5] * (sent - 1)
-    sent_texts = [json.loads(request.content)["text"] for request in recorded]
+    sent_texts = [json.loads(request.content)["text"] for request in recorded[1:]]
     assert all(utf16_length(chunk) <= TELEGRAM_MAX_MESSAGE_LENGTH for chunk in sent_texts)
     assert sent_texts == split_message(text)
 
@@ -312,14 +322,21 @@ def test_send_chat_action_includes_message_thread_id_only_when_set():
 
 
 def test_split_topic_reply_keeps_message_thread_id_on_every_chunk():
-    client, recorded = _make_client(_ok, send_interval_seconds=0)
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/sendDocument"):
+            return httpx.Response(500, json={"ok": False})
+        return httpx.Response(200, json={"ok": True, "result": {}})
+
+    client, recorded = _make_client(handler, send_interval_seconds=0)
     text = "\n".join(["paragraph " * 60] * 8)
 
     sent = client.send_message(-100999, text, message_thread_id=42)
 
-    assert sent == len(recorded) > 1
+    assert sent == len(recorded) - 1 > 1
+    doc_fields, _doc_files = _parse_multipart(recorded[0])
+    assert doc_fields["message_thread_id"] == "42"
     assert all(
-        json.loads(request.content)["message_thread_id"] == 42 for request in recorded
+        json.loads(request.content)["message_thread_id"] == 42 for request in recorded[1:]
     )
 
 
@@ -894,3 +911,235 @@ def test_download_file_rejects_path_traversal(tmp_path):
 
     with pytest.raises(TelegramError):
         client.download_file("../secret", tmp_path / "out.jpg")
+
+
+# --- Long replies delivered as Markdown documents ---
+
+
+FIXED_UTC = datetime(2026, 12, 21, 15, 4, 5, tzinfo=timezone.utc)
+
+
+def _fixed_clock() -> datetime:
+    return FIXED_UTC
+
+
+def _long_markdown() -> str:
+    lines = [
+        f"- item {i}: **negrito** `codigo <{i}>` & [link](https://example.test/{i})"
+        for i in range(90)
+    ]
+    return "# Relatório\n\n" + "\n".join(lines)
+
+
+def _make_long_client(handler, **kwargs):
+    return _make_client(handler, clock=_fixed_clock, send_interval_seconds=0, **kwargs)
+
+
+def test_reply_at_threshold_stays_plain_text():
+    client, recorded = _make_long_client(_ok)
+    body = "a" * LONG_REPLY_THRESHOLD_CHARS
+
+    sent = client.send_message(99, body)
+
+    assert sent == 1
+    assert len(recorded) == 1
+    assert str(recorded[0].url).endswith("/sendMessage")
+    assert json.loads(recorded[0].content)["text"] == body
+
+
+def test_long_reply_is_sent_as_markdown_document_with_plain_caption():
+    client, recorded = _make_long_client(_ok)
+    body = _long_markdown()
+    assert utf16_length(body) > LONG_REPLY_THRESHOLD_CHARS
+
+    sent = client.send_message(99, body)
+
+    assert sent == 1
+    assert len(recorded) == 1
+    request = recorded[0]
+    assert str(request.url).endswith("/sendDocument")
+    fields, files = _parse_multipart(request)
+    assert fields["chat_id"] == "99"
+    assert "parse_mode" not in fields
+    assert "message_thread_id" not in fields
+    assert "reply_to_message_id" not in fields
+    filename = "harpy-general-20261221-120405.md"
+    assert files["document"] == (
+        filename,
+        MARKDOWN_MIME_TYPE,
+        body.encode("utf-8"),
+    )
+    caption = fields["caption"]
+    assert utf16_length(caption) <= TELEGRAM_MAX_CAPTION_LENGTH
+    assert caption.startswith("# Relatório\n\n- item 0:")
+    assert f"Full response attached: {filename}" in caption
+    preview = caption.split("\n\nFull response attached: ", 1)[0]
+    assert len(preview) <= LONG_REPLY_PREVIEW_CHARS
+    # Markdown is preserved verbatim in the file (no Telegram escaping).
+    assert b"**negrito**" in files["document"][2]
+    assert b"`codigo <0>`" in files["document"][2]
+    assert b"& [link](https://example.test/0)" in files["document"][2]
+
+
+def test_long_reply_document_preserves_thread_reply_and_sanitized_topic_name():
+    client, recorded = _make_long_client(_ok)
+    body = _long_markdown()
+
+    sent = client.send_message(
+        -100999,
+        body,
+        message_thread_id=42,
+        reply_to_message_id=777,
+        topic_label="../../Casa & Contas — 2026",
+    )
+
+    assert sent == 1
+    fields, files = _parse_multipart(recorded[0])
+    assert fields["chat_id"] == "-100999"
+    assert fields["message_thread_id"] == "42"
+    assert fields["reply_to_message_id"] == "777"
+    assert "parse_mode" not in fields
+    filename = "harpy-casa-contas-2026-20261221-120405.md"
+    assert filename in fields["caption"]
+    assert files["document"][0] == filename
+    assert "/" not in filename and "\\" not in filename and ".." not in filename
+
+
+def test_long_reply_document_in_topic_without_label_uses_topico_thread_id():
+    client, recorded = _make_long_client(_ok)
+
+    client.send_message(-100999, _long_markdown(), message_thread_id=42)
+
+    fields, files = _parse_multipart(recorded[0])
+    assert fields["message_thread_id"] == "42"
+    assert "reply_to_message_id" not in fields
+    assert files["document"][0] == "harpy-topico-42-20261221-120405.md"
+
+
+def test_long_reply_document_filename_uses_configured_timezone(monkeypatch):
+    client, recorded = _make_long_client(_ok, timezone_name="America/Manaus")
+    client.send_message(99, _long_markdown())
+    _fields, files = _parse_multipart(recorded[0])
+    assert files["document"][0] == "harpy-general-20261221-110405.md"
+
+    monkeypatch.setenv("TZ", "America/Manaus")
+    env_client, env_recorded = _make_long_client(_ok)
+    env_client.send_message(99, _long_markdown())
+    _fields, env_files = _parse_multipart(env_recorded[0])
+    assert env_files["document"][0] == "harpy-general-20261221-110405.md"
+
+
+def test_long_reply_caption_respects_utf16_limit_with_emoji_preview():
+    client, recorded = _make_long_client(_ok)
+    body = "😀" * 3000  # 6000 UTF-16 units
+
+    sent = client.send_message(99, body)
+
+    assert sent == 1
+    fields, files = _parse_multipart(recorded[0])
+    caption = fields["caption"]
+    assert utf16_length(caption) <= TELEGRAM_MAX_CAPTION_LENGTH
+    assert "Full response attached:" in caption
+    assert "…" in caption
+    preview = caption.split("\n\nFull response attached: ", 1)[0]
+    assert set(preview) <= {"😀", "…"}
+    assert len(preview) <= LONG_REPLY_PREVIEW_CHARS
+    assert files["document"][2] == body.encode("utf-8")
+
+
+def test_long_reply_threshold_is_configurable_and_4096_is_a_hard_limit():
+    client, recorded = _make_long_client(_ok, long_reply_threshold_chars=100)
+    client.send_message(1, "b" * 100)
+    assert str(recorded[-1].url).endswith("/sendMessage")
+    client.send_message(1, "b" * 101)
+    assert str(recorded[-1].url).endswith("/sendDocument")
+
+    big_client, big_recorded = _make_long_client(_ok, long_reply_threshold_chars=5000)
+    big_client.send_message(1, "c" * TELEGRAM_MAX_MESSAGE_LENGTH)
+    assert str(big_recorded[-1].url).endswith("/sendMessage")
+    big_client.send_message(1, "c" * (TELEGRAM_MAX_MESSAGE_LENGTH + 1))
+    assert str(big_recorded[-1].url).endswith("/sendDocument")
+
+
+@pytest.mark.parametrize("threshold", [0, -1, True, "3800"])
+def test_long_reply_threshold_rejects_invalid_values(threshold):
+    with pytest.raises(ValueError):
+        TelegramClient(BOT_TOKEN, long_reply_threshold_chars=threshold)
+
+
+def test_long_reply_document_failure_falls_back_to_chunked_text(caplog):
+    body = "linha de conteúdo " * 400  # > 4096 and > 3800
+    secret_marker = "SEGREDO-QUE-NAO-PODE-VAZAR"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/sendDocument"):
+            return httpx.Response(500, json={"ok": False, "description": secret_marker})
+        return httpx.Response(200, json={"ok": True, "result": {}})
+
+    client, recorded = _make_long_client(handler)
+    text = f"{body}\n{secret_marker}"
+
+    with caplog.at_level("WARNING"):
+        sent = client.send_message(-100999, text, message_thread_id=42, reply_to_message_id=55)
+
+    expected_chunks = split_message(text)
+    assert len(expected_chunks) > 1
+    assert sent == len(expected_chunks)
+    assert str(recorded[0].url).endswith("/sendDocument")
+    assert len(recorded) == 1 + len(expected_chunks)
+    for request, chunk in zip(recorded[1:], expected_chunks):
+        assert str(request.url).endswith("/sendMessage")
+        payload = json.loads(request.content)
+        assert payload["text"] == chunk
+        assert utf16_length(chunk) <= TELEGRAM_MAX_MESSAGE_LENGTH
+        assert payload["message_thread_id"] == 42
+        assert payload["reply_to_message_id"] == 55
+    assert "long_reply_document_failed" in caplog.text
+    assert secret_marker not in caplog.text
+    assert BOT_TOKEN not in caplog.text
+
+
+def test_long_reply_with_single_photo_sends_markdown_then_photo(tmp_path):
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(b"png")
+    client, recorded = _make_long_client(_ok)
+    body = _long_markdown()
+
+    sent = client.send_message(
+        -100999,
+        f"{body}\nMEDIA:{photo}",
+        message_thread_id=42,
+        reply_to_message_id=66,
+        topic_label="Financeiro",
+    )
+
+    assert sent == 2
+    assert len(recorded) == 2
+    assert str(recorded[0].url).endswith("/sendDocument")
+    doc_fields, doc_files = _parse_multipart(recorded[0])
+    assert doc_fields["message_thread_id"] == "42"
+    assert doc_fields["reply_to_message_id"] == "66"
+    assert doc_files["document"][0] == "harpy-financeiro-20261221-120405.md"
+    assert doc_files["document"][2] == body.encode("utf-8")
+    assert str(recorded[1].url).endswith("/sendPhoto")
+    photo_fields, _photo_files = _parse_multipart(recorded[1])
+    assert photo_fields == {
+        "chat_id": "-100999",
+        "message_thread_id": "42",
+        "reply_to_message_id": "66",
+    }
+
+
+def test_short_reply_with_explicit_media_doc_is_not_converted(tmp_path):
+    document = tmp_path / "report.pdf"
+    document.write_bytes(b"%PDF-1.4 fake")
+    client, recorded = _make_long_client(_ok)
+
+    sent = client.send_message(-100999, f"Report\nMEDIA_DOC:{document}", message_thread_id=42)
+
+    assert sent == 2
+    assert str(recorded[0].url).endswith("/sendMessage")
+    assert json.loads(recorded[0].content)["text"] == "Report"
+    assert str(recorded[1].url).endswith("/sendDocument")
+    _fields, files = _parse_multipart(recorded[1])
+    assert files["document"][0] == "report.pdf"

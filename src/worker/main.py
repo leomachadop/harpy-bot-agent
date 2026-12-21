@@ -33,6 +33,7 @@ def build_worker(settings: Settings) -> Worker:
         timeout_seconds=settings.telegram_timeout_seconds,
         send_interval_seconds=settings.telegram_send_interval_seconds,
         max_retries=settings.telegram_max_retries,
+        long_reply_threshold_chars=settings.telegram_long_reply_threshold_chars,
     )
     clients = {
         profile: HermesClient(

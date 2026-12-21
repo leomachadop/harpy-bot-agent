@@ -26,6 +26,7 @@ def test_from_env_applies_defaults():
     assert settings.control_poll_error_backoff_seconds == 5.0
     assert settings.control_stop_max_age_seconds == 60.0
     assert settings.telegram_send_interval_seconds == 1.0
+    assert settings.telegram_long_reply_threshold_chars == 3800
     assert settings.typing_interval_seconds == 4.0
     assert settings.heartbeat_path == "/tmp/worker-heartbeat"
     assert settings.workspaces_root == "/workspaces"
@@ -75,6 +76,7 @@ def test_from_env_parses_overrides():
             "ACTIVITY_FILE_PATH": "/state/activity.heartbeat",
             "WORKSPACES_ROOT": "/custom/workspaces",
             "HERMES_SESSION_STATE_PATH": "/state/sessions.json",
+            "TELEGRAM_LONG_REPLY_THRESHOLD_CHARS": "2500",
             "LOG_LEVEL": "debug",
         }
     )
@@ -94,6 +96,7 @@ def test_from_env_parses_overrides():
     assert settings.activity_file_path == "/state/activity.heartbeat"
     assert settings.workspaces_root == "/custom/workspaces"
     assert settings.session_state_path == "/state/sessions.json"
+    assert settings.telegram_long_reply_threshold_chars == 2500
     assert settings.log_level == "DEBUG"
 
 
@@ -161,6 +164,9 @@ def test_short_hermes_key_is_rejected_without_leaking_value():
         ("CONTROL_MAX_MESSAGES", "11"),
         ("CONTROL_POLL_ERROR_BACKOFF_SECONDS", "-1"),
         ("CONTROL_STOP_MAX_AGE_SECONDS", "-1"),
+        ("TELEGRAM_LONG_REPLY_THRESHOLD_CHARS", "0"),
+        ("TELEGRAM_LONG_REPLY_THRESHOLD_CHARS", "4097"),
+        ("TELEGRAM_LONG_REPLY_THRESHOLD_CHARS", "not-a-number-secret"),
     ],
 )
 def test_invalid_numeric_values_are_rejected_safely(name, value):

@@ -44,7 +44,7 @@ class FakeTelegram:
     def send_chat_action(self, chat_id, action="typing", *, message_thread_id=None):
         pass
 
-    def send_message(self, chat_id, text, *, message_thread_id=None):
+    def send_message(self, chat_id, text, *, message_thread_id=None, topic_label=None):
         self.messages.append((chat_id, text))
         return 1
 

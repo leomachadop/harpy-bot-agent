@@ -256,3 +256,161 @@ def test_payload_with_attachments_still_rejects_blank_text_when_attachments_miss
     with pytest.raises(PayloadError) as excinfo:
         parse_payload(json.dumps(make_payload(text="  ")))
     assert excinfo.value.reason == "invalid_text"
+
+
+# --- Optional reply_to context ---
+
+
+def test_reply_to_defaults_to_none_when_absent():
+    message = parse_payload(json.dumps(make_payload()))
+
+    assert message.reply_to is None
+
+
+def test_parses_reply_to_bot_message_with_media():
+    payload = make_payload(
+        reply_to={
+            "message_id": 321,
+            "from_is_bot": True,
+            "source": "caption",
+            "text": "Resumo longo",
+            "media": "[documento: harpy-admin-20261221-120000.md]",
+        }
+    )
+
+    message = parse_payload(json.dumps(payload))
+
+    assert message.reply_to is not None
+    assert message.reply_to.message_id == 321
+    assert message.reply_to.from_is_bot is True
+    assert message.reply_to.source == "caption"
+    assert message.reply_to.text == "Resumo longo"
+    assert message.reply_to.media == "[documento: harpy-admin-20261221-120000.md]"
+
+
+def test_parses_reply_to_quote_and_media_only_contexts():
+    quoted = parse_payload(
+        json.dumps(
+            make_payload(
+                reply_to={
+                    "message_id": 10,
+                    "from_is_bot": False,
+                    "source": "quote",
+                    "text": "trecho selecionado",
+                }
+            )
+        )
+    )
+    media_only = parse_payload(
+        json.dumps(
+            make_payload(
+                reply_to={
+                    "message_id": 11,
+                    "from_is_bot": False,
+                    "source": "media",
+                    "text": "",
+                    "media": "[foto]",
+                }
+            )
+        )
+    )
+
+    assert quoted.reply_to is not None and quoted.reply_to.source == "quote"
+    assert quoted.reply_to.media is None
+    assert media_only.reply_to is not None
+    assert media_only.reply_to.source == "media"
+    assert media_only.reply_to.text == ""
+    assert media_only.reply_to.media == "[foto]"
+
+
+def test_reply_to_text_is_truncated_defensively_to_800_characters():
+    payload = make_payload(
+        reply_to={
+            "message_id": 12,
+            "from_is_bot": True,
+            "source": "text",
+            "text": "x" * 1000,
+        }
+    )
+
+    message = parse_payload(json.dumps(payload))
+
+    assert message.reply_to is not None
+    assert len(message.reply_to.text) == 800
+    assert message.reply_to.text.endswith("…")
+
+
+@pytest.mark.parametrize(
+    "reply_to",
+    [
+        "not-an-object",
+        123,
+        [],
+        {"message_id": 1, "from_is_bot": False, "source": "text"},
+        {"message_id": 0, "from_is_bot": False, "source": "text", "text": "oi"},
+        {"message_id": True, "from_is_bot": False, "source": "text", "text": "oi"},
+        {"message_id": "1", "from_is_bot": False, "source": "text", "text": "oi"},
+        {"message_id": 1, "from_is_bot": "yes", "source": "text", "text": "oi"},
+        {"message_id": 1, "from_is_bot": False, "source": "external", "text": "oi"},
+        {"message_id": 1, "from_is_bot": False, "source": "text", "text": 42},
+        {"message_id": 1, "from_is_bot": False, "source": "text", "text": "   "},
+        {"message_id": 1, "from_is_bot": False, "source": "media", "text": ""},
+        {
+            "message_id": 1,
+            "from_is_bot": False,
+            "source": "photo",
+            "text": "oi",
+            "media": "   ",
+        },
+        {
+            "message_id": 1,
+            "from_is_bot": False,
+            "source": "text",
+            "text": "oi",
+            "media": 123,
+        },
+    ],
+)
+def test_malformed_reply_to_is_ignored_without_discarding_message(reply_to):
+    message = parse_payload(json.dumps(make_payload(text="mensagem válida", reply_to=reply_to)))
+
+    assert message.reply_to is None
+    assert message.text == "mensagem válida"
+
+
+def test_reply_to_from_is_bot_defaults_to_false_when_omitted():
+    message = parse_payload(
+        json.dumps(
+            make_payload(
+                reply_to={"message_id": 13, "source": "text", "text": "texto citado"}
+            )
+        )
+    )
+
+    assert message.reply_to is not None
+    assert message.reply_to.from_is_bot is False
+
+
+def test_reply_to_ignores_nested_fields():
+    message = parse_payload(
+        json.dumps(
+            make_payload(
+                reply_to={
+                    "message_id": 14,
+                    "from_is_bot": False,
+                    "source": "text",
+                    "text": "resposta direta",
+                    "reply_to": {
+                        "message_id": 9,
+                        "from_is_bot": True,
+                        "source": "text",
+                        "text": "mensagem aninhada",
+                    },
+                }
+            )
+        )
+    )
+
+    assert message.reply_to is not None
+    assert message.reply_to.message_id == 14
+    assert message.reply_to.text == "resposta direta"

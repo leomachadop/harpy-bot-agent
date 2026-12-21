@@ -17,6 +17,9 @@ PROFILES: tuple[str, ...] = ("admin", "guest", "casa", "partner")
 CHAT_TYPES: tuple[str, ...] = ("private", "group", "supergroup")
 ATTACHMENT_KINDS: tuple[str, ...] = ("photo", "document")
 MAX_ATTACHMENTS = 10
+MAX_REPLY_TEXT_CHARS = 800
+REPLY_TRUNCATION_SUFFIX = "…"
+REPLY_SOURCES: tuple[str, ...] = ("quote", "text", "caption", "media")
 
 
 class PayloadError(Exception):
@@ -42,6 +45,24 @@ class Attachment:
 
 
 @dataclass(frozen=True)
+class ReplyContext:
+    """One-level context of the message the sender directly replied to."""
+
+    message_id: int
+    from_is_bot: bool
+    source: str
+    text: str
+    media: str | None = None
+
+
+def truncate_reply_text(text: str) -> str:
+    """Cap quoted text at ``MAX_REPLY_TEXT_CHARS`` code points with an ellipsis."""
+    if len(text) <= MAX_REPLY_TEXT_CHARS:
+        return text
+    return text[: MAX_REPLY_TEXT_CHARS - 1] + REPLY_TRUNCATION_SUFFIX
+
+
+@dataclass(frozen=True)
 class IncomingMessage:
     """Validated v=1 message from ``harpy-bot-queue``."""
 
@@ -55,6 +76,7 @@ class IncomingMessage:
     telegram_user_id: str = ""
     message_thread_id: int | None = None
     attachments: tuple[Attachment, ...] = ()
+    reply_to: ReplyContext | None = None
 
     def __post_init__(self) -> None:
         if not self.telegram_user_id:
@@ -117,6 +139,8 @@ def parse_payload(body: str | bytes | None) -> IncomingMessage:
     if not isinstance(raw_update, dict):
         raise PayloadError("invalid_raw_update")
 
+    reply_to = _parse_reply_to(data.get("reply_to"))
+
     return IncomingMessage(
         profile=profile,
         chat_id=chat_id,
@@ -128,6 +152,7 @@ def parse_payload(body: str | bytes | None) -> IncomingMessage:
         telegram_user_id=telegram_user_id,
         message_thread_id=message_thread_id,
         attachments=attachments,
+        reply_to=reply_to,
     )
 
 
@@ -194,3 +219,40 @@ def _optional_positive_int(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise PayloadError("invalid_attachments")
     return value
+
+
+def _parse_reply_to(raw: Any) -> ReplyContext | None:
+    """Validate the optional ``reply_to`` context; absent or malformed means none.
+
+    Reply context is non-essential reference metadata, so a malformed object
+    never discards the user's message. Nested replies are never followed.
+    """
+    if not isinstance(raw, dict):
+        return None
+    message_id = raw.get("message_id")
+    if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0:
+        return None
+    from_is_bot = raw.get("from_is_bot", False)
+    if not isinstance(from_is_bot, bool):
+        return None
+    source = raw.get("source")
+    if not isinstance(source, str) or source not in REPLY_SOURCES:
+        return None
+    text = raw.get("text")
+    if not isinstance(text, str):
+        return None
+    media = raw.get("media")
+    if media is not None:
+        if not isinstance(media, str) or not media.strip():
+            return None
+        media = media.strip()
+    text = truncate_reply_text(text.strip())
+    if not text and not media:
+        return None
+    return ReplyContext(
+        message_id=message_id,
+        from_is_bot=from_is_bot,
+        source=source,
+        text=text,
+        media=media,
+    )

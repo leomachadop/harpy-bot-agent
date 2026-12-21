@@ -122,8 +122,9 @@ def format_workspace_context(context: WorkspaceContext) -> str:
     return "\n".join(lines)
 
 
-def build_prompt_with_context(text: str, context_block: str) -> str:
-    """Prepend the context block to the user's message."""
-    if not context_block:
-        return text
-    return f"{context_block}\n\n{text}"
+def build_prompt_with_context(
+    text: str, context_block: str, *, reference_block: str = ""
+) -> str:
+    """Prepend the context block (and optional reference block) to the user's message."""
+    parts = [part for part in (context_block, reference_block, text) if part]
+    return "\n\n".join(parts)

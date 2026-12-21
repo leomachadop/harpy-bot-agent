@@ -66,11 +66,15 @@ class FakeTelegram:
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
         self.messages: list[tuple[int, str, int | None]] = []
+        self.topic_labels: list[str | None] = []
 
-    def send_message(self, chat_id: int, text: str, *, message_thread_id=None) -> int:
+    def send_message(
+        self, chat_id: int, text: str, *, message_thread_id=None, topic_label=None
+    ) -> int:
         if self.fail:
             raise RuntimeError("telegram down")
         self.messages.append((chat_id, text, message_thread_id))
+        self.topic_labels.append(topic_label)
         return 1
 
 
@@ -289,6 +293,7 @@ def test_dispatch_to_channel_runs_turn_and_posts_result_in_destination_topic(set
     assert "channel_request: dispatch_to_channel" in prompt_text
     assert prompt_text.endswith(ACTION)
     assert telegram.messages == [(FORUM_CHAT, "Resultado da ação", 43)]
+    assert telegram.topic_labels == ["WhatsApp"]
     assert "posted" in result
     assert "whatsapp" in result
 
