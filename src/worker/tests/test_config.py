@@ -34,6 +34,7 @@ def test_from_env_applies_defaults():
     assert settings.tools_server_host == "0.0.0.0"
     assert settings.tools_server_port == 8787
     assert settings.tool_context_ttl_seconds == 900.0
+    assert settings.harpy_power_dir == "/run/harpy-power"
     assert settings.hermes_api_keys == {
         "admin": BASE_ENV["HERMES_ADMIN_API_KEY"],
         "guest": BASE_ENV["HERMES_GUEST_API_KEY"],
@@ -77,6 +78,7 @@ def test_from_env_parses_overrides():
             "WORKSPACES_ROOT": "/custom/workspaces",
             "HERMES_SESSION_STATE_PATH": "/state/sessions.json",
             "TELEGRAM_LONG_REPLY_THRESHOLD_CHARS": "2500",
+            "HARPY_POWER_DIR": "/custom/power",
             "LOG_LEVEL": "debug",
         }
     )
@@ -97,6 +99,7 @@ def test_from_env_parses_overrides():
     assert settings.workspaces_root == "/custom/workspaces"
     assert settings.session_state_path == "/state/sessions.json"
     assert settings.telegram_long_reply_threshold_chars == 2500
+    assert settings.harpy_power_dir == "/custom/power"
     assert settings.log_level == "DEBUG"
 
 

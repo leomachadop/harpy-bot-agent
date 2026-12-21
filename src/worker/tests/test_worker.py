@@ -4,6 +4,7 @@ import logging
 import os
 import time
 
+from worker.control import StopAllBarrier
 from worker.processor import MessageProcessor
 from worker.profiles import ProfileRouter
 from worker.tests.conftest import make_sqs_message
@@ -95,7 +96,7 @@ def test_poll_once_uses_long_polling_contract(settings):
             "QueueUrl": settings.sqs_queue_url,
             "MaxNumberOfMessages": 1,
             "WaitTimeSeconds": 20,
-            "MessageSystemAttributeNames": ["ApproximateReceiveCount"],
+            "MessageSystemAttributeNames": ["ApproximateReceiveCount", "SentTimestamp"],
         }
     ]
     assert telegram.messages == [(123456789, "reply")]
@@ -365,3 +366,61 @@ def test_close_stops_control_listener(settings, caplog):
     assert listener.stop_calls == 1
     assert "control_listener_stop_failed" in caplog.text
     assert worker.control_listener is None
+
+
+def test_poll_once_discards_messages_queued_before_stop_all(settings, caplog):
+    stale = make_sqs_message(receipt_handle="rh-stale", message_id="m-stale")
+    stale["Attributes"]["SentTimestamp"] = str(1_699_999_000_000)
+    fresh = make_sqs_message(receipt_handle="rh-fresh", message_id="m-fresh")
+    fresh["Attributes"]["SentTimestamp"] = str(1_700_000_001_000)
+    sqs = FakeSqsLoop([{"Messages": [stale, fresh]}])
+    barrier = StopAllBarrier()
+    barrier.record(1_700_000_000.0)
+    telegram = FakeTelegram()
+    worker = Worker(
+        settings,
+        sqs=sqs,
+        telegram=telegram,
+        router=FakeRouter(),
+        stop_all_barrier=barrier,
+    )
+
+    with caplog.at_level(logging.INFO, logger="worker.loop"):
+        processed = worker.poll_once()
+
+    assert processed == 1
+    assert sqs.deleted == ["rh-stale", "rh-fresh"]
+    assert telegram.messages == [(123456789, "reply")]
+    assert "message_discarded reason=stop_all" in caplog.text
+
+
+def test_poll_once_without_barrier_processes_messages_normally(settings):
+    sqs = FakeSqsLoop([{"Messages": [make_sqs_message(receipt_handle="rh-1")]}])
+    worker, telegram, _router = _worker(settings, sqs)
+
+    assert worker.poll_once() == 1
+    assert telegram.messages == [(123456789, "reply")]
+
+
+def test_processor_discards_message_invalidated_by_stop_all(settings, caplog):
+    stale = make_sqs_message(receipt_handle="rh-stale", message_id="m-stale")
+    stale["Attributes"]["SentTimestamp"] = str(1_699_999_000_000)
+    sqs = FakeSqsLoop()
+    telegram = FakeTelegram()
+    barrier = StopAllBarrier()
+    barrier.record(1_700_000_000.0)
+    processor = MessageProcessor(
+        settings,
+        sqs,
+        telegram,
+        FakeRouter(),
+        stop_all_barrier=barrier,
+    )
+
+    with caplog.at_level(logging.INFO, logger="worker.processor"):
+        outcome = processor.handle_message(stale)
+
+    assert outcome == "discarded_stop_all"
+    assert sqs.deleted == ["rh-stale"]
+    assert telegram.messages == []
+    assert "message_discarded reason=stop_all profile=admin" in caplog.text

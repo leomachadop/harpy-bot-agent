@@ -22,6 +22,7 @@ DEFAULT_WORKSPACES_ROOT = "/workspaces"
 DEFAULT_SESSION_STATE_PATH = "/state/hermes-sessions.json"
 DEFAULT_TOOLS_SERVER_HOST = "0.0.0.0"
 DEFAULT_TOOLS_SERVER_PORT = 8787
+DEFAULT_HARPY_POWER_DIR = "/run/harpy-power"
 DEFAULT_TOOL_CONTEXT_TTL_SECONDS = 900.0
 DEFAULT_HERMES_RUN_POLL_INTERVAL_SECONDS = 0.25
 DEFAULT_CONTROL_WAIT_TIME_SECONDS = 20
@@ -87,6 +88,7 @@ class Settings:
     tools_server_host: str = DEFAULT_TOOLS_SERVER_HOST
     tools_server_port: int = DEFAULT_TOOLS_SERVER_PORT
     tool_context_ttl_seconds: float = DEFAULT_TOOL_CONTEXT_TTL_SECONDS
+    harpy_power_dir: str = DEFAULT_HARPY_POWER_DIR
     log_level: str = "INFO"
 
     @classmethod
@@ -202,6 +204,7 @@ class Settings:
             tool_context_ttl_seconds=_number(
                 source, "TOOL_CONTEXT_TTL_SECONDS", DEFAULT_TOOL_CONTEXT_TTL_SECONDS, minimum=1.0
             ),
+            harpy_power_dir=_optional(source, "HARPY_POWER_DIR", DEFAULT_HARPY_POWER_DIR),
             log_level=_optional(source, "LOG_LEVEL", "INFO").upper(),
         )
 

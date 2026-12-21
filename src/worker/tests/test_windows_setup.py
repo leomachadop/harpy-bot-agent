@@ -274,7 +274,7 @@ def test_run_harpy_script_has_required_features():
     assert "--build" not in script
     # Host data directories are created when missing and never deleted.
     assert "Initialize-HostDataDirectories" in script
-    assert '@("state", "workspaces", "addons")' in script
+    assert '@("state", "workspaces", "addons", "power")' in script
 
     # 4. Idempotent Task Scheduler setup with -SkipTasks.
     assert "$SkipTasks" in script

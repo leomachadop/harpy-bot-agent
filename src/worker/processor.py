@@ -42,7 +42,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from worker.control import STOPPED_CONFIRMATION_TEXT, ActiveTurnRegistry
+from worker.control import (
+    STOPPED_CONFIRMATION_TEXT,
+    ActiveTurnRegistry,
+    StopAllBarrier,
+    extract_sent_timestamp_ms,
+)
 from worker.hermes import HermesRunCancelled, is_hermes_command
 from worker.logging_setup import error_status_code
 from worker.payload import (
@@ -285,6 +290,7 @@ class MessageProcessor:
         topic_registry: TopicRegistry | None = None,
         tool_contexts: Any | None = None,
         active_turns: ActiveTurnRegistry | None = None,
+        stop_all_barrier: StopAllBarrier | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
@@ -299,8 +305,16 @@ class MessageProcessor:
         )
         self._tool_contexts = tool_contexts
         self._active_turns = active_turns
+        self._stop_all_barrier = stop_all_barrier
         self._failures: dict[str, int] = {}
         self._activity_warned = False
+
+    def clear_pending_failures(self, sqs_message_id: str | None = None) -> None:
+        """Drop one or all local retry counters after a stop_all invalidation."""
+        if sqs_message_id is None:
+            self._failures.clear()
+        else:
+            self._failures.pop(sqs_message_id, None)
 
     def handle_message(self, sqs_message: dict[str, Any]) -> str:
         """Process one SQS message and return the outcome label."""
@@ -318,6 +332,13 @@ class MessageProcessor:
         attempt = max(receive_count(sqs_message), self._failures.get(sqs_message_id, 0) + 1)
         profile = incoming.profile
         message_thread_id = incoming.message_thread_id
+        if self._stop_all_barrier is not None and self._stop_all_barrier.should_discard(
+            extract_sent_timestamp_ms(sqs_message)
+        ):
+            self._failures.pop(sqs_message_id, None)
+            self._delete(receipt_handle, context="stop_all")
+            logger.info("message_discarded reason=stop_all profile=%s", profile)
+            return "discarded_stop_all"
         self._touch_activity()
 
         if is_newtopic_command(incoming.text):

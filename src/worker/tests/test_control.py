@@ -9,11 +9,19 @@ import pytest
 
 from worker.control import (
     ALREADY_STOPPING_TEXT,
+    CANCEL_REQUEST_FILENAME,
     NOTHING_RUNNING_TEXT,
+    PC_CANCEL_CONFIRMED_TEXT,
+    PC_CANCEL_FAILED_TEXT,
+    PC_OFF_ACCEPTED_TEXT,
+    PC_OFF_FAILED_TEXT,
+    SHUTDOWN_REQUEST_FILENAME,
     STOP_FAILED_TEXT,
     ActiveTurnRegistry,
     ControlListener,
     ControlPayloadError,
+    StopAllBarrier,
+    extract_sent_timestamp_ms,
     parse_control_payload,
 )
 
@@ -156,7 +164,7 @@ def test_parse_control_payload_accepts_topic_and_all_scope():
         (json.dumps(["not", "object"]), "payload_not_object"),
         (json.dumps(_payload(v=2)), "unsupported_version"),
         (json.dumps(_payload(v=True)), "unsupported_version"),
-        (json.dumps(_payload(command="restart")), "unknown_command"),
+        (json.dumps(_payload(command="restart")), "unknown_action"),
         (json.dumps(_payload(scope="global")), "invalid_scope"),
         (json.dumps(_payload(profile="root")), "unknown_profile"),
         (json.dumps(_payload(chat_type="channel")), "invalid_chat_type"),
@@ -434,7 +442,7 @@ def test_listener_invalid_payload_is_discarded_without_reply(caplog):
 
     assert telegram.messages == []
     assert sqs.deleted == ["rh-control-1"]
-    assert "control_payload_invalid reason=unknown_command action=discard" in caplog.text
+    assert "control_payload_invalid reason=unknown_action action=discard" in caplog.text
 
 
 def test_listener_reply_failure_and_delete_failure_are_logged_safely(caplog):
@@ -501,3 +509,377 @@ def test_listener_start_stop_lifecycle(caplog):
     assert sqs.receive_calls[0]["WaitTimeSeconds"] == 0
     assert "control_listener_started" in caplog.text
     assert "control_listener_stopped" in caplog.text
+
+
+# --- Action payloads (stop_all / pc_off / pc_cancel) ---
+
+REQUEST_ID = "12345678-1234-4123-8123-123456789abc"
+OTHER_REQUEST_ID = "87654321-4321-4321-8321-cba987654321"
+
+
+def _action_payload(action="stop_all", **overrides):
+    payload = {
+        "v": 1,
+        "action": action,
+        "request_id": REQUEST_ID,
+        "requested_at": 1_700_000_000,
+        "profile": "admin",
+        "chat_id": CHAT_ID,
+        "chat_type": "supergroup",
+        "from_id": 111,
+        "message_id": 200,
+        "message_thread_id": THREAD_ID,
+    }
+    if action == "pc_off":
+        payload["ttl_seconds"] = 60
+    payload.update(overrides)
+    return payload
+
+
+def _action_message(payload=None, *, body=None, receipt_handle="rh-action-1"):
+    if body is None:
+        body = json.dumps(_action_payload() if payload is None else payload)
+    return {"MessageId": "act-1", "ReceiptHandle": receipt_handle, "Body": body}
+
+
+def test_parse_action_payloads_validate_request_id_and_ttl():
+    stop = parse_control_payload(json.dumps(_action_payload("stop_all")))
+    assert stop.action == "stop_all"
+    assert stop.request_id == REQUEST_ID
+    assert stop.ttl_seconds is None
+    assert stop.requested_at == 1_700_000_000.0
+
+    pc_off = parse_control_payload(json.dumps(_action_payload("pc_off")))
+    assert pc_off.action == "pc_off"
+    assert pc_off.ttl_seconds == 60
+
+    pc_cancel = parse_control_payload(json.dumps(_action_payload("pc_cancel")))
+    assert pc_cancel.action == "pc_cancel"
+    assert pc_cancel.ttl_seconds is None
+
+    canonical = parse_control_payload(
+        json.dumps(_action_payload("pc_cancel", request_id=REQUEST_ID.upper()))
+    )
+    assert canonical.request_id == REQUEST_ID
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [
+        (_action_payload("reboot"), "unknown_action"),
+        ({"v": 1}, "unknown_action"),
+        (_action_payload("stop_all", request_id=None), "invalid_request_id"),
+        (_action_payload("stop_all", request_id="not-a-uuid"), "invalid_request_id"),
+        (_action_payload("stop_all", request_id=123), "invalid_request_id"),
+        (_action_payload("stop_all", requested_at=None), "invalid_requested_at"),
+        (_action_payload("pc_off", ttl_seconds=None), "invalid_ttl_seconds"),
+        (_action_payload("pc_off", ttl_seconds=0), "invalid_ttl_seconds"),
+        (_action_payload("pc_off", ttl_seconds=-1), "invalid_ttl_seconds"),
+        (_action_payload("pc_off", ttl_seconds="60"), "invalid_ttl_seconds"),
+        (_action_payload("pc_off", ttl_seconds=True), "invalid_ttl_seconds"),
+        (_action_payload("pc_off", ttl_seconds=99999), "invalid_ttl_seconds"),
+    ],
+)
+def test_parse_action_payload_rejects_invalid_bodies(payload, reason):
+    with pytest.raises(ControlPayloadError) as excinfo:
+        parse_control_payload(json.dumps(payload))
+    assert excinfo.value.reason == reason
+
+
+def test_barrier_and_sent_timestamp_helpers():
+    barrier = StopAllBarrier()
+    assert barrier.latest() is None
+    assert barrier.should_discard(1_700_000_000_000) is False
+
+    barrier.record(1_700_000_100.0)
+    assert barrier.should_discard(1_700_000_100_000) is True
+    assert barrier.should_discard(1_700_000_099_999) is True
+    assert barrier.should_discard(1_700_000_100_001) is False
+    assert barrier.should_discard(None) is False
+    barrier.record(1_699_999_000.0)
+    assert barrier.latest() == 1_700_000_100.0
+
+    assert extract_sent_timestamp_ms({"Attributes": {"SentTimestamp": "1700000100000"}}) == 1_700_000_100_000
+    assert extract_sent_timestamp_ms({"Attributes": {"SentTimestamp": 1700000100000}}) == 1_700_000_100_000
+    assert extract_sent_timestamp_ms({"MessageAttributes": {"SentTimestamp": {"StringValue": "1700000100000"}}}) == 1_700_000_100_000
+    assert extract_sent_timestamp_ms({"Attributes": {"SentTimestamp": "bad"}}) is None
+    assert extract_sent_timestamp_ms({}) is None
+    assert extract_sent_timestamp_ms(None) is None
+
+
+# --- stop_all ---
+
+
+def test_listener_stop_all_interrupts_all_turns_records_barrier_and_calls_cleanup(caplog):
+    caplog.set_level(logging.DEBUG, logger="worker.control")
+    registry = ActiveTurnRegistry()
+    first = registry.register(profile="admin", chat_id=1, message_thread_id=None)
+    second = registry.register(profile="casa", chat_id=2, message_thread_id=7)
+    first_handle = FakeHandle()
+    second_handle = FakeHandle()
+    registry.attach_run(first, first_handle)
+    registry.attach_run(second, second_handle)
+    sqs = FakeControlSqs()
+    telegram = FakeControlTelegram()
+    barrier = StopAllBarrier()
+    cleaned: list[bool] = []
+    listener = _listener(
+        sqs,
+        telegram,
+        registry,
+        stop_all_barrier=barrier,
+        on_stop_all=lambda: cleaned.append(True),
+    )
+
+    listener._handle_message(_action_message(_action_payload("stop_all")))
+
+    assert first_handle.stop_calls == 1
+    assert second_handle.stop_calls == 1
+    assert first.cancel_event.is_set()
+    assert second.cancel_event.is_set()
+    assert barrier.latest() == 1_700_000_000.0
+    assert cleaned == [True]
+    assert telegram.messages == []
+    assert sqs.deleted == ["rh-action-1"]
+    assert "control_command outcome=stop_requested scope=all action=stop_all profile=admin" in caplog.text
+
+
+def test_listener_stop_all_replies_when_nothing_is_running():
+    registry = ActiveTurnRegistry()
+    sqs = FakeControlSqs()
+    telegram = FakeControlTelegram()
+    listener = _listener(sqs, telegram, registry)
+
+    listener._handle_message(_action_message(_action_payload("stop_all")))
+
+    assert telegram.messages == [(CHAT_ID, NOTHING_RUNNING_TEXT, THREAD_ID)]
+    assert sqs.deleted == ["rh-action-1"]
+
+
+def test_listener_stop_all_callback_failure_is_logged_safely(caplog):
+    caplog.set_level(logging.DEBUG, logger="worker.control")
+    registry = ActiveTurnRegistry()
+
+    def explode():
+        raise RuntimeError("secret cleanup detail")
+
+    listener = _listener(
+        FakeControlSqs(), FakeControlTelegram(), registry, on_stop_all=explode
+    )
+
+    listener._handle_message(_action_message(_action_payload("stop_all")))
+
+    assert "control_stop_all_callback_failed error_type=RuntimeError" in caplog.text
+    assert "secret cleanup detail" not in caplog.text
+
+
+@pytest.mark.parametrize("action", ["stop_all", "pc_off", "pc_cancel"])
+def test_listener_rejects_non_admin_for_all_control_actions(action, tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger="worker.control")
+    registry = ActiveTurnRegistry()
+    turn = registry.register(profile="admin", chat_id=CHAT_ID, message_thread_id=THREAD_ID)
+    handle = FakeHandle()
+    registry.attach_run(turn, handle)
+    sqs = FakeControlSqs()
+    telegram = FakeControlTelegram()
+    barrier = StopAllBarrier()
+    listener = _listener(
+        sqs,
+        telegram,
+        registry,
+        power_dir=tmp_path,
+        stop_all_barrier=barrier,
+    )
+
+    listener._handle_message(
+        _action_message(_action_payload(action, profile="guest"), receipt_handle="rh-guest")
+    )
+
+    assert handle.stop_calls == 0
+    assert barrier.latest() is None
+    assert telegram.messages == []
+    assert sqs.deleted == ["rh-guest"]
+    assert list(tmp_path.iterdir()) == []
+    assert f"control_command_rejected reason=not_admin action={action} profile=guest" in caplog.text
+
+
+def test_listener_unknown_queued_action_is_logged_and_ignored(caplog, tmp_path):
+    caplog.set_level(logging.DEBUG, logger="worker.control")
+    registry = ActiveTurnRegistry()
+    sqs = FakeControlSqs()
+    telegram = FakeControlTelegram()
+    listener = _listener(sqs, telegram, registry, power_dir=tmp_path)
+
+    listener._handle_message(
+        _action_message(_action_payload("reboot"), receipt_handle="rh-unknown")
+    )
+
+    assert sqs.deleted == ["rh-unknown"]
+    assert telegram.messages == []
+    assert list(tmp_path.iterdir()) == []
+    assert "control_payload_invalid reason=unknown_action action=discard" in caplog.text
+
+
+# --- pc_off / pc_cancel host files ---
+
+
+def test_listener_pc_off_writes_shutdown_request_atomically_and_replies(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger="worker.control")
+    registry = ActiveTurnRegistry()
+    sqs = FakeControlSqs()
+    telegram = FakeControlTelegram()
+    listener = _listener(sqs, telegram, registry, power_dir=tmp_path)
+
+    listener._handle_message(_action_message(_action_payload("pc_off")))
+
+    request_path = tmp_path / SHUTDOWN_REQUEST_FILENAME
+    assert json.loads(request_path.read_text(encoding="utf-8")) == {
+        "request_id": REQUEST_ID,
+        "requested_at": 1_700_000_000,
+        "ttl_seconds": 60,
+    }
+    assert sorted(path.name for path in tmp_path.iterdir()) == [SHUTDOWN_REQUEST_FILENAME]
+    assert telegram.messages == [(CHAT_ID, PC_OFF_ACCEPTED_TEXT, THREAD_ID)]
+    assert sqs.deleted == ["rh-action-1"]
+    assert f"power_command action=pc_off outcome=written request_id={REQUEST_ID}" in caplog.text
+
+
+def test_listener_pc_off_missing_directory_logs_and_replies_error(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger="worker.control")
+    missing = tmp_path / "missing"
+    registry = ActiveTurnRegistry()
+    sqs = FakeControlSqs()
+    telegram = FakeControlTelegram()
+    listener = _listener(sqs, telegram, registry, power_dir=missing)
+
+    listener._handle_message(_action_message(_action_payload("pc_off")))
+
+    assert not missing.exists()
+    assert telegram.messages == [(CHAT_ID, PC_OFF_FAILED_TEXT, THREAD_ID)]
+    assert sqs.deleted == ["rh-action-1"]
+    assert "power_command action=pc_off outcome=failed reason=power_dir_missing" in caplog.text
+
+
+def test_listener_pc_off_power_dir_is_file_logs_and_replies_error(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger="worker.control")
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    registry = ActiveTurnRegistry()
+    sqs = FakeControlSqs()
+    telegram = FakeControlTelegram()
+    listener = _listener(sqs, telegram, registry, power_dir=blocker)
+
+    listener._handle_message(_action_message(_action_payload("pc_off")))
+
+    assert telegram.messages == [(CHAT_ID, PC_OFF_FAILED_TEXT, THREAD_ID)]
+    assert "reason=power_dir_not_directory" in caplog.text
+
+
+def test_listener_pc_off_write_failure_cleans_temp_and_replies_error(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger="worker.control")
+    # A directory with the target name makes os.replace fail with OSError.
+    (tmp_path / SHUTDOWN_REQUEST_FILENAME).mkdir()
+    registry = ActiveTurnRegistry()
+    sqs = FakeControlSqs()
+    telegram = FakeControlTelegram()
+    listener = _listener(sqs, telegram, registry, power_dir=tmp_path)
+
+    listener._handle_message(_action_message(_action_payload("pc_off")))
+
+    assert telegram.messages == [(CHAT_ID, PC_OFF_FAILED_TEXT, THREAD_ID)]
+    assert "power_command action=pc_off outcome=failed reason=write_failed" in caplog.text
+    assert [path.name for path in tmp_path.iterdir()] == [SHUTDOWN_REQUEST_FILENAME]
+
+
+def test_listener_pc_off_is_discarded_when_stale(tmp_path):
+    registry = ActiveTurnRegistry()
+    sqs = FakeControlSqs()
+    telegram = FakeControlTelegram()
+    listener = _listener(
+        sqs, telegram, registry, power_dir=tmp_path, clock=FakeClock(now=1_700_000_500.0)
+    )
+
+    listener._handle_message(_action_message(_action_payload("pc_off")))
+
+    assert list(tmp_path.iterdir()) == []
+    assert telegram.messages == []
+    assert sqs.deleted == ["rh-action-1"]
+
+
+def test_listener_pc_cancel_removes_shutdown_request_and_writes_cancel_request(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger="worker.control")
+    (tmp_path / SHUTDOWN_REQUEST_FILENAME).write_text(
+        json.dumps(
+            {"request_id": REQUEST_ID, "requested_at": 1_700_000_000, "ttl_seconds": 60}
+        ),
+        encoding="utf-8",
+    )
+    registry = ActiveTurnRegistry()
+    sqs = FakeControlSqs()
+    telegram = FakeControlTelegram()
+    cancel_requested_at = 1_700_000_012
+    listener = _listener(
+        sqs, telegram, registry, power_dir=tmp_path, clock=lambda: 1_700_000_012.0
+    )
+
+    listener._handle_message(_action_message(_action_payload("pc_cancel")))
+
+    assert not (tmp_path / SHUTDOWN_REQUEST_FILENAME).exists()
+    cancel_path = tmp_path / CANCEL_REQUEST_FILENAME
+    assert json.loads(cancel_path.read_text(encoding="utf-8")) == {
+        "request_id": REQUEST_ID,
+        "cancelled_at": cancel_requested_at,
+    }
+    assert sorted(path.name for path in tmp_path.iterdir()) == [CANCEL_REQUEST_FILENAME]
+    assert telegram.messages == [(CHAT_ID, PC_CANCEL_CONFIRMED_TEXT, THREAD_ID)]
+    assert sqs.deleted == ["rh-action-1"]
+    assert f"power_command action=pc_cancel outcome=written request_id={REQUEST_ID}" in caplog.text
+
+
+def test_listener_pc_cancel_without_shutdown_request_still_writes_cancel_request(tmp_path):
+    registry = ActiveTurnRegistry()
+    sqs = FakeControlSqs()
+    telegram = FakeControlTelegram()
+    listener = _listener(sqs, telegram, registry, power_dir=tmp_path)
+
+    listener._handle_message(_action_message(_action_payload("pc_cancel")))
+
+    cancel_path = tmp_path / CANCEL_REQUEST_FILENAME
+    assert json.loads(cancel_path.read_text(encoding="utf-8")) == {
+        "request_id": REQUEST_ID,
+        "cancelled_at": 1_700_000_010,
+    }
+    assert telegram.messages == [(CHAT_ID, PC_CANCEL_CONFIRMED_TEXT, THREAD_ID)]
+
+
+def test_listener_pc_cancel_removes_existing_shutdown_request(tmp_path):
+    (tmp_path / SHUTDOWN_REQUEST_FILENAME).write_text(
+        json.dumps(
+            {"request_id": OTHER_REQUEST_ID, "requested_at": 1_700_000_000, "ttl_seconds": 60}
+        ),
+        encoding="utf-8",
+    )
+    registry = ActiveTurnRegistry()
+    listener = _listener(
+        FakeControlSqs(), FakeControlTelegram(), registry, power_dir=tmp_path
+    )
+
+    listener._handle_message(_action_message(_action_payload("pc_cancel")))
+
+    assert not (tmp_path / SHUTDOWN_REQUEST_FILENAME).exists()
+    assert (tmp_path / CANCEL_REQUEST_FILENAME).exists()
+
+
+def test_listener_pc_cancel_missing_directory_logs_and_replies_error(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger="worker.control")
+    missing = tmp_path / "missing"
+    registry = ActiveTurnRegistry()
+    sqs = FakeControlSqs()
+    telegram = FakeControlTelegram()
+    listener = _listener(sqs, telegram, registry, power_dir=missing)
+
+    listener._handle_message(_action_message(_action_payload("pc_cancel")))
+
+    assert telegram.messages == [(CHAT_ID, PC_CANCEL_FAILED_TEXT, THREAD_ID)]
+    assert sqs.deleted == ["rh-action-1"]
+    assert "power_command action=pc_cancel outcome=failed reason=power_dir_missing" in caplog.text

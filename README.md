@@ -49,6 +49,9 @@ set:
 | `HERMES_DEFAULT_API_KEY`, `HERMES_ADMIN_API_KEY`, `HERMES_GUEST_API_KEY`, `HERMES_CASA_API_KEY`, `HERMES_PARTNER_API_KEY` | Five independent random secrets, 16+ characters each (e.g. run `[guid]::NewGuid().ToString('N')` five times) |
 | `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD` | Password for the local dashboard at `http://harpy.localhost` |
 | `HERMES_DASHBOARD_BASIC_AUTH_SECRET` | Auto-generated on first run; signs dashboard sessions |
+| `HARPY_POWER_API_URL` | Optional power control: `harpy-iac` Function URL (`terraform -chdir=infra output -raw power_api_base_url`) |
+| `HARPY_POWER_API_TOKEN` | Optional power control: same value as SSM `/harpy-bot/power-api-token` (never commit) |
+| `HARPY_POWER_DIR`, `HARPY_COMPOSE_DIR`, `HARPY_COMPOSE_FILE`, `HARPY_POWER_ON_API_ERROR`, `DRY_RUN` | Optional host `power_watcher` settings (see “Power control” below; defaults `./power`, repo root, `docker-compose.yml`, `continue`, `0`) |
 
 Everything else has a sensible default — see `.env.example` for the full reference.
 
@@ -136,12 +139,83 @@ A private forum can be routed to your `admin` profile (with its add-ons and cred
 `casa` profile. A mapped group only serves senders whose own allowlist profile matches the mapped
 profile.
 
-### Stopping a running task
+### Stopping a running task / global stop
 
-Send `/stop` or `/cancel` in the same chat/topic to interrupt the task running there; the bot
-acknowledges immediately and confirms “Execution stopped.” once the turn ends (or says nothing is
-running). An admin can send `/stop all` (or `/cancel all`) to stop every active turn. The webhook
-Lambda routes these commands through the out-of-band control queue, never the normal message queue.
+An **admin** can send `/stop` (or the `/stop all`, `/cancel`, `/cancel all` aliases) to stop every
+active turn (global `stop_all`). The webhook Lambda routes `stop_all` through the out-of-band
+control queue, never the normal message queue; the worker interrupts every active Hermes run
+(`/v1/runs/<run_id>/stop`) and discards normal messages that were already queued before the stop
+(`SentTimestamp` barrier), confirming “Execution stopped.” in the interrupted topic. Non-admin
+profiles are rejected by both the Lambda and the worker.
+
+### Power control (`/pcoff`, `/pccancel` + host `power_watcher`)
+
+Admin-only PC + Tuya outlet control (no LLM, no Tuya credentials on the PC, no energy-consumption
+reading):
+
+1. `/pcoff` reads Tuya `switch_1`; if OFF it replies that the PC is already offline, if ON it asks
+   for `/pcoff confirm` (warns about the delayed outlet cut and how to cancel with `/pccancel`).
+2. `/pcoff confirm` creates a UUID `request_id`, stores `status: "requested"` in
+   `/harpy-bot/power-state` (SSM, `harpy-iac`) and enqueues `pc_off` with `ttl_seconds: 60`.
+   The worker writes `shutdown-request.json` atomically into `HARPY_POWER_DIR` (the worker-only
+   mount `${HARPY_POWER_DIR:-./power}:/run/harpy-power`).
+3. The host watcher `scripts\host\power_watcher.ps1` (Windows host) polls every 5s, validates the
+   JSON and TTL (expired requests — e.g. watcher offline when `pc_off` arrived — are deleted and
+   ignored on the next boot), deletes `shutdown-request.json` **before** the ~30s cancel window
+   (no shutdown loop), and each second checks `cancel-request.json` for the same `request_id`.
+   If cancelled it aborts before Docker/Tuya/OS. Otherwise it runs `docker compose stop`; if that
+   returns non-zero it logs and aborts **without** calling `/power/schedule-off` or shutting down.
+   Only on exit 0 it POSTs `${HARPY_POWER_API_URL}/power/schedule-off` with
+   `Authorization: Bearer ${HARPY_POWER_API_TOKEN}` and
+   `{"request_id": "<same uuid>", "delay_seconds": 180}` (HTTP failure follows
+   `HARPY_POWER_ON_API_ERROR`: `continue` default or `abort`), then runs `shutdown.exe /s /t 15`.
+   If the shutdown command fails it immediately calls `/power/cancel-off` with the same
+   `request_id` and logs the incident.
+4. `/pccancel` marks the active request `cancelled` in `/harpy-bot/power-state`, enqueues
+   `pc_cancel` (the worker removes `shutdown-request.json` if present and atomically writes
+   `cancel-request.json`, covering cancels that arrive after the watcher consumed the request
+   file during the 30s window), and a late `/power/schedule-off` is rejected with `409`.
+
+**Environment variables read by `power_watcher.ps1`** (explicit parameter > process env >
+`<repo>\.env` > default; the token is never logged):
+
+| Variable | Meaning |
+|---|---|
+| `HARPY_POWER_API_URL` | `harpy-iac` Function URL base (`terraform -chdir=infra output -raw power_api_base_url`) |
+| `HARPY_POWER_API_TOKEN` | Same value as SSM `/harpy-bot/power-api-token` (never commit; never logged) |
+| `HARPY_POWER_DIR` | Host directory shared with the worker (default `./power`; container sees `/run/harpy-power`) |
+| `HARPY_COMPOSE_DIR` | Stack directory for `docker compose stop` (default repo root) |
+| `HARPY_COMPOSE_FILE` | Compose file (default `docker-compose.yml`, resolved against `HARPY_COMPOSE_DIR`) |
+| `HARPY_POWER_ON_API_ERROR` | `continue` (default: log and proceed) or `abort` (log and skip OS shutdown) |
+| `DRY_RUN` | `1` = safe test: logs commands and HTTP payload (token redacted) without stopping containers, calling the API or shutting down |
+
+**Boot without login.** On Windows register a Task Scheduler task running as `SYSTEM`
+(`New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest`,
+trigger `AtStartup`) whose action is
+`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "<repo>\scripts\host\power_watcher.ps1"`;
+set the env vars in the task (or in `<repo>\.env`). On a Linux host use a systemd unit:
+`ExecStart=/usr/bin/pwsh -NoProfile -File /opt/harpy/scripts/host/power_watcher.ps1`,
+`Restart=always`, `WantedBy=multi-user.target`, with `Environment=` lines for the vars.
+The shutdown watcher `HarpyBotAgent-ShutdownWatchdog` remains a separate manual shutdown path.
+
+**DRY_RUN test runbook.** Set `DRY_RUN=1` (`.env` or env), keep the stack running, then:
+
+```powershell
+# optional: one cycle only
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\host\power_watcher.ps1 -Once
+# or leave it running (polls every 5s) and send /pcoff confirm / /pccancel from the admin chat
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\host\power_watcher.ps1
+Get-Content .\logs\power-watcher.log -Tail 30
+```
+
+In `DRY_RUN=1` the log shows the exact `docker compose ... stop` command, the redacted
+`POST .../power/schedule-off` payload (`request_id`, `delay_seconds: 180`) and the OS shutdown
+command without executing any of them. Remove `DRY_RUN=1` only after the full cycle passes.
+
+**Production order:** (1) merge/deploy `harpy-bot-agent` + configure `power_watcher` with
+`DRY_RUN=1`; (2) configure the `/harpy-bot/power-api-token` secret in SSM and deploy `harpy-iac`;
+(3) run the full `/pcoff confirm` + `/pccancel` + cycle with `DRY_RUN=1`; (4) only then remove
+`DRY_RUN=1` for the first real shutdown.
 
 ### Restarts during an active turn
 
@@ -234,8 +308,9 @@ are preserved, and you can force OpenRouter with `LLM_PROVIDER=openrouter`.
   published. `harpy update` refreshes the Windows-side scripts, compose file and CLI.
 - **Your data stays safe:** conversations, memories, skills and profile state live in the Docker
   named volume `harpy_hermes_data`, not inside the containers. Updates and re-runs never delete it,
-  and your `.env`, `state/` (shutdown signal), `logs/`, `workspaces/` and `addons/` are preserved as
-  well. Avoid `docker compose down -v` unless you want to erase everything.
+  and your `.env`, `state/` (shutdown signal), `logs/`, `workspaces/`, `addons/` and `power/`
+  (ephemeral power-control handoff) are preserved as well. Avoid `docker compose down -v` unless
+  you want to erase everything.
 - **Backup in one line:**
 
   ```powershell
