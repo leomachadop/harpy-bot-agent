@@ -47,6 +47,10 @@
       HARPY_POWER_ON_API_ERROR   continue (default) | abort
       DRY_RUN                    1/true for the safe dry-run mode
 
+    The daemon loop isolates every poll cycle in try/catch: an unexpected error
+    is logged as ERROR and the next cycle still runs (only -Once stops after a
+    single cycle).
+
 .PARAMETER Once
     Run a single poll cycle and exit (useful for tests and DRY_RUN validation).
 
@@ -295,7 +299,12 @@ function Invoke-PowerApiPost {
         [Parameter(Mandatory = $true)][hashtable]$Body
     )
     $url = $null
-    if ($PowerApiUrl) { $url = $PowerApiUrl.TrimEnd("/") + $Path }
+    if ($PowerApiUrl) {
+        # Trim whitespace and any trailing slash so HARPY_POWER_API_URL ending in
+        # "/" never produces a double slash such as "//power/schedule-off".
+        $baseUrl = $PowerApiUrl.Trim().TrimEnd("/")
+        if ($baseUrl) { $url = $baseUrl + $Path }
+    }
     $bodyJson = $Body | ConvertTo-Json -Compress
     if ($dryRunEnabled) {
         $target = if ($url) { $url } else { "(HARPY_POWER_API_URL not set)" }
@@ -448,10 +457,18 @@ Write-Log ("Power watcher started. PowerDir={0} ComposeDir={1} ComposeFile={2} M
 Clear-ExpiredCancelRequest
 
 while ($true) {
+    # Each poll cycle is isolated: a transient error (locked file, malformed
+    # JSON, I/O hiccup) is logged and the daemon keeps polling on the next tick.
     try {
         Invoke-PowerCycle
     } catch {
-        Write-Log ("Unexpected power watcher cycle error: {0}" -f $_.Exception.GetType().Name) "ERROR"
+        $errorType = "Unknown"
+        if ($null -ne $_.Exception) { $errorType = $_.Exception.GetType().Name }
+        try {
+            Write-Log ("Unexpected power watcher cycle error: {0}" -f $errorType) "ERROR"
+        } catch {
+            # Logging must never stop the watcher loop.
+        }
     }
     if ($Once) { break }
     Start-Sleep -Seconds $PollSeconds

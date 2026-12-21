@@ -88,7 +88,7 @@ from the repo/bundle folder or use `docker compose` directly.
 
 | Profile | Where it's used | What it can do |
 |---|---|---|
-| `admin` | your private chat or a private forum supergroup mapped to `admin` | Full agent: shell/file tools inside the container, web, memory, todos, schedules, per-user workspaces and the admin add-ons zone (prebuilt images, Compose standard and plan-before-act governance) — and can request PC shutdown when you ask explicitly |
+| `admin` | your private chat or a private forum supergroup mapped to `admin` | Full agent: shell/file tools inside the container, web, memory, todos, schedules, per-user workspaces and the admin add-ons zone (prebuilt images, Compose standard and plan-before-act governance); PC power is controlled by the owner with the `/pcoff`/`/pccancel` Telegram commands, never by the agent |
 | `partner` | private chat for the household partner | Safe tools only: web, memory, todos, skills and reminders, with isolated sessions, memory and API key; may consume only `*-partner` add-on services provisioned by `admin` (never Docker or `/addons/` management) |
 | `guest` | private chats for guests | Safe tools only: web, memory, todos, skills and reminders |
 | `casa` | group / supergroup chats not mapped to another profile | Same safe tools as `guest`, with one shared household memory |
@@ -153,12 +153,15 @@ profiles are rejected by both the Lambda and the worker.
 Admin-only PC + Tuya outlet control (no LLM, no Tuya credentials on the PC, no energy-consumption
 reading):
 
-1. `/pcoff` reads Tuya `switch_1`; if OFF it replies that the PC is already offline, if ON it asks
-   for `/pcoff confirm` (warns about the delayed outlet cut and how to cancel with `/pccancel`).
-2. `/pcoff confirm` creates a UUID `request_id`, stores `status: "requested"` in
-   `/harpy-bot/power-state` (SSM, `harpy-iac`) and enqueues `pc_off` with `ttl_seconds: 60`.
-   The worker writes `shutdown-request.json` atomically into `HARPY_POWER_DIR` (the worker-only
-   mount `${HARPY_POWER_DIR:-./power}:/run/harpy-power`).
+1. `/pcoff` reads Tuya `switch_1`; if OFF it replies that the PC is already offline and nothing is
+   scheduled. If ON it triggers the shutdown directly (no two-step confirmation — the ~30s cancel
+   window with `/pccancel` is the safety net): it creates a UUID `request_id`, stores
+   `status: "requested"` in `/harpy-bot/power-state` (SSM, `harpy-iac`) and enqueues `pc_off` with
+   `ttl_seconds: 60`. `/pcoff confirm` is still accepted as an alias for the same flow.
+2. The worker writes `shutdown-request.json` atomically into `HARPY_POWER_DIR` (the worker-only
+   mount `${HARPY_POWER_DIR:-./power}:/run/harpy-power`). The Lambda sends the single confirmation
+   message; the worker stays silent on success and only reports real failures (for example an
+   unwritable power directory), so `/pcoff` produces exactly one Telegram confirmation.
 3. The host watcher `scripts\host\power_watcher.ps1` (Windows host) polls every 5s, validates the
    JSON and TTL (expired requests — e.g. watcher offline when `pc_off` arrived — are deleted and
    ignored on the next boot), deletes `shutdown-request.json` **before** the ~30s cancel window
@@ -174,7 +177,8 @@ reading):
 4. `/pccancel` marks the active request `cancelled` in `/harpy-bot/power-state`, enqueues
    `pc_cancel` (the worker removes `shutdown-request.json` if present and atomically writes
    `cancel-request.json`, covering cancels that arrive after the watcher consumed the request
-   file during the 30s window), and a late `/power/schedule-off` is rejected with `409`.
+   file during the 30s window), and a late `/power/schedule-off` is rejected with `409`. The
+   Lambda sends the single cancellation confirmation; the worker only reports real failures.
 
 **Environment variables read by `power_watcher.ps1`** (explicit parameter > process env >
 `<repo>\.env` > default; the token is never logged):
@@ -189,21 +193,27 @@ reading):
 | `HARPY_POWER_ON_API_ERROR` | `continue` (default: log and proceed) or `abort` (log and skip OS shutdown) |
 | `DRY_RUN` | `1` = safe test: logs commands and HTTP payload (token redacted) without stopping containers, calling the API or shutting down |
 
-**Boot without login.** On Windows register a Task Scheduler task running as `SYSTEM`
-(`New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest`,
-trigger `AtStartup`) whose action is
-`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "<repo>\scripts\host\power_watcher.ps1"`;
-set the env vars in the task (or in `<repo>\.env`). On a Linux host use a systemd unit:
+**Boot without login.** `run-harpy.ps1`/`register-tasks.ps1` (elevated) register the Windows task
+`HarpyBotAgent-PowerWatcher` running as `SYSTEM` at startup (`AtStartup`, no login required)
+with action
+`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "<repo>\scripts\host\power_watcher.ps1"`.
+The task has no execution time limit (`ExecutionTimeLimit` disabled), restarts on failure
+(3 attempts, 1 minute apart), starts on batteries and keeps running when going on battery, and
+has a 5-minute repetition trigger so a silent exit is restarted (`MultipleInstances=IgnoreNew`
+ignores the tick while the watcher is alive). The env vars come from `<repo>\.env`. Avoid a
+logon-scoped interactive task on Windows 11 when Windows Terminal is the default terminal: its
+hidden console is hosted by a visible Windows Terminal window and closing that window stops the
+watcher. On a Linux host use a systemd unit:
 `ExecStart=/usr/bin/pwsh -NoProfile -File /opt/harpy/scripts/host/power_watcher.ps1`,
 `Restart=always`, `WantedBy=multi-user.target`, with `Environment=` lines for the vars.
-The shutdown watcher `HarpyBotAgent-ShutdownWatchdog` remains a separate manual shutdown path.
+PC shutdown uses only the `/pcoff` + `/pccancel` + `power_watcher.ps1` flow.
 
 **DRY_RUN test runbook.** Set `DRY_RUN=1` (`.env` or env), keep the stack running, then:
 
 ```powershell
 # optional: one cycle only
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\host\power_watcher.ps1 -Once
-# or leave it running (polls every 5s) and send /pcoff confirm / /pccancel from the admin chat
+# or leave it running (polls every 5s) and send /pcoff / /pccancel from the admin chat
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\host\power_watcher.ps1
 Get-Content .\logs\power-watcher.log -Tail 30
 ```
@@ -214,7 +224,7 @@ command without executing any of them. Remove `DRY_RUN=1` only after the full cy
 
 **Production order:** (1) merge/deploy `harpy-bot-agent` + configure `power_watcher` with
 `DRY_RUN=1`; (2) configure the `/harpy-bot/power-api-token` secret in SSM and deploy `harpy-iac`;
-(3) run the full `/pcoff confirm` + `/pccancel` + cycle with `DRY_RUN=1`; (4) only then remove
+(3) run the full `/pcoff` + `/pccancel` + cycle with `DRY_RUN=1`; (4) only then remove
 `DRY_RUN=1` for the first real shutdown.
 
 ### Restarts during an active turn
@@ -308,8 +318,8 @@ are preserved, and you can force OpenRouter with `LLM_PROVIDER=openrouter`.
   published. `harpy update` refreshes the Windows-side scripts, compose file and CLI.
 - **Your data stays safe:** conversations, memories, skills and profile state live in the Docker
   named volume `harpy_hermes_data`, not inside the containers. Updates and re-runs never delete it,
-  and your `.env`, `state/` (shutdown signal), `logs/`, `workspaces/`, `addons/` and `power/`
-  (ephemeral power-control handoff) are preserved as well. Avoid `docker compose down -v` unless
+  and your `.env`, `state/` (worker activity heartbeat and session state), `logs/`,
+  `workspaces/`, `addons/` and `power/` (ephemeral power-control handoff) are preserved as well. Avoid `docker compose down -v` unless
   you want to erase everything.
 - **Backup in one line:**
 
@@ -358,16 +368,21 @@ Docker `config.json` at `/config.json` (commented example in `docker-compose.yml
 </details>
 
 <details>
-<summary><strong>Scheduled tasks (boot and shutdown watchdog)</strong></summary>
+<summary><strong>Scheduled tasks (boot and power watcher)</strong></summary>
 
 When run from an elevated PowerShell prompt, `harpy` registers two Scheduled Tasks:
 
 - `HarpyBotAgent-Stack` — starts the stack at boot or logon.
-- `HarpyBotAgent-ShutdownWatchdog` — watches `state\shutdown.signal` and shuts down the PC when the
-  `admin` profile writes it after an explicit request.
+- `HarpyBotAgent-PowerWatcher` — runs `scripts\host\power_watcher.ps1` at boot without login
+  (`SYSTEM`), with unlimited execution time, restart on failure, no battery restrictions and a
+  5-minute repetition safeguard. It consumes the `/pcoff` requests written by the worker.
+
+PC shutdown is handled only by `/pcoff` + `/pccancel` + `power_watcher.ps1`.
 
 Use `harpy start -SkipTasks` to skip task registration. Because Docker Desktop starts with your user
-session, logon (`-StackTrigger Logon`) is usually the right choice for the stack task. Remove the
+session, logon (`-StackTrigger Logon`) is usually the right choice for the stack task; prefer the
+default Startup/`SYSTEM` trigger for the power watcher (an interactive hidden console on Windows 11
+can be hosted by a Windows Terminal window that stops the watcher when closed). Remove the
 tasks with `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\unregister-tasks.ps1`.
 </details>
 

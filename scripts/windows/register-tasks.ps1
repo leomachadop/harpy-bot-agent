@@ -1,10 +1,10 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Registers the HarpyBot Windows Scheduled Tasks (stack startup and shutdown watchdog).
+    Registers the HarpyBot Windows Scheduled Tasks (stack startup and host power watcher).
 
 .DESCRIPTION
-    Creates two tasks (run this from an elevated Windows PowerShell prompt when a
+    Creates/updates two tasks (run this from an elevated Windows PowerShell prompt when a
     Startup trigger is used):
 
       HarpyBotAgent-Stack
@@ -13,17 +13,27 @@
         runs without any user logging in - this requires the Docker engine to
         start as a system service (for Docker Desktop see README.md).
 
-      HarpyBotAgent-ShutdownWatchdog
-        Runs scripts\windows\shutdown-watchdog.ps1 (watches state\shutdown.signal
-        and runs `shutdown /s /t <delay>`). Default trigger: AtLogOn for the
-        current user.
+      HarpyBotAgent-PowerWatcher
+        Runs scripts\host\power_watcher.ps1 (consumes shutdown-request.json /
+        cancel-request.json from the power dir, stops the stack, schedules the
+        delayed Tuya outlet cut and shuts the PC down). Registered with:
+          - unlimited execution time (ExecutionTimeLimit PT0S);
+          - automatic restart on failure (3 attempts, 1 minute apart);
+          - DisallowStartIfOnBatteries = $false and StopIfGoingOnBatteries = $false;
+          - a 5-minute repetition trigger so a silent exit is restarted
+            (MultipleInstances IgnoreNew skips the tick while the daemon is alive).
+        Default trigger: AtStartup as SYSTEM (no login required and no interactive
+        console window). -PowerWatcherTrigger Logon runs it as the current user
+        instead; on Windows 11 with Windows Terminal as the default terminal an
+        interactive hidden console is hosted by a visible Windows Terminal window,
+        and closing that window stops the watcher - prefer Startup/SYSTEM.
 
-    Use -StackTrigger Logon and/or -WatchdogTrigger Startup to change the
+    Use -StackTrigger Logon and/or -PowerWatcherTrigger Logon to change the
     triggers. The script only registers the tasks; it does not start them so
     the stack is not launched unexpectedly. After registering, start them with:
 
         Start-ScheduledTask -TaskName HarpyBotAgent-Stack
-        Start-ScheduledTask -TaskName HarpyBotAgent-ShutdownWatchdog
+        Start-ScheduledTask -TaskName HarpyBotAgent-PowerWatcher
 
 .PARAMETER RepoRoot
     Repository root. Defaults to two levels above this script.
@@ -31,11 +41,8 @@
 .PARAMETER StackTrigger
     Startup (default, SYSTEM, no user login required) or Logon (current user).
 
-.PARAMETER WatchdogTrigger
-    Logon (default, current user) or Startup (SYSTEM).
-
-.PARAMETER ShutdownDelaySeconds
-    Delay passed to `shutdown.exe /t` by the watchdog (default 15).
+.PARAMETER PowerWatcherTrigger
+    Startup (default, SYSTEM, no user login required) or Logon (current user).
 
 .PARAMETER TaskUser
     Account used for Logon triggers. Defaults to the current user.
@@ -43,21 +50,19 @@
 .PARAMETER SkipStackTask
     Do not register HarpyBotAgent-Stack.
 
-.PARAMETER SkipWatchdogTask
-    Do not register HarpyBotAgent-ShutdownWatchdog.
+.PARAMETER SkipPowerWatcherTask
+    Do not register HarpyBotAgent-PowerWatcher.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$RepoRoot,
     [ValidateSet("Startup", "Logon")]
     [string]$StackTrigger = "Startup",
-    [ValidateSet("Logon", "Startup")]
-    [string]$WatchdogTrigger = "Logon",
-    [ValidateRange(0, 600)]
-    [int]$ShutdownDelaySeconds = 15,
+    [ValidateSet("Startup", "Logon")]
+    [string]$PowerWatcherTrigger = "Startup",
     [string]$TaskUser,
     [switch]$SkipStackTask,
-    [switch]$SkipWatchdogTask
+    [switch]$SkipPowerWatcherTask
 )
 
 $ErrorActionPreference = "Stop"
@@ -67,9 +72,9 @@ if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent (Split-Path -Parent $script
 if (-not $TaskUser) { $TaskUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name }
 
 $stackTaskName = "HarpyBotAgent-Stack"
-$watchdogTaskName = "HarpyBotAgent-ShutdownWatchdog"
+$powerWatcherTaskName = "HarpyBotAgent-PowerWatcher"
 $startStackScript = Join-Path $scriptDir "start-stack.ps1"
-$watchdogScript = Join-Path $scriptDir "shutdown-watchdog.ps1"
+$powerWatcherScript = Join-Path (Join-Path (Join-Path $RepoRoot "scripts") "host") "power_watcher.ps1"
 $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
 
 function Test-Administrator {
@@ -112,16 +117,27 @@ function New-TaskTrigger {
     return New-ScheduledTaskTrigger -AtLogOn -User $TaskUser
 }
 
+function Add-RepetitionSafeguard {
+    param([Parameter(Mandatory = $true)]$Trigger)
+    # Task Scheduler only restarts a task on failure (exit != 0). A watcher that
+    # exits cleanly (exit 0) would stay Ready until the next logon/boot, so the
+    # trigger repeats every 5 minutes; MultipleInstances=IgnoreNew makes the tick
+    # a no-op while the daemon is still running.
+    $template = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
+    $Trigger.Repetition = $template.Repetition
+    return $Trigger
+}
+
 if (-not $SkipStackTask -and -not (Test-Path -LiteralPath $startStackScript)) {
     throw "Missing script: $startStackScript"
 }
-if (-not $SkipWatchdogTask -and -not (Test-Path -LiteralPath $watchdogScript)) {
-    throw "Missing script: $watchdogScript"
+if (-not $SkipPowerWatcherTask -and -not (Test-Path -LiteralPath $powerWatcherScript)) {
+    throw "Missing script: $powerWatcherScript"
 }
 
-$needsAdmin = (-not $SkipStackTask -and $StackTrigger -eq "Startup") -or (-not $SkipWatchdogTask -and $WatchdogTrigger -eq "Startup")
+$needsAdmin = (-not $SkipStackTask -and $StackTrigger -eq "Startup") -or (-not $SkipPowerWatcherTask -and $PowerWatcherTrigger -eq "Startup")
 if ($needsAdmin -and -not (Test-Administrator)) {
-    throw "Registering a Startup (SYSTEM) task requires an elevated PowerShell prompt. Re-run as Administrator, or use -StackTrigger Logon / -WatchdogTrigger Logon."
+    throw "Registering a Startup (SYSTEM) task requires an elevated PowerShell prompt. Re-run as Administrator, or use -StackTrigger Logon -PowerWatcherTrigger Logon."
 }
 
 if (-not $SkipStackTask) {
@@ -149,14 +165,11 @@ if (-not $SkipStackTask) {
     }
 }
 
-if (-not $SkipWatchdogTask) {
-    $watchdogAction = New-TaskAction -ScriptPath $watchdogScript -ExtraArgs @(
-        "-StateDir", (Quote-Arg (Join-Path $RepoRoot "state")),
-        "-ShutdownDelaySeconds", [string]$ShutdownDelaySeconds
-    )
-    $watchdogPrincipal = New-TaskPrincipal -Trigger $WatchdogTrigger
-    $watchdogTaskTrigger = New-TaskTrigger -Trigger $WatchdogTrigger
-    $watchdogSettings = New-ScheduledTaskSettingsSet `
+if (-not $SkipPowerWatcherTask) {
+    $powerWatcherAction = New-TaskAction -ScriptPath $powerWatcherScript
+    $powerWatcherPrincipal = New-TaskPrincipal -Trigger $PowerWatcherTrigger
+    $powerWatcherTaskTrigger = Add-RepetitionSafeguard -Trigger (New-TaskTrigger -Trigger $PowerWatcherTrigger)
+    $powerWatcherSettings = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries `
         -StartWhenAvailable `
@@ -164,16 +177,16 @@ if (-not $SkipWatchdogTask) {
         -RestartCount 3 `
         -RestartInterval (New-TimeSpan -Minutes 1) `
         -MultipleInstances IgnoreNew
-    if ($PSCmdlet.ShouldProcess($watchdogTaskName, "Register scheduled task (trigger: $WatchdogTrigger)")) {
+    if ($PSCmdlet.ShouldProcess($powerWatcherTaskName, "Register scheduled task (trigger: $PowerWatcherTrigger)")) {
         Register-ScheduledTask `
-            -TaskName $watchdogTaskName `
-            -Action $watchdogAction `
-            -Trigger $watchdogTaskTrigger `
-            -Principal $watchdogPrincipal `
-            -Settings $watchdogSettings `
-            -Description "Watches state\shutdown.signal and runs shutdown.exe /s /t $ShutdownDelaySeconds when the admin asks Harpy to turn off the PC." `
+            -TaskName $powerWatcherTaskName `
+            -Action $powerWatcherAction `
+            -Trigger $powerWatcherTaskTrigger `
+            -Principal $powerWatcherPrincipal `
+            -Settings $powerWatcherSettings `
+            -Description "Host power watcher: reacts to shutdown-request.json in the power dir, runs docker compose stop and schedules the delayed Tuya cut via harpy-iac /power/*. DRY_RUN is controlled by DRY_RUN in .env." `
             -Force | Out-Null
-        Write-Host ("Registered {0} (trigger: {1})" -f $watchdogTaskName, $WatchdogTrigger)
+        Write-Host ("Registered {0} (trigger: {1})" -f $powerWatcherTaskName, $PowerWatcherTrigger)
     }
 }
 
@@ -182,7 +195,7 @@ Write-Host "Next steps (the tasks were registered but not started):"
 if (-not $SkipStackTask) {
     Write-Host ("  Start-ScheduledTask -TaskName {0}" -f $stackTaskName)
 }
-if (-not $SkipWatchdogTask) {
-    Write-Host ("  Start-ScheduledTask -TaskName {0}" -f $watchdogTaskName)
+if (-not $SkipPowerWatcherTask) {
+    Write-Host ("  Start-ScheduledTask -TaskName {0}" -f $powerWatcherTaskName)
 }
 Write-Host "  Get-ScheduledTask -TaskName 'HarpyBotAgent-*' | Get-ScheduledTaskInfo"

@@ -21,9 +21,9 @@
          volumes and host data directories state/, logs/, workspaces/ and
          addons/ are never removed or overwritten).
       4. Registers or updates the Windows Scheduled Tasks idempotently
-         (HarpyBotAgent-Stack at boot without login and
-         HarpyBotAgent-ShutdownWatchdog), unless -SkipTasks is passed. The
-         boot-without-login task requires an elevated PowerShell prompt; when
+         (HarpyBotAgent-Stack and HarpyBotAgent-PowerWatcher, both at boot
+         without login as SYSTEM), unless -SkipTasks is passed. The
+         boot-without-login tasks require an elevated PowerShell prompt; when
          not elevated this step is skipped with a warning.
       5. Prints the `docker compose ps` status table and the local dashboard
          URL (http://<LOCAL_DASHBOARD_HOST>, default http://harpy.localhost).
@@ -487,8 +487,8 @@ if ($SkipTasks) {
     try {
         # register-tasks.ps1 uses Register-ScheduledTask -Force, so existing tasks
         # are updated in place and no duplicates are created.
-        & $registerTasksScript -RepoRoot $RepoRoot -StackTrigger Startup -WatchdogTrigger Logon
-        Write-Log "Registered or updated HarpyBotAgent-Stack and HarpyBotAgent-ShutdownWatchdog"
+        & $registerTasksScript -RepoRoot $RepoRoot -StackTrigger Startup -PowerWatcherTrigger Startup
+        Write-Log "Registered or updated HarpyBotAgent-Stack and HarpyBotAgent-PowerWatcher"
     } catch {
         Write-Log ("Task Scheduler setup failed: {0}" -f $_.Exception.Message) "ERROR"
         $taskError = $true

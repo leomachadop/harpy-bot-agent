@@ -39,7 +39,7 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │   /opt/data  ── named volume harpy_hermes_data (config, memory, sessions, state.db)        │
 │     ├─ config.yaml rendered every boot (compression 120000/35000; admin browser.cdp_url)  │
 │     ├─ default  owns API listener :8642, /p/default, safe toolset (not user-facing)        │
-│     ├─ admin    /p/admin  full toolset ── /state, /workspaces, /addons (bind mounts)       │
+│     ├─ admin    /p/admin  full toolset ── /workspaces, /addons (bind mounts)               │
 │     ├─ guest    /p/guest  web, memory, todo, skills, cronjob                               │
 │     ├─ partner  /p/partner safe toolset; own *-partner add-ons only (no Docker)            │
 │     └─ casa     /p/casa   same safe toolset, shared household memory scope                  │
@@ -61,12 +61,12 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │                                          services from GHCR (docker.sock mount, no ports)   │
 └──────────────────────────────┼─────────────────────────────────────────────────────────────┘
                                ▼
-Windows host: scripts\windows\shutdown-watchdog.ps1 → shutdown.exe /s /t 15
-Windows host: scripts\host\power_watcher.ps1 → validates shutdown-request.json/TTL → cancel
-  window (~30s) → `docker compose stop` (abort on exit != 0) → POST /power/schedule-off
-  (Bearer) → shutdown.exe /s /t 15 (on failure POST /power/cancel-off); DRY_RUN=1 safe test
-Host data dirs: state\ (signals), workspaces\ (per-user files), addons\ (admin services),
-  power\ (power-control handoff, worker-only mount; contents gitignored)
+Windows host: scripts\host\power_watcher.ps1 (task HarpyBotAgent-PowerWatcher, SYSTEM/AtStartup)
+  → validates shutdown-request.json/TTL → cancel window (~30s) → `docker compose stop`
+  (abort on exit != 0) → POST /power/schedule-off (Bearer) → shutdown.exe /s /t 15
+  (on failure POST /power/cancel-off); DRY_RUN=1 safe test
+Host data dirs: state\ (worker activity/session state), workspaces\ (per-user files),
+  addons\ (admin services), power\ (power-control handoff, worker-only mount; contents gitignored)
 ```
 
 ### Repository structure
@@ -85,7 +85,7 @@ docker/hermes/
                                    # (skipped when HARPY_SKIP_PROFILE_SEED=1, e.g. dashboard container)
   seed.py                          # stdlib-only profile seeder (also unit-tested)
   templates/default/               # config.yaml + SOUL.md for the gateway host profile
-  templates/admin/                 # full toolset; add-ons/Docker autonomy + shutdown contract
+  templates/admin/                 # full toolset; add-ons/Docker autonomy + PC power rules
   templates/partner/               # safe toolset; isolated memory/sessions and API key
   templates/guest/                 # safe toolset (web, memory, todo, skills, cronjob)
   templates/casa/                  # safe toolset; shared household memory
@@ -115,10 +115,9 @@ scripts/windows/
   run-harpy.ps1                    # idempotent all-in-one setup/update runner (called by root wrapper)
   install.ps1                      # wrapper → root install.ps1 (same parameters/exit code)
   harpy-cli.ps1                    # implementation of the global `harpy` command
-  shutdown-watchdog.ps1            # watches state\shutdown.signal → shutdown /s /t <delay>
   start-stack.ps1                  # waits for docker info → docker compose up -d
-  register-tasks.ps1               # registers HarpyBotAgent-Stack + HarpyBotAgent-ShutdownWatchdog
-  unregister-tasks.ps1             # removes them
+  register-tasks.ps1               # registers HarpyBotAgent-Stack + HarpyBotAgent-PowerWatcher
+  unregister-tasks.ps1             # stops/removes Stack + PowerWatcher
   rollback.ps1                     # pins HARPY_VERSION in .env and recreates containers
 scripts/host/
   power_watcher.ps1                # host-side pc_off consumer: TTL/cancel window, compose stop,
@@ -131,7 +130,7 @@ requirements.txt                   # worker runtime deps: boto3, httpx
 requirements-dev.txt               # -r requirements.txt + pytest
 pytest.ini                         # testpaths = src/worker/tests, pythonpath = src
 docker/worker/Dockerfile           # python:3.15-slim, user harpy (10001), CMD python -m worker
-state/.gitkeep                     # host folder bind-mounted at /state (contents gitignored)
+state/.gitkeep                     # host folder bind-mounted at /state in the worker only (contents gitignored)
 workspaces/.gitkeep                # host per-user workspaces bind-mounted at /workspaces
 addons/.gitkeep                    # host admin add-ons bind-mounted at /addons
 .github/workflows/ci.yml           # pytest (3.15) + docker compose config on PRs to main
@@ -395,14 +394,16 @@ Logs never contain chat ids, tokens or message text.
   Messages sent after the stop keep normal processing.
 - **`pc_off` (no LLM)**: atomically writes `shutdown-request.json` (temp file in the same
   directory + `fsync` + `os.replace`, no leftover temp) into `HARPY_POWER_DIR` with
-  `{"request_id", "requested_at", "ttl_seconds"}`, replies confirmation and deletes the
-  control message. Missing/non-directory/unwritable `HARPY_POWER_DIR` logs a clear error
+  `{"request_id", "requested_at", "ttl_seconds"}`, logs and deletes the control message. It
+  sends **no** Telegram success reply because the webhook Lambda already sent the single
+  confirmation; missing/non-directory/unwritable `HARPY_POWER_DIR` logs a clear error
   (`power_command action=pc_off outcome=failed reason=power_dir_missing|power_dir_not_directory|write_failed`)
   and replies a failure message; nothing is created outside the directory.
 - **`pc_cancel` (no LLM)**: atomically writes `cancel-request.json`
   (`{"request_id", "cancelled_at"}`) and removes `shutdown-request.json` if it exists. This
   covers cancels that arrive after the watcher already consumed `shutdown-request.json` during
-  the 30s window. Replies confirmation; missing/unwritable directory logs and replies failure.
+  the 30s window. No success reply (the Lambda confirms the cancellation); missing/unwritable
+  directory logs and replies failure.
 - **Host `power_watcher.ps1` (`scripts/host/`)**: polls `HARPY_POWER_DIR` every 5s
   (`-PollSeconds`, `-Once` for a single cycle). When `shutdown-request.json` exists it
   validates the JSON (`request_id` UUID, numeric `requested_at`, positive `ttl_seconds`) and
@@ -429,16 +430,34 @@ Logs never contain chat ids, tokens or message text.
   `/run/harpy-power`), `HARPY_COMPOSE_DIR`, `HARPY_COMPOSE_FILE`,
   `HARPY_POWER_ON_API_ERROR`, `DRY_RUN`. Logs go to `<repo>\logs\power-watcher.log`; the
   token is never logged.
-  **Boot without login (Windows):** register a Task Scheduler task running as `SYSTEM`
-  (`New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest`,
-  trigger `AtStartup`, action `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
-  -File "<repo>\scripts\host\power_watcher.ps1"`); on Linux use a systemd unit
+  **Boot without login (Windows):** `register-tasks.ps1` (called by `run-harpy.ps1` when
+  elevated) registers `HarpyBotAgent-PowerWatcher` running as `SYSTEM`
+  (`-UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest`, trigger `AtStartup`,
+  action `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden
+  -File "<repo>\scripts\host\power_watcher.ps1"`). The task is registered with unlimited
+  execution time (`-ExecutionTimeLimit ([TimeSpan]::Zero)` → `PT0S`), restart on failure
+  (`-RestartCount 3 -RestartInterval 1 min`), `-AllowStartIfOnBatteries`
+  (`DisallowStartIfOnBatteries = $false`) and `-DontStopIfGoingOnBatteries`
+  (`StopIfGoingOnBatteries = $false`), plus a 5-minute repetition trigger so a silent exit is
+  restarted (`MultipleInstances=IgnoreNew` skips the tick while the daemon is alive; Task
+  Scheduler restart-on-failure alone never restarts an exit-0 run). Prefer
+  `Startup`/`SYSTEM` over `-PowerWatcherTrigger Logon`: on Windows 11 with Windows Terminal as
+  the default terminal an interactive task's hidden console is hosted by a visible Windows
+  Terminal window, and closing that window stops the watcher (Task Scheduler then reports the
+  run as successful with result 0, so it stays `Ready`). The `-WindowStyle Hidden` flag does not
+  hide that Windows Terminal window. On Linux use a systemd unit
   (`ExecStart=/usr/bin/pwsh -NoProfile -File /opt/harpy/scripts/host/power_watcher.ps1`,
   `Restart=always`, `WantedBy=multi-user.target`). Set the env vars in the task/systemd unit
   (`EnvironmentVariables` / `Environment=`) or in `<repo>\.env`.
+  **Daemon resilience:** every poll cycle runs inside `try/catch` (a transient error, locked
+  file or malformed request is logged as ERROR and the next 5s tick keeps polling; TTL expiry
+  deletes the file and returns to the loop), and `HARPY_POWER_API_URL` is trimmed of trailing
+  slashes before appending `/power/schedule-off` or `/power/cancel-off`, so a URL ending in
+  `/` never produces `//power/...`.
   **Offline behavior:** if the watcher is offline when `pc_off` arrives, the file stays on
   disk and is discarded by the 60s TTL on the next boot/poll (never replayed); the
   `shutdown-request.json` is deleted before waiting so a reboot cannot loop a shutdown.
+  `/pcoff` + `/pccancel` + `power_watcher.ps1` is the only shutdown path.
 
 **Hermes wiring (verified against `nousresearch/hermes-agent:v1.0.7` / MCP SDK 2.3.0):** `seed.py`
 renders a native `mcp_servers.harpy_channels` block into every named profile's `config.yaml`
@@ -744,7 +763,8 @@ the values live in the generated `.env` files (Hermes loads `$HERMES_HOME/.env` 
   template carries the optional `__BROWSER_BLOCK__` placeholder, rendered as
   `browser.cdp_url: <HARPY_BROWSER_CDP_URL>` when that env var is set (empty/placeholder omits the
   block) so the browser endpoint survives container rebuilds.
-- `SOUL.md`: admin persona with the shutdown-signal procedure, workspace rules and admin-only
+- `SOUL.md`: admin persona with the owner-only `/pcoff`/`/pccancel` power rule (the agent never
+  writes shutdown files or runs shutdown/power commands), workspace rules and admin-only
   add-ons/Docker autonomy guardrails (prebuilt images first, no unapproved builds, `--rm` and
   zero leftover temporary containers, strict `/addons/<name>/` Compose standard, plan-before-act
   with explicit approval, per-user add-on provisioning and a partner usage note); the partner
@@ -785,8 +805,8 @@ configs for all five profiles pass `validate_config_structure` with no issues an
   accidental `docker build` / `docker buildx` calls at the proxy level.
 - `hermes` depends on `docker-proxy`, sets `DOCKER_HOST=tcp://docker-proxy:2375`, joins
   `default`, `harpy_internal` and the shared bridge network `harpy_addons` (pinned
-  `name: harpy_addons`), and bind-mounts `./workspaces:/workspaces` and `./addons:/addons` in
-  addition to `./state:/state`. `docker-proxy` is the only service besides `watchtower` that
+  `name: harpy_addons`), and bind-mounts `./workspaces:/workspaces` and `./addons:/addons`
+  (it does not mount `./state`; state is worker-only). `docker-proxy` is the only service besides `watchtower` that
   mounts the host Docker socket (and it does so read-only).
 - `HERMES_WRITE_SAFE_ROOT` is set in compose to `"/opt/data:/workspaces:/addons"` and also seeded
   into every profile `.env` by `seed.py`. Hermes parses `HERMES_WRITE_SAFE_ROOT` as an
@@ -1001,8 +1021,9 @@ existing `.env` → never overwrites values, appends only keys missing from `.en
 empty/placeholder required keys; (3) runs `docker compose pull` then `docker compose up -d
 --remove-orphans` (no build, no volume removal);
 (4) unless `-SkipTasks`, registers/updates `HarpyBotAgent-Stack` (Startup/SYSTEM) and
-`HarpyBotAgent-ShutdownWatchdog` (Logon) through `register-tasks.ps1` (`-Force`, no duplicates;
-skipped with a warning when not elevated); (5) logs `docker compose ps` and the dashboard URL
+`HarpyBotAgent-PowerWatcher` (Startup/SYSTEM, unlimited execution time, restart 3×/1 min,
+battery flags off, 5-minute repetition safeguard) through `register-tasks.ps1` (`-Force`, no
+duplicates; skipped with a warning when not elevated); (5) logs `docker compose ps` and the dashboard URL
 (`http://${LOCAL_DASHBOARD_HOST:-harpy.localhost}`); logs to `logs\run-harpy.log`. The required
 keys list includes `DEEPSEEK_API_KEY` (not the legacy `OPENROUTER_API_KEY`); existing `.env` files
 still setting OpenRouter keep working while `DEEPSEEK_API_KEY` is empty/placeholder because
@@ -1097,20 +1118,22 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
 5. **Profile isolation:** unique `API_SERVER_KEY` per profile (≥16 chars), separate `.env` and
    `config.yaml` per profile, safe profiles (`partner`, `guest`, `casa`, `default`) restricted on
    both `api_server` and `cron` platforms plus the global `disabled_toolsets` blocklist.
-6. **Admin is the only shutdown writer:** only the admin `SOUL.md` instructs writing
-   `/state/shutdown.signal`, and only for an explicit owner request. The host watchdog reacts only
-   to the signal file — no automatic shutdown actions — and must keep the stale-signal safeguard.
+6. **PC power is owner-command only:** only the owner's admin-profile Telegram commands `/pcoff`
+   and `/pccancel` (Lambda → control queue → worker handoff files → host `power_watcher.ps1`)
+   can stop the stack, schedule the outlet cut or shut the PC down; there are no automatic
+   shutdown actions. The admin `SOUL.md` explicitly forbids the agent from creating shutdown
+   files or signals or running shutdown/power commands.
 7. **Managed vs persistent data:** `.env`, `config.yaml`, `SOUL.md` are declarative (reset on every
    Hermes boot from templates); memory, sessions and `state.db` live in the `harpy_hermes_data`
    volume and must never be touched by seeding.
 8. **Sandbox boundary:** admin's terminal/file tools run inside the Hermes container as the
-   unprivileged `hermes` user; host-facing mounts are `./state:/state`, `./workspaces:/workspaces`
-   and admin-only `./addons:/addons`. The worker gets `./state` (best-effort `activity.heartbeat`),
-   `./workspaces`, a read-only `hermes_data:/opt/data:ro` (Hermes-generated media) and the
-   worker-only power handoff mount `${HARPY_POWER_DIR:-./power}:/run/harpy-power`
+   unprivileged `hermes` user; host-facing mounts for Hermes are `./workspaces:/workspaces`
+   and admin-only `./addons:/addons` (Hermes no longer mounts `./state`). The worker gets
+   `./state` (best-effort `activity.heartbeat` and `hermes-sessions.json`), `./workspaces`, a
+   read-only `hermes_data:/opt/data:ro` (Hermes-generated media) and the worker-only power
+   handoff mount `${HARPY_POWER_DIR:-./power}:/run/harpy-power`
    (`HARPY_POWER_DIR=/run/harpy-power` inside the worker); it never mounts `./addons`. Hermes
-   never mounts `./power` (or `./state`/`./addons` for power purposes) and the power mount
-   exposes no host ports. The Hermes container never mounts the host Docker socket; Docker CLI
+   never mounts `./power` or `./state` and the power mount exposes no host ports. The Hermes container never mounts the host Docker socket; Docker CLI
    access goes exclusively through the internal `docker-proxy` (`DOCKER_HOST=tcp://docker-proxy:2375`).
 9. **Line endings:** `.gitattributes` forces LF for text (including the extension-less
    `docker/hermes/50-harpy-profiles` hook) and CRLF for `*.ps1` and `*.cmd`.
@@ -1330,13 +1353,15 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     start-stop lifecycle, admin-only rejections for every control action, `stop_all` barrier
     watermark + cleanup callback, `StopAllBarrier`/`SentTimestamp` helpers, and `pc_off`/
     `pc_cancel` atomic JSON files (`shutdown-request.json`, `cancel-request.json`,
-    removal of existing shutdown requests, missing/non-directory/unwritable errors with
-    Telegram replies, no temp files left).
+    removal of existing shutdown requests, no duplicate Telegram success reply vs. failure
+    replies on missing/non-directory/unwritable errors, no temp files left).
   - `test_power_watcher.py` — `power_watcher.ps1` syntax (PS 5.1/7), expired TTL and malformed
-    request removal, full success path (`docker compose stop` → authenticated
-    `/power/schedule-off` with `request_id`/`delay_seconds=180` → OS shutdown), cancel during
+    request removal, daemon loop keeps polling after expired/malformed requests and processes a
+    later valid request, full success path (`docker compose stop` → authenticated
+    `/power/schedule-off` with `request_id`/`delay_seconds=180` → OS shutdown), trailing slash
+    in `HARPY_POWER_API_URL` never producing `//power/...`, cancel during
     the wait window aborting before Docker/HTTP/OS, `docker compose stop` exit != 0 aborting
-    without schedule-off/shutdown, schedule-off HTTP failure with `continue` vs `abort`,
+    without schedule-off/shutdown, schedule-off HTTP failure with `continue` vs. `abort`,
     unreachable API behavior, shutdown failure calling `/power/cancel-off` with the same
     `request_id`, `DRY_RUN=1` (no docker/HTTP/shutdown, commands + redacted payload logged,
     token never logged), and stale cancel-request cleanup.
@@ -1399,7 +1424,11 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     `addons` preservation, malicious archive entries ignored, idempotent re-runs,
     `run-harpy.ps1` invocation/exit code propagation), `harpy` shim/CLI behavior for
     `start`/`update`/`status`/`logs`/`help` with a fake Docker CLI, and `run-harpy.ps1`
-    first-run/re-run tests with a fake Docker CLI.
+    first-run/re-run tests with a fake Docker CLI. Task/compose invariants cover
+    `register-tasks.ps1` registering `HarpyBotAgent-PowerWatcher` with unlimited execution
+    time, restart on failure, battery flags and the 5-minute repetition safeguard, Hermes
+    not mounting `./state`, and the admin `SOUL.md` pointing natural-language shutdown
+    requests to `/pcoff` instead of writing trigger files.
 - Run locally: `python -m venv .venv && .venv\Scripts\python -m pip install -r requirements-dev.txt && .venv\Scripts\python -m pytest`.
   Code stays compatible with Python 3.11+ for local runs; CI and the worker image use 3.15.
 
@@ -1437,14 +1466,8 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   `HERMES_PARTNER_API_KEY`, auto-generates `HERMES_DASHBOARD_BASIC_AUTH_SECRET`, warns on
   placeholder required keys); `docker compose pull`
   + `up -d --remove-orphans`; Task Scheduler register/update via `register-tasks.ps1` unless
-  `-SkipTasks`; status table + dashboard URL; logs to `logs\run-harpy.log`.
-- **`shutdown-watchdog.ps1`** — polls `-StateDir` (default `<repo>\state`) every `-PollSeconds`
-  for `shutdown.signal`. On signal: reads reason (sanitized, ≤200 chars), archives to
-  `shutdown.signal.triggered-<timestamp>`, logs to `logs\shutdown-watchdog.log`, runs
-  `shutdown.exe /s /t <ShutdownDelaySeconds> /c "HarpyBot shutdown request"` (default 15 s; `shutdown /a`
-  aborts). On startup, a pre-existing `shutdown.signal` is archived as `shutdown.signal.stale-<ts>`
-  and ignored (prevents boot loops). `-DryRun` consumes the signal and logs without running
-  `shutdown.exe`. No automatic/idle shutdown exists today.
+  `-SkipTasks` (`HarpyBotAgent-Stack` and `HarpyBotAgent-PowerWatcher`, both Startup/SYSTEM);
+  status table + dashboard URL; logs to `logs\run-harpy.log`.
 - **`start-stack.ps1`** — verifies `docker-compose.yml` and `.env`, waits up to `-DockerWaitSeconds`
   (300 s) for `docker info`, then runs `docker compose --project-directory <repo> -f <compose> --env-file <env> up -d`,
   logging to `logs\stack-start.log`.
@@ -1452,12 +1475,19 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   requires elevation when any trigger is `Startup` (SYSTEM principal):
   - `HarpyBotAgent-Stack`: default `-StackTrigger Startup` (AtStartup, SYSTEM, Highest) →
     `start-stack.ps1`; `-StackTrigger Logon` runs as the current user. 15-minute limit, restart 3×/1 min.
-  - `HarpyBotAgent-ShutdownWatchdog`: default `-WatchdogTrigger Logon` (interactive current user,
-    Limited) → `shutdown-watchdog.ps1 -StateDir <repo>\state -ShutdownDelaySeconds N`. No execution
-    time limit, restart 3×/1 min.
-  - Flags: `-RepoRoot`, `-TaskUser`, `-ShutdownDelaySeconds`, `-SkipStackTask`, `-SkipWatchdogTask`,
+  - `HarpyBotAgent-PowerWatcher`: default `-PowerWatcherTrigger Startup` (AtStartup, SYSTEM,
+    Highest) → `scripts\host\power_watcher.ps1`; `Logon` runs as the current user instead
+    (avoid on Windows 11 with Windows Terminal as default terminal: the hidden console opens a
+    visible Windows Terminal window whose closure kills the watcher). Registered with
+    `-ExecutionTimeLimit ([TimeSpan]::Zero)` (PT0S / unlimited), `-RestartCount 3
+    -RestartInterval 1 min`, `-AllowStartIfOnBatteries` (DisallowStartIfOnBatteries = $false),
+    `-DontStopIfGoingOnBatteries` (StopIfGoingOnBatteries = $false),
+    `-MultipleInstances IgnoreNew` and a 5-minute repetition trigger so an exit-0 run is
+    restarted too.
+  - Flags: `-RepoRoot`, `-TaskUser`, `-SkipStackTask`, `-SkipPowerWatcherTask`,
     `-WhatIf` (`SupportsShouldProcess`).
-- **`unregister-tasks.ps1`** — stops and removes both tasks.
+- **`unregister-tasks.ps1`** — stops and removes `HarpyBotAgent-Stack` and
+  `HarpyBotAgent-PowerWatcher`.
 - **`rollback.ps1`** — manual rollback helper: `-Version` (`X.Y.Z` or `vX.Y.Z`, validated) rewrites
   `HARPY_VERSION` in `.env`, pulls and force-recreates `hermes`, `hermes-dashboard` and `worker`;
   logs to `logs\rollback.log`, supports `-WhatIf`.
@@ -1465,11 +1495,13 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   without a user session. Docker Desktop starts its engine with the user session, so either enable
   start-at-sign-in and use `-StackTrigger Logon`, or run a Docker engine that starts as a system
   service (e.g. Docker Engine with systemd inside WSL2).
-- **Host `power_watcher.ps1` boot without login and DRY_RUN runbook:** register a Task Scheduler
-  task as `SYSTEM` (`LogonType ServiceAccount`, `RunLevel Highest`, trigger `AtStartup`) running
-  `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "<repo>\scripts\host\power_watcher.ps1"`
-  with env vars set in the task (or in `<repo>\.env`, which the script reads as fallback; process
-  env wins). On Linux host use a systemd unit with `pwsh` (`Restart=always`,
+- **Host `power_watcher.ps1` boot without login and DRY_RUN runbook:** `register-tasks.ps1`/
+  `run-harpy.ps1` register `HarpyBotAgent-PowerWatcher` as `SYSTEM`
+  (`LogonType ServiceAccount`, `RunLevel Highest`, trigger `AtStartup`) running
+  `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "<repo>\scripts\host\power_watcher.ps1"`
+  with unlimited execution time, restart on failure, battery flags off and a 5-minute
+  repetition safeguard. The env vars are read from `<repo>\.env` (process env wins).
+  On Linux host use a systemd unit with `pwsh` (`Restart=always`,
   `WantedBy=multi-user.target`). For the safe test set `DRY_RUN=1` (or pass `-DryRun`), keep the
   stack running and run one cycle with `-Once` or leave it running: the log
   (`logs\power-watcher.log`) shows the exact `docker compose ... stop` command, the redacted
@@ -1482,7 +1514,7 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   `GetLastInputInfo` (15–30 min) valid only in an interactive session; (2) bot-activity-aware idle
   combining user input with `state/activity.heartbeat` (the worker already refreshes it on each
   processed message); (3) disabled by default, enabled via `-IdleTimeoutMinutes`. Any future option
-  must keep `shutdown.signal` as the primary path and the stale-signal safeguard.
+  must keep `/pcoff` + `/pccancel` + `power_watcher.ps1` as the only shutdown path.
 
 ## Host prerequisites, IAM, dashboard login and backups
 

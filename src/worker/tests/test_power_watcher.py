@@ -212,7 +212,9 @@ class WatcherEnv:
         )
         return path
 
-    def command(self, *extra: str, cancel_window: int = 0) -> tuple[list[str], dict[str, str]]:
+    def command(
+        self, *extra: str, cancel_window: int = 0, once: bool = True
+    ) -> tuple[list[str], dict[str, str]]:
         exe = _powershell_executable()
         assert exe is not None
         env = dict(os.environ)
@@ -237,7 +239,7 @@ class WatcherEnv:
         args = prefix + [
             "-File",
             str(WATCHER),
-            "-Once",
+            *(["-Once"] if once else []),
             "-CancelWindowSeconds",
             str(cancel_window),
             "-CancelPollSeconds",
@@ -272,6 +274,65 @@ def _watcher_env(tmp_path: Path, api_url: str = "http://127.0.0.1:9") -> Watcher
     if _powershell_executable() is None:
         pytest.skip("PowerShell is not installed")
     return WatcherEnv(tmp_path, api_url)
+
+
+def test_power_watcher_daemon_keeps_polling_after_expired_and_malformed_requests(tmp_path):
+    with LocalPowerApi() as api:
+        watcher = _watcher_env(tmp_path, api.url)
+        watcher.write_shutdown_request(requested_at=int(time.time()) - 120)
+        args, env = watcher.command(once=False)
+        process = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            deadline = time.time() + 20
+            while time.time() < deadline and "shutdown-request expired" not in watcher.log():
+                time.sleep(0.1)
+            assert "shutdown-request expired" in watcher.log()
+            # Discarding a TTL-expired request must not end the daemon loop.
+            time.sleep(1.5)
+            assert process.poll() is None
+
+            (watcher.power_dir / "shutdown-request.json").write_text("{not-json", encoding="utf-8")
+            deadline = time.time() + 20
+            while time.time() < deadline and "Invalid shutdown-request.json" not in watcher.log():
+                time.sleep(0.1)
+            assert "Invalid shutdown-request.json" in watcher.log()
+            time.sleep(1.5)
+            assert process.poll() is None
+
+            watcher.write_shutdown_request()
+            deadline = time.time() + 20
+            while time.time() < deadline and "OS shutdown requested" not in watcher.log():
+                time.sleep(0.1)
+            assert "OS shutdown requested" in watcher.log()
+            assert [request["path"] for request in api.requests] == ["/power/schedule-off"]
+            assert process.poll() is None
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+def test_power_watcher_trims_trailing_slash_in_api_url(tmp_path):
+    with LocalPowerApi() as api:
+        watcher = _watcher_env(tmp_path, api.url + "/")
+        watcher.write_shutdown_request()
+
+        result = watcher.run()
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert [request["path"] for request in api.requests] == ["/power/schedule-off"]
+        log = watcher.log()
+        assert "//power" not in log
+        assert "Power API POST /power/schedule-off succeeded" in log
 
 
 def test_power_watcher_expired_request_is_removed_without_action(tmp_path):

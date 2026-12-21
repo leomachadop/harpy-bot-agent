@@ -11,9 +11,7 @@ from worker.control import (
     ALREADY_STOPPING_TEXT,
     CANCEL_REQUEST_FILENAME,
     NOTHING_RUNNING_TEXT,
-    PC_CANCEL_CONFIRMED_TEXT,
     PC_CANCEL_FAILED_TEXT,
-    PC_OFF_ACCEPTED_TEXT,
     PC_OFF_FAILED_TEXT,
     SHUTDOWN_REQUEST_FILENAME,
     STOP_FAILED_TEXT,
@@ -723,7 +721,9 @@ def test_listener_unknown_queued_action_is_logged_and_ignored(caplog, tmp_path):
 # --- pc_off / pc_cancel host files ---
 
 
-def test_listener_pc_off_writes_shutdown_request_atomically_and_replies(tmp_path, caplog):
+def test_listener_pc_off_writes_shutdown_request_atomically_without_duplicate_reply(
+    tmp_path, caplog
+):
     caplog.set_level(logging.DEBUG, logger="worker.control")
     registry = ActiveTurnRegistry()
     sqs = FakeControlSqs()
@@ -739,7 +739,8 @@ def test_listener_pc_off_writes_shutdown_request_atomically_and_replies(tmp_path
         "ttl_seconds": 60,
     }
     assert sorted(path.name for path in tmp_path.iterdir()) == [SHUTDOWN_REQUEST_FILENAME]
-    assert telegram.messages == [(CHAT_ID, PC_OFF_ACCEPTED_TEXT, THREAD_ID)]
+    # The Lambda sends the single confirmation; the worker must not duplicate it.
+    assert telegram.messages == []
     assert sqs.deleted == ["rh-action-1"]
     assert f"power_command action=pc_off outcome=written request_id={REQUEST_ID}" in caplog.text
 
@@ -831,7 +832,8 @@ def test_listener_pc_cancel_removes_shutdown_request_and_writes_cancel_request(t
         "cancelled_at": cancel_requested_at,
     }
     assert sorted(path.name for path in tmp_path.iterdir()) == [CANCEL_REQUEST_FILENAME]
-    assert telegram.messages == [(CHAT_ID, PC_CANCEL_CONFIRMED_TEXT, THREAD_ID)]
+    # The Lambda already confirmed the cancellation; the worker stays silent.
+    assert telegram.messages == []
     assert sqs.deleted == ["rh-action-1"]
     assert f"power_command action=pc_cancel outcome=written request_id={REQUEST_ID}" in caplog.text
 
@@ -849,7 +851,7 @@ def test_listener_pc_cancel_without_shutdown_request_still_writes_cancel_request
         "request_id": REQUEST_ID,
         "cancelled_at": 1_700_000_010,
     }
-    assert telegram.messages == [(CHAT_ID, PC_CANCEL_CONFIRMED_TEXT, THREAD_ID)]
+    assert telegram.messages == []
 
 
 def test_listener_pc_cancel_removes_existing_shutdown_request(tmp_path):
