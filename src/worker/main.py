@@ -8,7 +8,7 @@ import boto3
 
 from worker.channels import ChannelTools, ToolContextRegistry
 from worker.config import PROFILE_NAMES, ConfigError, Settings
-from worker.control import ActiveTurnRegistry, ControlListener
+from worker.control import ActiveTurnRegistry, ControlListener, StopAllBarrier
 from worker.hermes import HermesClient
 from worker.logging_setup import configure_logging
 from worker.mcp_server import ChannelToolsMcpServer
@@ -51,6 +51,7 @@ def build_worker(settings: Settings) -> Worker:
     topics = TopicRegistry(settings.workspaces_root)
     tool_contexts = ToolContextRegistry(ttl_seconds=settings.tool_context_ttl_seconds)
     active_turns = ActiveTurnRegistry()
+    stop_all_barrier = StopAllBarrier()
     channel_tools = ChannelTools(
         settings,
         router=router,
@@ -69,6 +70,7 @@ def build_worker(settings: Settings) -> Worker:
         topic_registry=topics,
         tool_contexts=tool_contexts,
         active_turns=active_turns,
+        stop_all_barrier=stop_all_barrier,
     )
     tools_server = None
     if settings.tools_server_port > 0:
@@ -89,6 +91,9 @@ def build_worker(settings: Settings) -> Worker:
             max_messages=settings.control_max_messages,
             backoff_seconds=settings.control_poll_error_backoff_seconds,
             stop_max_age_seconds=settings.control_stop_max_age_seconds,
+            power_dir=settings.harpy_power_dir,
+            stop_all_barrier=stop_all_barrier,
+            on_stop_all=processor.clear_pending_failures,
         )
     return Worker(
         settings,
@@ -98,6 +103,7 @@ def build_worker(settings: Settings) -> Worker:
         processor=processor,
         tools_server=tools_server,
         control_listener=control_listener,
+        stop_all_barrier=stop_all_barrier,
     )
 
 

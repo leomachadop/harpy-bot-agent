@@ -389,7 +389,7 @@ function Initialize-HostDataDirectories {
     # These host directories are bind-mounted into the containers. Create them
     # when missing but never touch existing contents (workspaces, add-ons and
     # state survive every install/update).
-    foreach ($name in @("state", "workspaces", "addons")) {
+    foreach ($name in @("state", "workspaces", "addons", "power")) {
         $dir = Join-Path $Root $name
         if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null

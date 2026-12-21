@@ -401,7 +401,7 @@ function Copy-BundleToInstallDir {
     }
     # Host data directories are bind-mounted into Hermes/worker; create them
     # when missing but never touch existing contents.
-    foreach ($dirName in @("state", "workspaces", "addons")) {
+    foreach ($dirName in @("state", "workspaces", "addons", "power")) {
         $dataDir = Join-Path $installRoot $dirName
         if (-not (Test-Path -LiteralPath $dataDir -PathType Container)) {
             New-Item -ItemType Directory -Path $dataDir -Force | Out-Null

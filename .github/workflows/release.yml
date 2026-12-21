@@ -106,7 +106,7 @@ jobs:
           asset="harpy-bot-windows-${TAG}.zip"
           # Only the files needed to run the stack on Windows, at the zip root.
           git archive --format=zip --output="$asset" HEAD -- \
-            docker-compose.yml Caddyfile .env.example install.ps1 run-harpy.ps1 harpy.cmd harpy.ps1 scripts/windows README.md
+            docker-compose.yml Caddyfile .env.example install.ps1 run-harpy.ps1 harpy.cmd harpy.ps1 scripts/windows scripts/host README.md
           gh release upload "$TAG" "$asset" --clobber
 
       - name: Log in to GitHub Container Registry

@@ -9,12 +9,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+from worker.control import StopAllBarrier, extract_sent_timestamp_ms
 from worker.logging_setup import error_status_code
 from worker.processor import MessageProcessor
 
 logger = logging.getLogger("worker.loop")
 
-SQS_RECEIVE_ATTRIBUTES = ["ApproximateReceiveCount"]
+SQS_RECEIVE_ATTRIBUTES = ["ApproximateReceiveCount", "SentTimestamp"]
 
 
 class Worker:
@@ -30,6 +31,7 @@ class Worker:
         processor: MessageProcessor | None = None,
         tools_server: Any | None = None,
         control_listener: Any | None = None,
+        stop_all_barrier: StopAllBarrier | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
@@ -37,6 +39,10 @@ class Worker:
         self.router = router
         self.tools_server = tools_server
         self.control_listener = control_listener
+        if stop_all_barrier is not None:
+            self.stop_all_barrier = stop_all_barrier
+        else:
+            self.stop_all_barrier = getattr(control_listener, "stop_all_barrier", None)
         self._stop_event = threading.Event()
         self._heartbeat_failed = False
         self.processor = processor or MessageProcessor(
@@ -118,10 +124,40 @@ class Worker:
         )
         self.touch_heartbeat()
         messages = response.get("Messages") or []
+        processed = 0
         for message in messages:
+            if self._should_discard_message(message):
+                self._discard_stale_message(message)
+                self.touch_heartbeat()
+                continue
             self.processor.handle_message(message)
+            processed += 1
             self.touch_heartbeat()
-        return len(messages)
+        return processed
+
+    def _should_discard_message(self, message: dict[str, Any]) -> bool:
+        barrier = getattr(self, "stop_all_barrier", None)
+        if barrier is None:
+            return False
+        return barrier.should_discard(extract_sent_timestamp_ms(message))
+
+    def _discard_stale_message(self, message: dict[str, Any]) -> None:
+        receipt_handle = str(message.get("ReceiptHandle") or "")
+        sqs_message_id = str(message.get("MessageId") or "")
+        try:
+            self.sqs.delete_message(
+                QueueUrl=self.settings.sqs_queue_url, ReceiptHandle=receipt_handle
+            )
+            logger.info("message_discarded reason=stop_all")
+        except Exception as exc:  # noqa: BLE001 - at-least-once: stale message may redeliver
+            logger.warning(
+                "delete_failed context=stop_all error_type=%s status_code=%s",
+                type(exc).__name__,
+                error_status_code(exc),
+            )
+        clear_pending = getattr(self.processor, "clear_pending_failures", None)
+        if callable(clear_pending):
+            clear_pending(sqs_message_id or None)
 
     def run(self, *, install_signal_handlers: bool = True) -> None:
         """Poll until stopped (SIGTERM/SIGINT or ``stop()``)."""

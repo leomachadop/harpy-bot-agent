@@ -182,12 +182,12 @@ def test_host_data_directories_are_ignored_and_protected_on_update():
     install = _read(INSTALL_SCRIPT)
     assert 'if ($normalized -eq "workspaces" -or $normalized.StartsWith("workspaces\\")) { return $true }' in install
     assert 'if ($normalized -eq "addons" -or $normalized.StartsWith("addons\\")) { return $true }' in install
-    assert 'foreach ($dirName in @("state", "workspaces", "addons"))' in install
+    assert 'foreach ($dirName in @("state", "workspaces", "addons", "power"))' in install
     assert "workspaces/addons preserved" in install
 
     run_harpy = _read(RUN_HARPY)
     assert "Initialize-HostDataDirectories" in run_harpy
-    assert '@("state", "workspaces", "addons")' in run_harpy
+    assert '@("state", "workspaces", "addons", "power")' in run_harpy
     assert "Created host data directory" in run_harpy
 
 

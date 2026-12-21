@@ -15,7 +15,7 @@ Telegram (@harpy_leo_bot)
    │  webhook
    ▼
 harpy-iac: Lambda → SQS harpy-bot-queue (sa-east-1, payload v=1, visibility 60s)
-harpy-iac: Lambda → SQS harpy-bot-control-queue (/stop, /cancel, /stop all, 60s retention)
+harpy-iac: Lambda → SQS harpy-bot-control-queue ({v:1, action: stop_all|pc_off|pc_cancel, request_id, requested_at, ...}, 60s retention)
                         │  long polling (WaitTimeSeconds=20, MaxNumberOfMessages=1)
                         ▼
 Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on 127.0.0.1:80
@@ -27,7 +27,9 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │   → sqs.delete_message   (delivered reply, poisoned message, or stopped turn)              │
 │   failures: change_message_visibility(15s) → 3rd consecutive failure: error reply + delete │
 │   ProcessingHeartbeat thread: change_message_visibility(360s) + worker heartbeat / 20s     │
-│   ControlListener thread: long-polls harpy-bot-control-queue → POST /v1/runs/<id>/stop     │
+│   ControlListener thread: admin-only stop_all (all turns + stale queued message barrier),  │
+│     pc_off → atomic shutdown-request.json, pc_cancel → atomic cancel-request.json          │
+│     in HARPY_POWER_DIR (/run/harpy-power, worker-only mount ./power)                       │
 │   internal MCP endpoint :8787 (compose network only): ask_channel / dispatch_to_channel    │
 │   admin /newtopic: createForumTopic → register topic in /workspaces/admin/topics.json     │
 │                              │ compose network, hermes:8642                                │
@@ -60,7 +62,11 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 └──────────────────────────────┼─────────────────────────────────────────────────────────────┘
                                ▼
 Windows host: scripts\windows\shutdown-watchdog.ps1 → shutdown.exe /s /t 15
-Host data dirs: state\ (signals), workspaces\ (per-user files), addons\ (admin services)
+Windows host: scripts\host\power_watcher.ps1 → validates shutdown-request.json/TTL → cancel
+  window (~30s) → `docker compose stop` (abort on exit != 0) → POST /power/schedule-off
+  (Bearer) → shutdown.exe /s /t 15 (on failure POST /power/cancel-off); DRY_RUN=1 safe test
+Host data dirs: state\ (signals), workspaces\ (per-user files), addons\ (admin services),
+  power\ (power-control handoff, worker-only mount; contents gitignored)
 ```
 
 ### Repository structure
@@ -114,6 +120,9 @@ scripts/windows/
   register-tasks.ps1               # registers HarpyBotAgent-Stack + HarpyBotAgent-ShutdownWatchdog
   unregister-tasks.ps1             # removes them
   rollback.ps1                     # pins HARPY_VERSION in .env and recreates containers
+scripts/host/
+  power_watcher.ps1                # host-side pc_off consumer: TTL/cancel window, compose stop,
+                                   # /power/schedule-off + /power/cancel-off, OS shutdown, DRY_RUN
 docker-compose.dev.yml             # dev override: local build: for hermes and worker
 Caddyfile                          # http://{$LOCAL_DASHBOARD_HOST:harpy.localhost} → hermes-dashboard:9119
 .env.example                       # complete environment reference (copy to .env)
@@ -339,27 +348,97 @@ tool / invalid params → `-32602`, malformed JSON → `-32700`, non-object → 
 valid bearer get `401`. Bind failures at startup log `tools_server_failed error_type=…` and the
 poll loop continues without the MCP endpoint; `Worker.run` stops the server in its `finally`.
 
-**Out-of-band stop commands (`src/worker/control.py`):** `/stop` and `/cancel` (topic-scoped)
-and `/stop all` (admin profile only) are intercepted by the `harpy-iac` Lambda and written to
-`harpy-bot-control-queue`; they never enter the main queue. The payload is versioned
-(`v: 1`, `command: "stop"`, `scope: "topic"|"all"`, `profile`, `chat_id`, `chat_type`,
-`from_id`, `message_id`, `message_thread_id`, `requested_at`) and validated strictly by
-`parse_control_payload` (invalid payloads are discarded without a Telegram reply). A daemon
-`ControlListener` thread long-polls the control queue (enabled only when
-`SQS_CONTROL_QUEUE_URL` is set) and asks `ActiveTurnRegistry` to stop matching turns via
-`HermesRunHandle.request_stop()` (`POST /p/<profile>/v1/runs/<run_id>/stop`). The processor
-and `ChannelTools` register each active turn (nested channel turns are keyed by their parent
-topic, so a topic stop cancels them together with the main turn) and attach the run handle
-through `on_run_started`; a stop requested before the run starts is delivered as soon as the
-handle is attached. Outcomes: `stop_requested` (no listener reply; the processor sends
-“Execution stopped.” in the topic, deletes the main SQS message without retry and logs
-`message_processed profile=… outcome=stopped`), `nothing_running` (“Nothing is running right
-now.”), `already_stopping` (“A stop request is already in progress.”) and `stop_failed`
-(“Could not stop the running task right now. Please try again.”). Commands older than
-`CONTROL_STOP_MAX_AGE_SECONDS` are discarded silently. Tuning env vars:
-`SQS_CONTROL_QUEUE_URL`, `CONTROL_WAIT_TIME_SECONDS`, `CONTROL_MAX_MESSAGES`,
-`CONTROL_POLL_ERROR_BACKOFF_SECONDS`, `CONTROL_STOP_MAX_AGE_SECONDS`,
-`HERMES_RUN_POLL_INTERVAL_SECONDS`. Logs never contain chat ids, tokens or message text.
+**Out-of-band control commands (`src/worker/control.py`):** the `harpy-iac` Lambda writes
+admin-only action payloads to `harpy-bot-control-queue` (never the main queue), strictly
+validated by `parse_control_payload` (invalid payloads/unknown actions are logged and
+discarded without a Telegram reply; only the `admin` profile is accepted — non-admin payloads
+are rejected with `control_command_rejected reason=not_admin`):
+
+```json
+{"v": 1, "action": "stop_all", "request_id": "<uuid>", "requested_at": 1760000000,
+ "profile": "admin", "chat_id": -100123, "chat_type": "supergroup", "from_id": 456,
+ "message_id": 790, "message_thread_id": 42}
+```
+```json
+{"v": 1, "action": "pc_off", "request_id": "<uuid>", "requested_at": 1760000000,
+ "ttl_seconds": 60, "profile": "admin", "chat_id": 123, "chat_type": "private",
+ "from_id": 456, "message_id": 790, "message_thread_id": null}
+```
+```json
+{"v": 1, "action": "pc_cancel", "request_id": "<uuid>", "requested_at": 1760000000,
+ "profile": "admin", "chat_id": 123, "chat_type": "private", "from_id": 456,
+ "message_id": 790, "message_thread_id": null}
+```
+
+Legacy `{"v":1,"command":"stop","scope":"topic|all",...}` payloads remain accepted for
+`admin` only during rollout. Chat context fields are used only for Telegram replies.
+A daemon `ControlListener` thread long-polls the control queue (enabled only when
+`SQS_CONTROL_QUEUE_URL` is set). Commands older than `CONTROL_STOP_MAX_AGE_SECONDS` are
+discarded silently. Tuning env vars: `SQS_CONTROL_QUEUE_URL`, `CONTROL_WAIT_TIME_SECONDS`,
+`CONTROL_MAX_MESSAGES`, `CONTROL_POLL_ERROR_BACKOFF_SECONDS`, `CONTROL_STOP_MAX_AGE_SECONDS`,
+`HARPY_POWER_DIR` (default `/run/harpy-power` inside the container), `HERMES_RUN_POLL_INTERVAL_SECONDS`.
+Logs never contain chat ids, tokens or message text.
+
+- **`stop_all`**: sets the `StopAllBarrier` watermark (`requested_at`), asks
+  `ActiveTurnRegistry.request_stop(scope="all")` to stop every active turn (main and nested
+  channel turns) through `HermesRunHandle.request_stop()` (`POST /p/<profile>/v1/runs/<run_id>/stop`;
+  a stop requested before the run starts is delivered as soon as the handle attaches),
+  invokes the processor cleanup callback (`clear_pending_failures()`), replies when nothing is
+  running/already stopping/failed and deletes the message. Outcomes/logs keep
+  `stop_requested` (processor sends “Execution stopped.” in the topic and deletes the main
+  message), `nothing_running`, `already_stopping`, `stop_failed`.
+  **Pending queued tasks invalidation:** the worker requests `SentTimestamp` from
+  `harpy-bot-queue`; any message sent before the latest `stop_all` watermark
+  (`sent_ms <= requested_at * 1000`) is deleted without processing/replying
+  (`message_discarded reason=stop_all`, `outcome=discarded_stop_all`) both in `Worker.poll_once`
+  and in `MessageProcessor.handle_message` (closing the race with the listener thread).
+  Messages sent after the stop keep normal processing.
+- **`pc_off` (no LLM)**: atomically writes `shutdown-request.json` (temp file in the same
+  directory + `fsync` + `os.replace`, no leftover temp) into `HARPY_POWER_DIR` with
+  `{"request_id", "requested_at", "ttl_seconds"}`, replies confirmation and deletes the
+  control message. Missing/non-directory/unwritable `HARPY_POWER_DIR` logs a clear error
+  (`power_command action=pc_off outcome=failed reason=power_dir_missing|power_dir_not_directory|write_failed`)
+  and replies a failure message; nothing is created outside the directory.
+- **`pc_cancel` (no LLM)**: atomically writes `cancel-request.json`
+  (`{"request_id", "cancelled_at"}`) and removes `shutdown-request.json` if it exists. This
+  covers cancels that arrive after the watcher already consumed `shutdown-request.json` during
+  the 30s window. Replies confirmation; missing/unwritable directory logs and replies failure.
+- **Host `power_watcher.ps1` (`scripts/host/`)**: polls `HARPY_POWER_DIR` every 5s
+  (`-PollSeconds`, `-Once` for a single cycle). When `shutdown-request.json` exists it
+  validates the JSON (`request_id` UUID, numeric `requested_at`, positive `ttl_seconds`) and
+  TTL (`now - requested_at > ttl_seconds` → expired: deletes the file, logs and does **not**
+  act — this covers the watcher being offline at `pc_off` time). Valid requests delete
+  `shutdown-request.json` **before** waiting the cancel window (~30s, configurable
+  `-CancelWindowSeconds`) while polling `cancel-request.json` for the same `request_id`
+  (consumed/invalid/stale cancel files are removed); a matching cancel logs and aborts before
+  Docker/HTTP/OS. Otherwise it runs `docker compose --project-directory $HARPY_COMPOSE_DIR
+  -f $HARPY_COMPOSE_FILE stop`: **exit != 0 aborts the cycle** without calling
+  `/power/schedule-off` or shutting down. Only on exit 0 it POSTs
+  `${HARPY_POWER_API_URL}/power/schedule-off` with
+  `Authorization: Bearer ${HARPY_POWER_API_TOKEN}` and
+  `{"request_id": "<same uuid>", "delay_seconds": 180}`; on HTTP failure
+  `HARPY_POWER_ON_API_ERROR=continue` (default) logs and proceeds, `abort` logs and skips
+  shutdown. Then it runs `shutdown.exe /s /t 15` (Windows) or `shutdown -h now` (Linux); if
+  that command fails (exit != 0) it immediately POSTs
+  `${HARPY_POWER_API_URL}/power/cancel-off` with the same `request_id` and logs the incident.
+  `DRY_RUN=1` (or `-DryRun`) logs every command and HTTP payload (token redacted as
+  `<redacted>`) without executing `docker compose stop`, real HTTP or OS shutdown.
+  Configuration resolution: explicit parameter > process env > `<repo>\.env` > default.
+  Standardized env vars: `HARPY_POWER_API_URL`, `HARPY_POWER_API_TOKEN` (same value as SSM
+  `/harpy-bot/power-api-token`), `HARPY_POWER_DIR` (host `./power`; container
+  `/run/harpy-power`), `HARPY_COMPOSE_DIR`, `HARPY_COMPOSE_FILE`,
+  `HARPY_POWER_ON_API_ERROR`, `DRY_RUN`. Logs go to `<repo>\logs\power-watcher.log`; the
+  token is never logged.
+  **Boot without login (Windows):** register a Task Scheduler task running as `SYSTEM`
+  (`New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest`,
+  trigger `AtStartup`, action `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+  -File "<repo>\scripts\host\power_watcher.ps1"`); on Linux use a systemd unit
+  (`ExecStart=/usr/bin/pwsh -NoProfile -File /opt/harpy/scripts/host/power_watcher.ps1`,
+  `Restart=always`, `WantedBy=multi-user.target`). Set the env vars in the task/systemd unit
+  (`EnvironmentVariables` / `Environment=`) or in `<repo>\.env`.
+  **Offline behavior:** if the watcher is offline when `pc_off` arrives, the file stays on
+  disk and is discarded by the 60s TTL on the next boot/poll (never replayed); the
+  `shutdown-request.json` is deleted before waiting so a reboot cannot loop a shutdown.
 
 **Hermes wiring (verified against `nousresearch/hermes-agent:v1.0.7` / MCP SDK 2.3.0):** `seed.py`
 renders a native `mcp_servers.harpy_channels` block into every named profile's `config.yaml`
@@ -1027,8 +1106,11 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
 8. **Sandbox boundary:** admin's terminal/file tools run inside the Hermes container as the
    unprivileged `hermes` user; host-facing mounts are `./state:/state`, `./workspaces:/workspaces`
    and admin-only `./addons:/addons`. The worker gets `./state` (best-effort `activity.heartbeat`),
-   `./workspaces` and a read-only `hermes_data:/opt/data:ro` (Hermes-generated media); it never
-   mounts `./addons`. The Hermes container never mounts the host Docker socket; Docker CLI
+   `./workspaces`, a read-only `hermes_data:/opt/data:ro` (Hermes-generated media) and the
+   worker-only power handoff mount `${HARPY_POWER_DIR:-./power}:/run/harpy-power`
+   (`HARPY_POWER_DIR=/run/harpy-power` inside the worker); it never mounts `./addons`. Hermes
+   never mounts `./power` (or `./state`/`./addons` for power purposes) and the power mount
+   exposes no host ports. The Hermes container never mounts the host Docker socket; Docker CLI
    access goes exclusively through the internal `docker-proxy` (`DOCKER_HOST=tcp://docker-proxy:2375`).
 9. **Line endings:** `.gitattributes` forces LF for text (including the extension-less
    `docker/hermes/50-harpy-profiles` hook) and CRLF for `*.ps1` and `*.cmd`.
@@ -1241,10 +1323,23 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     → `HermesRunCancelled`, `failed`), safe error mapping and `error_code` extraction, timeout
     best-effort stop, `on_run_started` handle/stop, `stop_run` status handling, session fork
     endpoint/error safety, slash-command detection, response extraction.
-  - `test_control.py` — control payload validation branches, `ActiveTurnRegistry` topic/all
-    matching, pending stop before run start, already-stopping, retry after failure, nested-turn
-    keys, handle errors without leaking details, and `ControlListener` replies/deletion/stale/
-    invalid payloads/backoff/start-stop lifecycle.
+  - `test_control.py` — legacy and action (`stop_all`/`pc_off`/`pc_cancel`) payload validation
+    branches (UUID, TTL, unknown actions), `ActiveTurnRegistry` topic/all matching, pending stop
+    before run start, already-stopping, retry after failure, nested-turn keys, handle errors
+    without leaking details, `ControlListener` replies/deletion/stale/invalid payloads/backoff/
+    start-stop lifecycle, admin-only rejections for every control action, `stop_all` barrier
+    watermark + cleanup callback, `StopAllBarrier`/`SentTimestamp` helpers, and `pc_off`/
+    `pc_cancel` atomic JSON files (`shutdown-request.json`, `cancel-request.json`,
+    removal of existing shutdown requests, missing/non-directory/unwritable errors with
+    Telegram replies, no temp files left).
+  - `test_power_watcher.py` — `power_watcher.ps1` syntax (PS 5.1/7), expired TTL and malformed
+    request removal, full success path (`docker compose stop` → authenticated
+    `/power/schedule-off` with `request_id`/`delay_seconds=180` → OS shutdown), cancel during
+    the wait window aborting before Docker/HTTP/OS, `docker compose stop` exit != 0 aborting
+    without schedule-off/shutdown, schedule-off HTTP failure with `continue` vs `abort`,
+    unreachable API behavior, shutdown failure calling `/power/cancel-off` with the same
+    `request_id`, `DRY_RUN=1` (no docker/HTTP/shutdown, commands + redacted payload logged,
+    token never logged), and stale cancel-request cleanup.
   - `test_processor.py` — success ordering, typing refresh/stop, retry/poison-pill paths, local
     failure counter, visibility heartbeat, invalid payload discard, delete/visibility failures,
     activity file, privacy of logs, 409 `unknown_execution` auto-recovery (fork + retry, fresh
@@ -1263,10 +1358,11 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   - `test_sessions.py` — active session id resolution (chat and topic), recovery id
     format/uniqueness, persisted override reload, corrupt/invalid state-file handling and
     in-memory degradation.
-  - `test_worker.py` — receive kwargs (20 s long polling, `ApproximateReceiveCount`), batch
-    processing, poll-error recovery, stop/signal handling, heartbeat failure logging, close,
-    tools-server start/stop lifecycle, bind-failure tolerance, control-listener start/stop
-    lifecycle and heartbeat callback wiring.
+  - `test_worker.py` — receive kwargs (20 s long polling, `ApproximateReceiveCount` +
+    `SentTimestamp`), batch processing, poll-error recovery, stop/signal handling, heartbeat
+    failure logging, close, tools-server start/stop lifecycle, bind-failure tolerance,
+    control-listener start/stop lifecycle, heartbeat callback wiring and `stop_all` barrier
+    invalidation/discard of messages queued before the stop (worker + processor).
   - `test_healthcheck.py` — fresh/stale/missing heartbeat and env handling.
   - `test_hermes_seed.py` — DeepSeek primary + xAI Grok `fallback_providers` rendering for all
     profiles, DeepSeek-only mode when `XAI_API_KEY` is empty/placeholder, custom model/base URL
@@ -1369,6 +1465,19 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   without a user session. Docker Desktop starts its engine with the user session, so either enable
   start-at-sign-in and use `-StackTrigger Logon`, or run a Docker engine that starts as a system
   service (e.g. Docker Engine with systemd inside WSL2).
+- **Host `power_watcher.ps1` boot without login and DRY_RUN runbook:** register a Task Scheduler
+  task as `SYSTEM` (`LogonType ServiceAccount`, `RunLevel Highest`, trigger `AtStartup`) running
+  `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "<repo>\scripts\host\power_watcher.ps1"`
+  with env vars set in the task (or in `<repo>\.env`, which the script reads as fallback; process
+  env wins). On Linux host use a systemd unit with `pwsh` (`Restart=always`,
+  `WantedBy=multi-user.target`). For the safe test set `DRY_RUN=1` (or pass `-DryRun`), keep the
+  stack running and run one cycle with `-Once` or leave it running: the log
+  (`logs\power-watcher.log`) shows the exact `docker compose ... stop` command, the redacted
+  `POST ${HARPY_POWER_API_URL}/power/schedule-off` payload (`request_id`, `delay_seconds=180`)
+  and the OS shutdown command without executing any of them. If the watcher is offline when
+  `pc_off` arrives, the file remains in `HARPY_POWER_DIR` and is discarded by its 60s TTL on
+  the next boot/poll; the request file is deleted before the 30s cancel window so a reboot
+  never loops a shutdown.
 - **Future idle-timeout options (not implemented on purpose):** (1) user-input idle via
   `GetLastInputInfo` (15–30 min) valid only in an interactive session; (2) bot-activity-aware idle
   combining user input with `state/activity.heartbeat` (the worker already refreshes it on each

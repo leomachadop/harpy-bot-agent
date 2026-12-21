@@ -250,11 +250,18 @@ services:
       # Active per-chat Hermes session ids after 409 unknown_execution recovery
       HERMES_SESSION_STATE_PATH: /state/hermes-sessions.json
       WORKSPACES_ROOT: /workspaces
+      # Shared power-control directory (mounted below, worker-only). The worker
+      # writes shutdown-request.json / cancel-request.json for the host
+      # power_watcher; hermes never mounts it.
+      HARPY_POWER_DIR: /run/harpy-power
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - ./state:/state
       # Read-write: the worker creates per-user workspaces and writes topics.json
       - ./workspaces:/workspaces
+      # Power-control handoff directory shared with the host power_watcher.
+      # Host path can be overridden with HARPY_POWER_DIR in .env (default ./power).
+      - ${HARPY_POWER_DIR:-./power}:/run/harpy-power
       # Read-only: Hermes home / generated media (image_gen, downloads, caches)
       # so MEDIA:/opt/data/... directives can be uploaded to Telegram.
       - hermes_data:/opt/data:ro

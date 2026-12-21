@@ -29,6 +29,10 @@ workspaces/*
 addons/*
 !addons/.gitkeep
 
+# Host power-control handoff directory (ephemeral signal files)
+power/*
+!power/.gitkeep
+
 # OS / IDE
 .DS_Store
 Thumbs.db
