@@ -24,6 +24,10 @@ def _powershell_executable() -> str | None:
     return shutil.which("pwsh") or shutil.which("powershell")
 
 
+def _expected_shutdown_call() -> str:
+    return "FAKE-SHUTDOWN /s /t 15" if os.name == "nt" else "FAKE-SHUTDOWN -h now"
+
+
 def _available_powershells() -> list[tuple[str, str]]:
     shells: list[tuple[str, str]] = []
     if os.name == "nt":
@@ -317,7 +321,7 @@ def test_power_watcher_success_stops_stack_schedules_outage_and_shuts_down(tmp_p
         assert request["headers"]["authorization"] == f"Bearer {API_TOKEN}"
         assert request["body"] == {"request_id": REQUEST_ID, "delay_seconds": 180}
         shutdown_calls = watcher.shutdown_calls()
-        assert "FAKE-SHUTDOWN /s /t 15" in shutdown_calls
+        assert _expected_shutdown_call() in shutdown_calls
         log = watcher.log()
         assert "OS shutdown requested" in log
         assert API_TOKEN not in log
@@ -383,7 +387,7 @@ def test_power_watcher_api_error_continue_still_shuts_down(tmp_path):
         assert result.returncode == 0, result.stdout + result.stderr
         assert len(api.requests) == 1
         assert api.requests[0]["path"] == "/power/schedule-off"
-        assert "FAKE-SHUTDOWN /s /t 15" in watcher.shutdown_calls()
+        assert _expected_shutdown_call() in watcher.shutdown_calls()
         assert "HARPY_POWER_ON_API_ERROR=continue" in watcher.log()
 
 
@@ -409,7 +413,7 @@ def test_power_watcher_api_unreachable_continue_still_shuts_down(tmp_path):
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Power API POST /power/schedule-off failed" in watcher.log()
-    assert "FAKE-SHUTDOWN /s /t 15" in watcher.shutdown_calls()
+    assert _expected_shutdown_call() in watcher.shutdown_calls()
 
 
 def test_power_watcher_shutdown_failure_calls_cancel_off_with_same_request_id(tmp_path):
@@ -430,7 +434,7 @@ def test_power_watcher_shutdown_failure_calls_cancel_off_with_same_request_id(tm
         log = watcher.log()
         assert "OS shutdown command failed (exit code 2)" in log
         assert "Cancel-off sent after shutdown failure" in log
-        assert "FAKE-SHUTDOWN /s /t 15" in watcher.shutdown_calls()
+        assert _expected_shutdown_call() in watcher.shutdown_calls()
 
 
 def test_power_watcher_dry_run_logs_everything_without_side_effects(tmp_path):
