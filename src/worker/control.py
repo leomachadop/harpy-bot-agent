@@ -16,8 +16,12 @@ poll loop. Supported payloads (``v: 1``):
   accepted for the ``admin`` profile only during rollout.
 
 Chat context fields (``chat_id``, ``message_thread_id``, ...) are used only to
-reply in Telegram. Unknown actions are logged and ignored. Only the ``admin``
-profile may trigger any control action (validated here and in the Lambda).
+reply in Telegram when the worker has something the Lambda acknowledgement does
+not cover: for ``pc_off``/``pc_cancel`` the Lambda already sends the immediate
+confirmation, so the worker stays silent on success and only reports real
+failures (missing/unwritable power dir, write failure) or stop outcomes.
+Unknown actions are logged and ignored. Only the ``admin`` profile may trigger
+any control action (validated here and in the Lambda).
 
 The ``ActiveTurnRegistry`` is shared with the message processor (main turns)
 and the cross-channel tools (nested turns), so a stop for a topic or stop_all
@@ -71,12 +75,7 @@ NOTHING_RUNNING_TEXT = "Nothing is running right now."
 ALREADY_STOPPING_TEXT = "A stop request is already in progress."
 STOP_FAILED_TEXT = "Could not stop the running task right now. Please try again."
 STOPPED_CONFIRMATION_TEXT = "Execution stopped."
-PC_OFF_ACCEPTED_TEXT = (
-    "Power-off request received. The PC will stop the stack and cut the outlet "
-    "after a delay. Send /pccancel to cancel."
-)
 PC_OFF_FAILED_TEXT = "Could not record the power-off request on the host. Please try again."
-PC_CANCEL_CONFIRMED_TEXT = "Power-off request cancelled."
 PC_CANCEL_FAILED_TEXT = (
     "Could not record the power-off cancellation on the host. Please try again."
 )
@@ -642,7 +641,8 @@ class ControlListener:
             self._reply(command, PC_OFF_FAILED_TEXT)
             self._delete(receipt_handle)
             return
-        self._reply(command, PC_OFF_ACCEPTED_TEXT)
+        # No success reply: the Lambda already sent the single confirmation; the
+        # worker only reports real failures to write the host handoff file.
         logger.info("power_command action=pc_off outcome=written request_id=%s", request_id)
         self._delete(receipt_handle)
 
@@ -669,7 +669,8 @@ class ControlListener:
             self._reply(command, PC_CANCEL_FAILED_TEXT)
             self._delete(receipt_handle)
             return
-        self._reply(command, PC_CANCEL_CONFIRMED_TEXT)
+        # No success reply: the Lambda already confirmed the cancellation; the
+        # worker only reports real failures to write the host handoff file.
         logger.info("power_command action=pc_cancel outcome=written request_id=%s", request_id)
         self._delete(receipt_handle)
 

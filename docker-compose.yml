@@ -19,10 +19,11 @@ name: harpy-bot-agent
 # on the internal compose network and every /p/<profile>/ route requires that
 # profile's own API_SERVER_KEY.
 #
-# Host mounts: ./state (admin shutdown signal), ./workspaces (per-user files
-# under /workspaces/<telegram_user_id>) and ./addons (admin-only auxiliary
-# Docker services managed through docker-proxy, never through the host socket
-# directly).
+# Host mounts: ./state (worker activity heartbeat and session state, worker
+# only), ./workspaces (per-user files under /workspaces/<telegram_user_id>),
+# ./addons (admin-only auxiliary Docker services managed through docker-proxy,
+# never through the host socket directly) and ./power (worker-only
+# power-control handoff directory consumed by the host power_watcher).
 #
 # The only host port published by the stack is Caddy on 127.0.0.1:80, a
 # local-only reverse proxy for the Hermes Dashboard at
@@ -75,8 +76,6 @@ services:
     volumes:
       # Hermes config, memory, sessions and state.db (WAL-safe native volume)
       - hermes_data:/opt/data
-      # Admin-only shutdown signal watched by the host watchdog
-      - ./state:/state
       # Per-user persistent workspaces and shared household files
       - ./workspaces:/workspaces
       # Admin-only self-contained auxiliary Docker services

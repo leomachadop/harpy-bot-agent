@@ -3,12 +3,15 @@
 .SYNOPSIS
     Removes the HarpyBot Windows Scheduled Tasks registered by register-tasks.ps1.
 
+.DESCRIPTION
+    Removes HarpyBotAgent-Stack and HarpyBotAgent-PowerWatcher.
+
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\unregister-tasks.ps1
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [string[]]$TaskNames = @("HarpyBotAgent-Stack", "HarpyBotAgent-ShutdownWatchdog")
+    [string[]]$TaskNames = @("HarpyBotAgent-Stack", "HarpyBotAgent-PowerWatcher")
 )
 
 $ErrorActionPreference = "Stop"

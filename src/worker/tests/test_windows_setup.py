@@ -280,7 +280,8 @@ def test_run_harpy_script_has_required_features():
     assert "$SkipTasks" in script
     assert "register-tasks.ps1" in script
     assert "-StackTrigger Startup" in script
-    assert "-WatchdogTrigger Logon" in script
+    assert "-PowerWatcherTrigger Startup" in script
+    assert "Registered or updated HarpyBotAgent-Stack and HarpyBotAgent-PowerWatcher" in script
 
     # 5. Status summary.
     assert "Invoke-NativeCommand" in script
@@ -288,6 +289,50 @@ def test_run_harpy_script_has_required_features():
     assert '"ps"' in script
     assert "Dashboard URL: http://" in script
     assert "LOCAL_DASHBOARD_HOST" in script
+
+
+def test_register_tasks_registers_resilient_power_watcher():
+    script = _read(WINDOWS_SCRIPTS / "register-tasks.ps1")
+
+    assert 'HarpyBotAgent-PowerWatcher' in script
+    assert '"host"' in script
+    assert '"power_watcher.ps1"' in script
+
+    # Power watcher settings: unlimited runtime, restart on failure, battery
+    # restrictions disabled, and a repetition safeguard for silent exit-0 runs.
+    assert "-ExecutionTimeLimit ([TimeSpan]::Zero)" in script
+    assert "-RestartCount 3" in script
+    assert "-RestartInterval (New-TimeSpan -Minutes 1)" in script
+    assert "-AllowStartIfOnBatteries" in script
+    assert "-DontStopIfGoingOnBatteries" in script
+    assert "-MultipleInstances IgnoreNew" in script
+    assert "-RepetitionInterval (New-TimeSpan -Minutes 5)" in script
+    # Default trigger: boot without login as SYSTEM (no interactive console
+    # window that Windows Terminal could host and close).
+    assert '[string]$PowerWatcherTrigger = "Startup"' in script
+    assert 'New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest' in script
+
+    unregister = _read(WINDOWS_SCRIPTS / "unregister-tasks.ps1")
+    assert "HarpyBotAgent-Stack" in unregister
+    assert "HarpyBotAgent-PowerWatcher" in unregister
+
+
+def test_power_shutdown_uses_only_pcoff_pccancel_and_power_watcher():
+    compose = _read(COMPOSE)
+    hermes_block = compose[compose.index("\n  hermes:\n"): compose.index("\n  docker-proxy:\n")]
+    assert "./state:/state" not in hermes_block
+    assert "./workspaces:/workspaces" in hermes_block
+    assert "./addons:/addons" in hermes_block
+    # The worker still owns ./state for activity heartbeat and session state.
+    assert compose.count("- ./state:/state") == 1
+
+    admin_soul = _read(REPO_ROOT / "docker" / "hermes" / "templates" / "admin" / "SOUL.md")
+    assert "/pcoff" in admin_soul
+    assert "/pccancel" in admin_soul
+    assert "Never create shutdown files or signals" in admin_soul
+
+    admin_config = _read(REPO_ROOT / "docker" / "hermes" / "templates" / "admin" / "config.yaml")
+    assert "/state" not in admin_config
 
 
 def test_root_run_harpy_wrapper_forwards_to_scripts_windows_runner():

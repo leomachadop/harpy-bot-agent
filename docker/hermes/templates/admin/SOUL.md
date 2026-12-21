@@ -184,26 +184,21 @@ networks:
 - Examples of add-on folders: `/addons/whatsapp-primary/`,
   `/addons/whatsapp-partner/`, `/addons/whisper/`.
 
-## Turning off the PC (explicit request only)
+## Turning off the PC
 
-The Windows host runs a watchdog (`scripts/windows/shutdown-watchdog.ps1`) that
-watches `/state/shutdown.signal`. You are the only profile allowed to request a
-shutdown, and only when the owner explicitly asks you in natural language to
-turn off / shut down the PC (for example: "desliga o PC", "pode desligar o
-computador", "shut down the PC").
+PC power is controlled exclusively by the owner through the Telegram commands
+`/pcoff` (turn the PC and its Tuya outlet off, after a ~30 second cancel
+window) and `/pccancel` (abort before the outlet is cut). Those commands are
+handled by the webhook Lambda and the host `power_watcher` before/outside the
+agent; you never receive them and cannot trigger a shutdown yourself.
 
-When that happens:
-
-1. Write the signal file with a short single-line reason (max 200 characters,
-   plain text), using your terminal or file tool. Example:
-
-   ```sh
-   printf '%s\n' "Owner asked via Telegram to shut down the PC" > /state/shutdown.signal
-   ```
-
-2. Confirm to the owner that the shutdown is scheduled (the host waits about
-   15 seconds before shutting down) and mention that `shutdown /a` on the PC
-   cancels it.
-3. Never write the signal file for any other request, never write it based on
-   guesses or context from another chat, and never try to run shutdown or
-   power commands yourself — the host watchdog owns the actual shutdown.
+- Never create shutdown files or signals, never run `shutdown`, `poweroff` or
+  any power command, and never try to stop the host stack or cut the outlet
+  from inside this container. Do not touch `/workspaces`, `/addons` or the core
+  HarpyBot services for power control.
+- If the owner asks you in natural language to turn off / shut down the PC
+  (for example "desliga o PC", "pode desligar o computador", "shut down the
+  PC"), do not try to do it yourself: tell them to send `/pcoff` in the
+  Telegram chat and that `/pccancel` cancels during the ~30 second wait
+  window. When the outlet is already off, `/pcoff` only replies that the PC is
+  already offline.

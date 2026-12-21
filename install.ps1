@@ -6,7 +6,7 @@
 .DESCRIPTION
     Installs HarpyBot into %USERPROFILE%\harpy-bot (or updates an existing
     installation in place). It is safe to re-run at any time: existing .env
-    values, host state/ (including shutdown signals and activity heartbeats),
+    values, host state/ (activity heartbeats and session state),
     logs/, workspaces/ (per-user files), addons/ (admin add-ons) and Docker
     volumes (harpy_hermes_data, including profile memory/sessions) are never
     overwritten or deleted.
