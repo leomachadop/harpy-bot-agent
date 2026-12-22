@@ -38,12 +38,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Setup Python 3.13
-        uses: actions/setup-python@v5
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.14"
 
       - name: Install test dependencies
         run: |
@@ -68,17 +68,17 @@ jobs:
       packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # Full history and tags are needed to find the last vX.Y.Z tag and
           # inspect the Conventional Commits since then.
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Setup Python 3.13
-        uses: actions/setup-python@v5
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.14"
 
       - name: Compute next version
         id: version
@@ -111,7 +111,7 @@ jobs:
 
       - name: Log in to GitHub Container Registry
         if: steps.version.outputs.should_release == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -119,11 +119,11 @@ jobs:
 
       - name: Set up Docker Buildx
         if: steps.version.outputs.should_release == 'true'
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build and push worker image
         if: steps.version.outputs.should_release == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/worker/Dockerfile
@@ -137,7 +137,7 @@ jobs:
 
       - name: Build and push Hermes image
         if: steps.version.outputs.should_release == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./docker/hermes
           file: docker/hermes/Dockerfile

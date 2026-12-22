@@ -113,8 +113,8 @@ def test_release_workflow_publishes_ghcr_images_with_gha_cache_and_tags():
     assert "IMAGE_OWNER: leomachadop" in workflow
     assert "WORKER_IMAGE: harpy-bot-worker" in workflow
     assert "HERMES_IMAGE_NAME: harpy-bot-hermes" in workflow
-    assert "docker/login-action@v3" in workflow
-    assert "docker/setup-buildx-action@v3" in workflow
+    assert "docker/login-action@v4" in workflow
+    assert "docker/setup-buildx-action@v4" in workflow
 
     for image, scope, context in (
         ("WORKER_IMAGE", "worker", "context: ."),
@@ -127,7 +127,7 @@ def test_release_workflow_publishes_ghcr_images_with_gha_cache_and_tags():
         assert f"cache-to: type=gha,mode=max,scope={scope}" in workflow
         assert context in workflow
 
-    assert "docker/build-push-action@v6" in workflow
+    assert "docker/build-push-action@v7" in workflow
     assert workflow.count("push: true") == 2
 
 

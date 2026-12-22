@@ -214,7 +214,7 @@ def test_dockerfiles_only_copy_expected_runtime_files_and_no_secrets():
 
 def test_dockerfile_and_workflows_use_current_python_and_pinned_dependencies():
     worker_dockerfile = _read(WORKER_DOCKERFILE)
-    assert worker_dockerfile.splitlines()[0].strip() == "FROM python:3.13-slim"
+    assert worker_dockerfile.splitlines()[0].strip() == "FROM python:3.14-slim"
 
     requirements = _read(REPO_ROOT / "requirements.txt")
     assert "boto3>=1.45,<2" in requirements
@@ -225,7 +225,7 @@ def test_dockerfile_and_workflows_use_current_python_and_pinned_dependencies():
 
     for workflow_path in (CI_WORKFLOW, RELEASE_WORKFLOW):
         workflow = _read(workflow_path)
-        assert 'python-version: "3.13"' in workflow
+        assert 'python-version: "3.14"' in workflow
         assert 'python-version: "3.15"' not in workflow
 
 
