@@ -311,6 +311,23 @@ harpy restart hermes
 Existing OpenRouter setups keep working: your `OPENROUTER_API_KEY`, `LLM_MODEL` and `LLM_BASE_URL`
 are preserved, and you can force OpenRouter with `LLM_PROVIDER=openrouter`.
 
+### Document attachments
+
+The worker handles Telegram document attachments directly inside `harpy-bot-worker`
+(no extra container or sidecar):
+
+- **Text pass-through:** `.md`, `.markdown`, `.txt`, `.csv`, and `.json` are validated as UTF-8
+  (`cp1252` files are transcoded to `<stem>.converted.md` in UTF-8).
+- **Office & PDF conversion:** `.pdf`, `.docx`, `.xlsx`, `.xls`, and `.pptx` are verified for
+  magic bytes and container/PDF integrity, converted with embedded `MarkItDown`
+  (`enable_plugins=False`) in a bounded child subprocess, sanitized (cleaning `NaN`/`Unnamed:N`,
+  empty rows, orphan separators, and sparse form tables), and saved as `<stem>.converted.md`
+  next to the original under `/workspaces/<telegram_user_id>/incoming/`.
+- **Limits and errors:** Files above 20 MB, binary null-byte text files, password-protected or
+  scanned/empty PDFs, corrupted archives, timeouts (`DOCUMENT_CONVERT_TIMEOUT_SECONDS`, default
+  `60`), and unsupported formats (including legacy `.doc` in v1) are reported back via
+  `attachment_error` so Hermes explains the reason instead of guessing missing contents.
+
 ## Updates, Data & Safety
 
 - **Automatic updates:** Watchtower checks the GHCR images every 5 minutes

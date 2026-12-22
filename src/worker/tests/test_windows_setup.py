@@ -214,18 +214,19 @@ def test_dockerfiles_only_copy_expected_runtime_files_and_no_secrets():
 
 def test_dockerfile_and_workflows_use_current_python_and_pinned_dependencies():
     worker_dockerfile = _read(WORKER_DOCKERFILE)
-    assert worker_dockerfile.splitlines()[0].strip() == "FROM python:3.15-slim"
+    assert worker_dockerfile.splitlines()[0].strip() == "FROM python:3.13-slim"
 
     requirements = _read(REPO_ROOT / "requirements.txt")
     assert "boto3>=1.45,<2" in requirements
     assert "httpx>=0.29,<1" in requirements
+    assert "markitdown[pdf,docx,xlsx,xls,pptx]==0.1.10" in requirements
     dev_requirements = _read(REPO_ROOT / "requirements-dev.txt")
     assert "pytest>=9,<10" in dev_requirements
 
     for workflow_path in (CI_WORKFLOW, RELEASE_WORKFLOW):
         workflow = _read(workflow_path)
-        assert 'python-version: "3.15"' in workflow
-        assert 'python-version: "3.13"' not in workflow
+        assert 'python-version: "3.13"' in workflow
+        assert 'python-version: "3.15"' not in workflow
 
 
 # ── Windows runner (run-harpy.ps1) ───────────────────────────────────────────

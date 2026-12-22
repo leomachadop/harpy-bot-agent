@@ -20,7 +20,7 @@ harpy-iac: Lambda → SQS harpy-bot-control-queue ({v:1, action: stop_all|pc_off
                         ▼
 Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on 127.0.0.1:80
 ┌────────────────────────────────────────────────────────────────────────────────────────────┐
-│ worker (python:3.15-slim, non-root uid 10001)                                              │
+│ worker (python:3.13-slim, non-root uid 10001)                                              │
 │   validate v=1 payload → ProfileRouter → TypingIndicator (sendChatAction typing)           │
 │   → POST http://hermes:8642/p/<profile>/v1/runs → poll GET /v1/runs/<id> (cancellable)     │
 │   → TelegramClient.sendMessage(chat_id, reply)  (split ≤ 4096 UTF-16 units, paced)         │
@@ -93,6 +93,7 @@ src/worker/
   __main__.py main.py              # python -m worker entrypoint, client wiring
   config.py                        # Settings.from_env (errors name variables only)
   control.py                       # out-of-band control payload parser, ActiveTurnRegistry, ControlListener
+  documents.py                     # Embedded text/Office/PDF validation, MarkItDown subprocess conversion, Markdown sanitization
   payload.py                       # parse_payload + IncomingMessage (v=1 contract, optional message_thread_id)
   profiles.py                      # PROFILE_NAMES, session_id_for/session_key_for (chat + topic), ProfileRouter
   sessions.py                      # active session ids per chat/topic + persisted 409 recovery overrides
@@ -129,11 +130,11 @@ Caddyfile                          # http://{$LOCAL_DASHBOARD_HOST:harpy.localho
 requirements.txt                   # worker runtime deps: boto3, httpx
 requirements-dev.txt               # -r requirements.txt + pytest
 pytest.ini                         # testpaths = src/worker/tests, pythonpath = src
-docker/worker/Dockerfile           # python:3.15-slim, user harpy (10001), CMD python -m worker
+docker/worker/Dockerfile           # python:3.13-slim, user harpy (10001), CMD python -m worker
 state/.gitkeep                     # host folder bind-mounted at /state in the worker only (contents gitignored)
 workspaces/.gitkeep                # host per-user workspaces bind-mounted at /workspaces
 addons/.gitkeep                    # host admin add-ons bind-mounted at /addons
-.github/workflows/ci.yml           # pytest (3.15) + docker compose config on PRs to main
+.github/workflows/ci.yml           # pytest (3.13) + docker compose config on PRs to main
 .github/workflows/release.yml      # main: pytest → SemVer tag/release → GHCR images
 ```
 
@@ -172,6 +173,15 @@ for media without text), `text` (selected `quote.text` first, then replied `text
 `media` indicator (`[foto]`, `[documento: name.md]`, `[áudio: name]`, `[voz]`, …).
 The worker never follows nested replies or `raw_update`. Missing or malformed `reply_to`
 is treated as "no reply context" without discarding the message.
+
+Optional `attachments` items keep `kind` as `"photo"` or `"document"` and may also include
+optional `category` (`"image"`, `"text"`, or `"office"`) and `extension` (normalized lowercase
+with leading dot). Older producers omitting both fields remain valid. Non-image documents are
+processed inside the worker container (`src/worker/documents.py`) using `markitdown==0.1.10`
+on Python 3.13 (`mem_limit: 1g` on `worker`); legacy `.doc` is unsupported in v1. Converted
+files are written beside the original as `<stem>.converted.md`, context blocks expose
+`category`, `readable_path`, and `conversion`, failures emit `attachment_error`, and
+attachments with a leading `/` caption are never skipped.
 
 `telegram_user_id` is derived from `from_id` when absent (and may be supplied
 explicitly by the producer); it is validated as digits/alphanumeric only so it
@@ -956,7 +966,7 @@ default.
 **Release workflow (`.github/workflows/release.yml`).** Runs on every push to `main`; `concurrency:
 release-main` (no cancel) serializes merges so tags and images cannot race.
 
-1. `test` job: Python 3.15 `pytest` plus `docker compose config --quiet` for the base file and the dev
+1. `test` job: Python 3.13 `pytest` plus `docker compose config --quiet` for the base file and the dev
    override. `release` has `needs: test`, so failures abort before anything is published.
 2. `scripts/ci/next_version.py` computes the next SemVer from Conventional Commits since the latest
    reachable `vX.Y.Z` tag (non-semver/prerelease tags ignored): breaking (`!` before `:` or
@@ -1416,7 +1426,7 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     compose provider env wiring to `hermes` only; rollback script wiring.
   - `test_windows_setup.py` — pinned `harpy_hermes_data` volume, no volume-removal commands in any
     Windows script (including root wrappers/installer/shims), `.dockerignore` allowlists and
-    Dockerfile COPY/ENV hygiene, pinned Python 3.15 base image / workflow versions / dependency
+    Dockerfile COPY/ENV hygiene, pinned Python 3.13 base image / workflow versions / dependency
     ranges, `run-harpy.ps1` feature checks and root wrapper parameter forwarding, PowerShell syntax
     validation for all scripts, installer static contract (GitHub release download, PATH
     deduplication/User scope/`WM_SETTINGCHANGE`, protected `.env`/`state`/`logs`/`workspaces`/
@@ -1430,12 +1440,12 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     not mounting `./state`, and the admin `SOUL.md` pointing natural-language shutdown
     requests to `/pcoff` instead of writing trigger files.
 - Run locally: `python -m venv .venv && .venv\Scripts\python -m pip install -r requirements-dev.txt && .venv\Scripts\python -m pytest`.
-  Code stays compatible with Python 3.11+ for local runs; CI and the worker image use 3.15.
+  Code stays compatible with Python 3.11+ for local runs; CI and the worker image use 3.13.
 
 ## CI/CD
 
 - `.github/workflows/ci.yml` runs on `pull_request` to `main`:
-  - **Pytest** — Python 3.15, `pip install -r requirements-dev.txt`, `python -m pytest`.
+  - **Pytest** — Python 3.13, `pip install -r requirements-dev.txt`, `python -m pytest`.
   - **Docker Compose config** — `cp .env.example .env && docker compose config --quiet` and the same
     with `-f docker-compose.yml -f docker-compose.dev.yml`.
 - `.github/workflows/release.yml` runs on `push` to `main`: tests → SemVer computation from

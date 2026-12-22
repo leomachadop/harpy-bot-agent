@@ -49,6 +49,12 @@ from worker.control import (
     extract_sent_timestamp_ms,
 )
 from worker.hermes import HermesRunCancelled, is_hermes_command
+from worker.documents import (
+    DEFAULT_CONVERT_TIMEOUT_SECONDS,
+    classify_document,
+    process_document,
+    sanitize_original_name,
+)
 from worker.logging_setup import error_status_code
 from worker.payload import (
     Attachment,
@@ -140,15 +146,53 @@ def _topic_document_label(topic: Any) -> str | None:
     return None
 
 
+def _safe_attachment_meta(value: Any) -> str:
+    return str(value).replace("\r", " ").replace("\n", " ").replace("|", " ").strip()
+
+
 def format_attachments_context(saved: list[dict[str, Any]]) -> list[str]:
-    """Render saved attachments as context-block lines (local paths included)."""
+    """Render saved and failed attachments as context-block lines."""
     lines: list[str] = []
+    has_readable_document = False
+    has_error = False
     for item in saved:
-        parts = [f"path={item['path']}", f"kind={item['kind']}"]
-        for key in ("mime_type", "width", "height", "bytes", "original_name"):
-            if key in item:
-                parts.append(f"{key}={item[key]}")
-        lines.append("attachment: " + " | ".join(parts))
+        error = item.get("error")
+        if "path" in item:
+            parts = [f"path={item['path']}", f"kind={item['kind']}"]
+            for key in (
+                "category",
+                "mime_type",
+                "width",
+                "height",
+                "bytes",
+                "original_name",
+                "readable_path",
+                "conversion",
+                "char_count",
+            ):
+                if key in item and item[key] is not None:
+                    parts.append(f"{key}={_safe_attachment_meta(item[key])}")
+            lines.append("attachment: " + " | ".join(parts))
+            if item.get("readable_path") and item.get("category") in ("text", "office"):
+                has_readable_document = True
+        if error:
+            has_error = True
+            err_parts = [f"kind={item.get('kind', 'document')}"]
+            for key in ("category", "original_name", "reason"):
+                if item.get(key):
+                    err_parts.append(f"{key}={_safe_attachment_meta(item[key])}")
+            err_parts.append(f"error={_safe_attachment_meta(error)}")
+            lines.append("attachment_error: " + " | ".join(err_parts))
+    if has_readable_document:
+        lines.append(
+            "attachment_note: Read the document content from readable_path "
+            "inside the workspace before answering."
+        )
+    if has_error:
+        lines.append(
+            "attachment_note: Explain any attachment_error clearly to the user "
+            "without guessing missing file contents."
+        )
     return lines
 
 
@@ -378,7 +422,7 @@ class MessageProcessor:
                 )
                 topic = self._topics.resolve(profile, incoming.chat_id, message_thread_id)
                 tool_context_token: str | None = None
-                if is_hermes_command(incoming.text):
+                if is_hermes_command(incoming.text) and not incoming.attachments:
                     # Hermes slash control commands must reach the API untouched so
                     # any build that dispatches them recognizes the leading slash.
                     prompt_text = incoming.text
@@ -517,10 +561,30 @@ class MessageProcessor:
         logger.info("message_processed profile=%s outcome=stopped", incoming.profile)
         return "stopped"
 
+    @staticmethod
+    def _attachment_error_record(
+        attachment: Attachment,
+        *,
+        category: str,
+        reason: str,
+        error: str,
+    ) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "kind": attachment.kind,
+            "status": "failed",
+            "category": category,
+            "reason": reason,
+            "error": error,
+        }
+        safe_name = sanitize_original_name(attachment.file_name)
+        if safe_name:
+            record["original_name"] = safe_name
+        return record
+
     def _save_attachments(
         self, incoming: IncomingMessage, workspace: Any
     ) -> list[dict[str, Any]]:
-        """Download each attachment untouched into ``<workspace>/incoming/``."""
+        """Download each attachment into ``<workspace>/incoming/`` and convert documents."""
         if not incoming.attachments:
             return []
         directory = workspace.workspace_dir / _INCOMING_DIRNAME
@@ -528,12 +592,59 @@ class MessageProcessor:
             directory.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             logger.warning("attachment_dir_failed error_type=%s", type(exc).__name__)
-            return []
+            return [
+                self._attachment_error_record(
+                    attachment,
+                    category=classify_document(
+                        file_name=attachment.file_name,
+                        mime_type=attachment.mime_type,
+                        declared_category=attachment.category,
+                        declared_extension=attachment.extension,
+                    ),
+                    reason="storage_error",
+                    error="could not prepare workspace incoming directory for the attachment",
+                )
+                for attachment in incoming.attachments
+            ]
         saved: list[dict[str, Any]] = []
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        convert_timeout = getattr(
+            self.settings,
+            "document_convert_timeout_seconds",
+            DEFAULT_CONVERT_TIMEOUT_SECONDS,
+        )
         for index, attachment in enumerate(incoming.attachments, start=1):
             temp_path: Path | None = None
+            category = classify_document(
+                file_name=attachment.file_name,
+                mime_type=attachment.mime_type,
+                declared_category=attachment.category,
+                declared_extension=attachment.extension,
+            )
             try:
+                if (
+                    isinstance(attachment.file_size, int)
+                    and not isinstance(attachment.file_size, bool)
+                    and attachment.file_size > _MAX_ATTACHMENT_BYTES
+                ):
+                    logger.warning(
+                        "attachment_failed message_id=%s index=%d reason=file_too_large",
+                        incoming.message_id,
+                        index,
+                    )
+                    saved.append(
+                        self._attachment_error_record(
+                            attachment,
+                            category=category,
+                            reason="file_too_large",
+                            error=(
+                                f"attachment exceeds the "
+                                f"{_MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB limit"
+                            ),
+                        )
+                    )
+                    continue
+
                 file_info = self.telegram.get_file(attachment.file_id)
                 file_path = file_info.get("file_path")
                 if not isinstance(file_path, str) or not file_path:
@@ -546,7 +657,23 @@ class MessageProcessor:
                     and not isinstance(declared_size, bool)
                     and declared_size > _MAX_ATTACHMENT_BYTES
                 ):
-                    raise TelegramError("telegram file exceeds size limit")
+                    logger.warning(
+                        "attachment_failed message_id=%s index=%d reason=file_too_large",
+                        incoming.message_id,
+                        index,
+                    )
+                    saved.append(
+                        self._attachment_error_record(
+                            attachment,
+                            category=category,
+                            reason="file_too_large",
+                            error=(
+                                f"attachment exceeds the "
+                                f"{_MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB limit"
+                            ),
+                        )
+                    )
+                    continue
                 suffix = _attachment_suffix(attachment, file_path)
                 destination = directory / f"{stamp}_{incoming.message_id}_{index}{suffix}"
                 temp_path = destination.with_name(destination.name + ".part")
@@ -564,8 +691,48 @@ class MessageProcessor:
                     record["width"] = attachment.width
                 if attachment.height:
                     record["height"] = attachment.height
-                if attachment.file_name:
-                    record["original_name"] = attachment.file_name
+                safe_name = sanitize_original_name(attachment.file_name)
+                if safe_name:
+                    record["original_name"] = safe_name
+
+                # Non-image document attachments are validated and (for Office/PDF
+                # or cp1252 text) converted into UTF-8 Markdown next to the original.
+                is_image = attachment.kind == "photo" or (
+                    classify_document(
+                        file_name=attachment.file_name,
+                        file_path=file_path,
+                        mime_type=attachment.mime_type,
+                        declared_category=attachment.category,
+                        declared_extension=attachment.extension,
+                    )
+                    == "image"
+                )
+                if not is_image:
+                    doc_result = process_document(
+                        destination,
+                        original_name=attachment.file_name,
+                        mime_type=attachment.mime_type,
+                        declared_category=attachment.category,
+                        declared_extension=attachment.extension,
+                        size_bytes=size,
+                        timeout_seconds=convert_timeout,
+                    )
+                    record["category"] = doc_result.category
+                    record["conversion"] = doc_result.conversion
+                    if doc_result.readable_path is not None:
+                        record["readable_path"] = doc_result.readable_path
+                    if doc_result.char_count is not None:
+                        record["char_count"] = doc_result.char_count
+                    if doc_result.status == "failed":
+                        record["status"] = "failed"
+                        record["reason"] = doc_result.reason or "conversion_failed"
+                        record["error"] = doc_result.error or "failed to process document"
+                        logger.warning(
+                            "attachment_conversion_failed message_id=%s index=%d reason=%s",
+                            incoming.message_id,
+                            index,
+                            record["reason"],
+                        )
                 saved.append(record)
             except Exception as exc:  # noqa: BLE001 - a failed attachment never blocks the reply
                 if temp_path is not None:
@@ -578,6 +745,22 @@ class MessageProcessor:
                     incoming.message_id,
                     index,
                     type(exc).__name__,
+                )
+                if isinstance(exc, TelegramError):
+                    reason = "download_failed"
+                    msg = str(exc) or "failed to download attachment from Telegram"
+                    if "size limit" in msg.lower():
+                        reason = "file_too_large"
+                else:
+                    reason = "download_failed"
+                    msg = f"failed to save attachment ({type(exc).__name__})"
+                saved.append(
+                    self._attachment_error_record(
+                        attachment,
+                        category=category,
+                        reason=reason,
+                        error=msg,
+                    )
                 )
         return saved
 

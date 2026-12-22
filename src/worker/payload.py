@@ -16,6 +16,7 @@ PAYLOAD_VERSION = 1
 PROFILES: tuple[str, ...] = ("admin", "guest", "casa", "partner")
 CHAT_TYPES: tuple[str, ...] = ("private", "group", "supergroup")
 ATTACHMENT_KINDS: tuple[str, ...] = ("photo", "document")
+ATTACHMENT_CATEGORIES: tuple[str, ...] = ("image", "text", "office")
 MAX_ATTACHMENTS = 10
 MAX_REPLY_TEXT_CHARS = 800
 REPLY_TRUNCATION_SUFFIX = "…"
@@ -32,7 +33,7 @@ class PayloadError(Exception):
 
 @dataclass(frozen=True)
 class Attachment:
-    """Image attachment metadata forwarded by the webhook producer."""
+    """Attachment metadata forwarded by the webhook producer."""
 
     kind: str
     file_id: str
@@ -42,6 +43,8 @@ class Attachment:
     file_name: str | None = None
     mime_type: str | None = None
     file_size: int | None = None
+    category: str | None = None
+    extension: str | None = None
 
 
 @dataclass(frozen=True)
@@ -172,7 +175,7 @@ def _parse_optional_thread_id(value: Any) -> int | None:
 
 
 def _parse_attachments(raw: Any) -> tuple[Attachment, ...]:
-    """Validate the optional ``attachments`` list (images from Telegram)."""
+    """Validate the optional ``attachments`` list (images and documents from Telegram)."""
     if raw is None:
         return ()
     if not isinstance(raw, list) or len(raw) > MAX_ATTACHMENTS:
@@ -200,6 +203,8 @@ def _parse_attachments(raw: Any) -> tuple[Attachment, ...]:
                 file_name=_optional_text(item.get("file_name")),
                 mime_type=_optional_text(item.get("mime_type")),
                 file_size=_optional_positive_int(item.get("file_size")),
+                category=_optional_category(item.get("category")),
+                extension=_optional_extension(item.get("extension")),
             )
         )
     return tuple(parsed)
@@ -211,6 +216,29 @@ def _optional_text(value: Any) -> str | None:
     if not isinstance(value, str) or not value:
         raise PayloadError("invalid_attachments")
     return value
+
+
+def _optional_category(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in ATTACHMENT_CATEGORIES:
+        raise PayloadError("invalid_attachments")
+    return value
+
+
+def _optional_extension(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise PayloadError("invalid_attachments")
+    normalized = value.strip().lower()
+    if not normalized:
+        raise PayloadError("invalid_attachments")
+    if not normalized.startswith("."):
+        normalized = "." + normalized
+    if len(normalized) > 11 or not normalized[1:].isalnum():
+        raise PayloadError("invalid_attachments")
+    return normalized
 
 
 def _optional_positive_int(value: Any) -> int | None:
