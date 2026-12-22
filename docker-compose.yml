@@ -240,6 +240,8 @@ services:
       TELEGRAM_LONG_REPLY_THRESHOLD_CHARS: ${TELEGRAM_LONG_REPLY_THRESHOLD_CHARS:-3800}
       # Timezone used in .md filenames (empty defaults to America/Sao_Paulo).
       TZ: ${TZ:-}
+      # Timeout for embedded MarkItDown conversion of Office/PDF attachments.
+      DOCUMENT_CONVERT_TIMEOUT_SECONDS: ${DOCUMENT_CONVERT_TIMEOUT_SECONDS:-60}
       TYPING_INTERVAL_SECONDS: ${TYPING_INTERVAL_SECONDS:-4.0}
       WORKER_HEARTBEAT_PATH: /tmp/worker-heartbeat
       WORKER_HEARTBEAT_MAX_AGE_SECONDS: ${WORKER_HEARTBEAT_MAX_AGE_SECONDS:-90}
@@ -270,7 +272,7 @@ services:
       timeout: 5s
       retries: 3
       start_period: 40s
-    mem_limit: 512m
+    mem_limit: 1g
     stop_grace_period: 30s
 
   watchtower:

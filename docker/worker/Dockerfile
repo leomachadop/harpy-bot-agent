@@ -1,4 +1,4 @@
-FROM python:3.15-slim
+FROM python:3.14-slim
 
 # Only requirements.txt and the production worker package are copied. The root
 # .dockerignore allowlist keeps .env files, host state, logs, tests and other

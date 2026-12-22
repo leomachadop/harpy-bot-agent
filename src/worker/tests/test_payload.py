@@ -414,3 +414,46 @@ def test_reply_to_ignores_nested_fields():
     assert message.reply_to is not None
     assert message.reply_to.message_id == 14
     assert message.reply_to.text == "resposta direta"
+
+
+def test_payload_parses_optional_document_category_and_extension():
+    payload = make_payload(
+        text="",
+        attachments=[
+            {
+                "kind": "document",
+                "file_id": "doc-pdf-1",
+                "file_name": "Statement.PDF",
+                "mime_type": "application/pdf",
+                "file_size": 4096,
+                "category": "office",
+                "extension": "PDF",
+            }
+        ],
+    )
+    message = parse_payload(json.dumps(payload))
+    attachment = message.attachments[0]
+    assert attachment.kind == "document"
+    assert attachment.category == "office"
+    assert attachment.extension == ".pdf"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"category": "video"},
+        {"category": 123},
+        {"extension": ""},
+        {"extension": "../pdf"},
+        {"extension": 42},
+        {"extension": "waytoolongextension"},
+    ],
+)
+def test_payload_rejects_invalid_attachment_category_or_extension(extra):
+    payload = make_payload(
+        text="",
+        attachments=[{"kind": "document", "file_id": "doc-1", **extra}],
+    )
+    with pytest.raises(PayloadError) as excinfo:
+        parse_payload(json.dumps(payload))
+    assert excinfo.value.reason == "invalid_attachments"

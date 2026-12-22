@@ -35,6 +35,7 @@ DEFAULT_ERROR_REPLY_TEXT = (
 )
 DEFAULT_TELEGRAM_LONG_REPLY_THRESHOLD_CHARS = 3800
 MAX_TELEGRAM_LONG_REPLY_THRESHOLD_CHARS = 4096
+DEFAULT_DOCUMENT_CONVERT_TIMEOUT_SECONDS = 60.0
 
 
 class ConfigError(Exception):
@@ -89,6 +90,7 @@ class Settings:
     tools_server_port: int = DEFAULT_TOOLS_SERVER_PORT
     tool_context_ttl_seconds: float = DEFAULT_TOOL_CONTEXT_TTL_SECONDS
     harpy_power_dir: str = DEFAULT_HARPY_POWER_DIR
+    document_convert_timeout_seconds: float = DEFAULT_DOCUMENT_CONVERT_TIMEOUT_SECONDS
     log_level: str = "INFO"
 
     @classmethod
@@ -205,6 +207,12 @@ class Settings:
                 source, "TOOL_CONTEXT_TTL_SECONDS", DEFAULT_TOOL_CONTEXT_TTL_SECONDS, minimum=1.0
             ),
             harpy_power_dir=_optional(source, "HARPY_POWER_DIR", DEFAULT_HARPY_POWER_DIR),
+            document_convert_timeout_seconds=_number(
+                source,
+                "DOCUMENT_CONVERT_TIMEOUT_SECONDS",
+                DEFAULT_DOCUMENT_CONVERT_TIMEOUT_SECONDS,
+                minimum=1.0,
+            ),
             log_level=_optional(source, "LOG_LEVEL", "INFO").upper(),
         )
 

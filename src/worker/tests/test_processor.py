@@ -2020,3 +2020,227 @@ def test_long_reply_document_label_falls_back_to_topic_role_or_none(settings):
     )
     assert processor.handle_message(make_sqs_message(topic_message, message_id="sqs-2")) == "replied"
     assert telegram.message_topic_labels[-1] == "finance"
+
+
+# --- Embedded document attachments ---
+
+
+def test_markdown_document_attachment_passthrough_and_context(settings):
+    processor, _sqs, telegram, clients, _events = _build(settings)
+    content = "# Quarterly Plan\n\nAll details here.\n".encode("utf-8")
+    telegram.files["doc-md"] = ("documents/file_10.md", content)
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            from_id=424242,
+            chat_id=424242,
+            message_id=900,
+            text="summarize this",
+            attachments=[
+                {
+                    "kind": "document",
+                    "file_id": "doc-md",
+                    "file_name": "plan.md",
+                    "mime_type": "application/octet-stream",
+                    "file_size": len(content),
+                    "category": "text",
+                    "extension": ".md",
+                }
+            ],
+        )
+    )
+
+    assert processor.handle_message(message) == "replied"
+    incoming = Path(settings.workspaces_root) / "424242" / "incoming"
+    saved = sorted(incoming.iterdir())
+    assert len(saved) == 1
+    assert saved[0].suffix == ".md"
+    prompt = clients["admin"].calls[0][0]
+    assert "category=text" in prompt
+    assert f"readable_path={saved[0]}" in prompt
+    assert "conversion=passthrough" in prompt
+    assert "Read the document content from readable_path" in prompt
+    assert "attachment_error:" not in prompt
+
+
+def test_pdf_document_attachment_converts_via_embedded_markitdown(settings):
+    from worker.tests.test_documents import make_minimal_pdf
+
+    processor, _sqs, telegram, clients, _events = _build(settings)
+    content = make_minimal_pdf("Embedded Harpy Invoice 2026")
+    telegram.files["doc-pdf"] = ("documents/file_11.pdf", content)
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            from_id=424242,
+            chat_id=424242,
+            message_id=901,
+            text="extract total",
+            attachments=[
+                {
+                    "kind": "document",
+                    "file_id": "doc-pdf",
+                    "file_name": "invoice.pdf",
+                    "mime_type": "application/pdf",
+                    "file_size": len(content),
+                }
+            ],
+        )
+    )
+
+    assert processor.handle_message(message) == "replied"
+    incoming = Path(settings.workspaces_root) / "424242" / "incoming"
+    converted = list(incoming.glob("*.converted.md"))
+    assert len(converted) == 1
+    assert "Embedded Harpy Invoice 2026" in converted[0].read_text(encoding="utf-8")
+    prompt = clients["admin"].calls[0][0]
+    assert "category=office" in prompt
+    assert "conversion=ok" in prompt
+    assert f"readable_path={converted[0]}" in prompt
+    assert "attachment_error:" not in prompt
+
+
+def test_scanned_pdf_without_caption_reports_attachment_error(settings):
+    from worker.tests.test_documents import make_minimal_pdf
+
+    processor, _sqs, telegram, clients, _events = _build(settings)
+    content = make_minimal_pdf(None)
+    telegram.files["doc-scan"] = ("documents/scan.pdf", content)
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            from_id=424242,
+            chat_id=424242,
+            message_id=902,
+            text="",
+            attachments=[
+                {
+                    "kind": "document",
+                    "file_id": "doc-scan",
+                    "file_name": "scan.pdf",
+                    "mime_type": "application/pdf",
+                    "file_size": len(content),
+                }
+            ],
+        )
+    )
+
+    assert processor.handle_message(message) == "replied"
+    prompt = clients["admin"].calls[0][0]
+    assert "[attachment received without caption]" in prompt
+    assert "conversion=failed:empty_output" in prompt
+    assert "attachment_error:" in prompt
+    assert "reason=empty_output" in prompt
+
+
+def test_oversized_attachment_reports_error_without_downloading(settings):
+    processor, _sqs, telegram, clients, _events = _build(settings)
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            from_id=424242,
+            chat_id=424242,
+            message_id=903,
+            text="",
+            attachments=[
+                {
+                    "kind": "document",
+                    "file_id": "doc-huge",
+                    "file_name": "huge.xlsx",
+                    "file_size": 25 * 1024 * 1024,
+                }
+            ],
+        )
+    )
+
+    assert processor.handle_message(message) == "replied"
+    assert telegram.file_downloads == []
+    prompt = clients["admin"].calls[0][0]
+    assert "attachment_error:" in prompt
+    assert "reason=file_too_large" in prompt
+
+
+def test_slash_caption_with_attachment_is_not_skipped(settings):
+    processor, _sqs, telegram, clients, _events = _build(settings)
+    content = b"# Notes\ncontent\n"
+    telegram.files["doc-slash"] = ("documents/notes.md", content)
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            from_id=424242,
+            chat_id=424242,
+            message_id=904,
+            text="/summarize",
+            attachments=[
+                {
+                    "kind": "document",
+                    "file_id": "doc-slash",
+                    "file_name": "notes.md",
+                    "file_size": len(content),
+                }
+            ],
+        )
+    )
+
+    assert processor.handle_message(message) == "replied"
+    assert telegram.file_downloads == ["documents/notes.md"]
+    prompt = clients["admin"].calls[0][0]
+    assert "readable_path=" in prompt
+    assert prompt.endswith("/summarize")
+
+
+def test_download_failure_emits_attachment_error_in_prompt(settings, caplog):
+    processor, _sqs, telegram, clients, _events = _build(settings)
+    telegram.fail_file_ids.add("missing-doc")
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            from_id=424242,
+            chat_id=424242,
+            message_id=905,
+            text="check this",
+            attachments=[
+                {
+                    "kind": "document",
+                    "file_id": "missing-doc",
+                    "file_name": "report\nfake|name.pdf",
+                }
+            ],
+        )
+    )
+
+    with caplog.at_level("WARNING"):
+        assert processor.handle_message(message) == "replied"
+    prompt = clients["admin"].calls[0][0]
+    assert "path=" not in prompt
+    assert "attachment_error:" in prompt
+    assert "original_name=report fake name.pdf" in prompt
+    assert "attachment_failed" in caplog.text
+
+
+def test_legacy_doc_attachment_reports_unsupported_error(settings):
+    processor, _sqs, telegram, clients, _events = _build(settings)
+    content = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1legacy-word"
+    telegram.files["doc-old"] = ("documents/old.doc", content)
+    message = make_sqs_message(
+        make_payload(
+            profile="admin",
+            from_id=424242,
+            chat_id=424242,
+            message_id=906,
+            text="read this",
+            attachments=[
+                {
+                    "kind": "document",
+                    "file_id": "doc-old",
+                    "file_name": "old.doc",
+                    "file_size": len(content),
+                }
+            ],
+        )
+    )
+
+    assert processor.handle_message(message) == "replied"
+    prompt = clients["admin"].calls[0][0]
+    assert "attachment_error:" in prompt
+    assert "reason=unsupported_legacy_doc" in prompt

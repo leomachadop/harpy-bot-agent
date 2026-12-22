@@ -183,3 +183,19 @@ def test_invalid_numeric_values_are_rejected_safely(name, value):
     assert name in message
     if "secret" in value:
         assert value not in message
+
+
+def test_document_convert_timeout_default_and_override():
+    default_settings = Settings.from_env(dict(BASE_ENV))
+    assert default_settings.document_convert_timeout_seconds == 60.0
+
+    env = dict(BASE_ENV)
+    env["DOCUMENT_CONVERT_TIMEOUT_SECONDS"] = "90.5"
+    override = Settings.from_env(env)
+    assert override.document_convert_timeout_seconds == 90.5
+
+    bad = dict(BASE_ENV)
+    bad["DOCUMENT_CONVERT_TIMEOUT_SECONDS"] = "0.5"
+    with pytest.raises(ConfigError) as excinfo:
+        Settings.from_env(bad)
+    assert "DOCUMENT_CONVERT_TIMEOUT_SECONDS" in str(excinfo.value)
