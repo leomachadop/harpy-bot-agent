@@ -4,10 +4,11 @@
 # renders them into HERMES_HOME (/opt/data) on every container boot, and the
 # Docker CLI + Compose plugin used by the admin profile to manage isolated
 # add-on services through the restricted docker-proxy (never a host socket
-# mount). The official entrypoint, s6 supervision tree and gateway command are
-# kept untouched. docker/hermes/.dockerignore allowlists only the seeder, hook
-# and templates so no env files, caches or local state can enter the public
-# image.
+# mount). It also verifies at build time that the Hermes [google] extra needed
+# by the google-workspace skill is importable in /opt/hermes/.venv. The official
+# entrypoint, s6 supervision tree and gateway command are kept untouched.
+# docker/hermes/.dockerignore allowlists only the seeder, hook and templates so
+# no env files, caches or local state can enter the public image.
 ARG HERMES_IMAGE=nousresearch/hermes-agent:v1.0.7
 FROM ${HERMES_IMAGE}
 
@@ -17,6 +18,18 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update \
     && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
         docker-cli docker-compose \
     && rm -rf /var/lib/apt/lists/*
+
+# Verify the google-workspace skill dependencies (Hermes [google] extra) are
+# baked into the sealed /opt/hermes/.venv shipped in the GHCR image. Upstream
+# nousresearch/hermes-agent:v1.0.7 builds /opt/hermes/.venv with --all-extras
+# (excluding only opt-in kittentts), so google-api-python-client, google-auth,
+# google-auth-oauthlib, google-auth-httplib2, httplib2 and pyasn1 are already
+# present; fail the build fast if a future HERMES_IMAGE bump ever drops them.
+RUN /opt/hermes/.venv/bin/python -c "import importlib, importlib.metadata; \
+modules = ('googleapiclient.discovery', 'google.oauth2.credentials', 'google.auth.transport.requests', 'google_auth_oauthlib.flow', 'google_auth_httplib2', 'httplib2', 'pyasn1'); \
+[importlib.import_module(m) for m in modules]; \
+pkgs = ('google-api-python-client', 'google-auth', 'google-auth-oauthlib', 'google-auth-httplib2', 'httplib2', 'pyasn1'); \
+print('[harpy] verified [google] extra:', ', '.join(f'{p}=={importlib.metadata.version(p)}' for p in pkgs))"
 
 COPY seed.py /opt/harpy/seed.py
 COPY templates/ /opt/harpy/profiles/
