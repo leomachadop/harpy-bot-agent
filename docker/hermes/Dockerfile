@@ -9,7 +9,7 @@
 # entrypoint, s6 supervision tree and gateway command are kept untouched.
 # docker/hermes/.dockerignore allowlists only the seeder, hook and templates so
 # no env files, caches or local state can enter the public image.
-ARG HERMES_IMAGE=nousresearch/hermes-agent:v1.0.7
+ARG HERMES_IMAGE=nousresearch/hermes-agent:v1.1.0
 FROM ${HERMES_IMAGE}
 
 # Docker CLI and Compose v2 plugin for the admin add-ons zone. Debian ships
@@ -21,7 +21,7 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update \
 
 # Verify the google-workspace skill dependencies (Hermes [google] extra) are
 # baked into the sealed /opt/hermes/.venv shipped in the GHCR image. Upstream
-# nousresearch/hermes-agent:v1.0.7 builds /opt/hermes/.venv with --all-extras
+# nousresearch/hermes-agent:v1.1.0 builds /opt/hermes/.venv with --all-extras
 # (excluding only opt-in kittentts), so google-api-python-client, google-auth,
 # google-auth-oauthlib, google-auth-httplib2, httplib2 and pyasn1 are already
 # present; fail the build fast if a future HERMES_IMAGE bump ever drops them.

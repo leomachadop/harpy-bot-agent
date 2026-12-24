@@ -34,7 +34,7 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │   admin /newtopic: createForumTopic → register topic in /workspaces/admin/topics.json     │
 │                              │ compose network, hermes:8642                                │
 │                              ▼                                                             │
-│ hermes (ghcr.io/leomachadop/harpy-bot-hermes:$HARPY_VERSION ← hermes-agent:v1.0.7)         │
+│ hermes (ghcr.io/leomachadop/harpy-bot-hermes:$HARPY_VERSION ← hermes-agent:v1.1.0)         │
 │   command: gateway run (s6-supervised multiplexed gateway)                                  │
 │   /opt/data  ── named volume harpy_hermes_data (config, memory, sessions, state.db)        │
 │     ├─ config.yaml rendered every boot (compression 120000/35000; admin browser.cdp_url)  │
@@ -79,7 +79,7 @@ run-harpy.ps1                      # root entrypoint wrapper → scripts/windows
 harpy.cmd / harpy.ps1              # lightweight shims for the global `harpy` command
 docker-compose.yml                 # hermes, docker-proxy, hermes-dashboard, caddy, watchtower, worker
 docker/hermes/
-  Dockerfile                       # FROM ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.7} + docker CLI/Compose + [google] extra check
+  Dockerfile                       # FROM ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.1.0} + docker CLI/Compose + [google] extra check
   .dockerignore                    # Hermes build allowlist: Dockerfile, hook, seed.py, templates
   50-harpy-profiles                # s6 cont-init hook: runs seed.py before gateway starts
                                    # (skipped when HARPY_SKIP_PROFILE_SEED=1, e.g. dashboard container)
@@ -699,7 +699,7 @@ long Hermes turns, so a stale file means the worker is stuck.
 ## Hermes Agent inside Docker
 
 **Installation.** `docker/hermes/Dockerfile` is a thin layer over the official image
-`nousresearch/hermes-agent:v1.0.7` (`ARG HERMES_IMAGE`, overridable via `HERMES_IMAGE` for dev
+`nousresearch/hermes-agent:v1.1.0` (`ARG HERMES_IMAGE`, overridable via `HERMES_IMAGE` for dev
 builds). The release workflow publishes it to `ghcr.io/leomachadop/harpy-bot-hermes`, which
 `docker-compose.yml` pulls by `HARPY_VERSION`; `docker-compose.dev.yml` builds it locally. It adds:
 
@@ -913,7 +913,7 @@ default.
 - Same derived image as `hermes`; `restart: unless-stopped`; starts after `hermes` is healthy.
 - `command: ["dashboard", "--host", "0.0.0.0", "--port", "9119", "--no-open"]` — the legacy Hermes
   dashboard UI (upstream marks it deprecated in favor of the gateway Webapp, but it is the
-  documented `hermes-dashboard` Compose pattern and still shipped in v1.0.7).
+  documented `hermes-dashboard` Compose pattern and still shipped in v1.1.0).
 - Shares `hermes_data:/opt/data` with the gateway (upstream-supported Compose dashboard topology:
   second copy of Hermes beside the gateway; `dashboard.sessions` stays `legacy` because the fresh
   config does not enable the gateway session relay). It does **not** run the gateway or seed
@@ -922,7 +922,7 @@ default.
   `hermes: service_healthy`) guarantees `/opt/data` is already seeded and initialized.
 - `expose: ["9119"]` only — **no `ports:` mapping**. The dashboard is not reachable directly from
   the host.
-- **Auth gate (required):** Hermes v1.0.7 refuses a non-loopback dashboard bind without a sign-in
+- **Auth gate (required):** Hermes v1.1.0 refuses a non-loopback dashboard bind without a sign-in
   provider (`DashboardAuthRefusal`, exit 78; `--insecure` is a deprecated no-op). The compose env
   passes `HERMES_DASHBOARD_BASIC_AUTH_USERNAME` (default `admin`),
   `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD` and `HERMES_DASHBOARD_BASIC_AUTH_SECRET` (required via
@@ -985,7 +985,7 @@ release-main` (no cancel) serializes merges so tags and images cannot race.
    `docker/setup-buildx-action@v4` enables the GHA cache; `docker/build-push-action@v7` builds and
    pushes `ghcr.io/leomachadop/harpy-bot-worker` (context `.`, `docker/worker/Dockerfile`) and
    `ghcr.io/leomachadop/harpy-bot-hermes` (context `./docker/hermes`, Dockerfile default base
-   `nousresearch/hermes-agent:v1.0.7`), each tagged `X.Y.Z`, `X.Y` and `latest`, with
+   `nousresearch/hermes-agent:v1.1.0`), each tagged `X.Y.Z`, `X.Y` and `latest`, with
    `cache-from/cache-to: type=gha` scoped per image. Publishing in the same workflow avoids needing
    a PAT to trigger a second workflow.
 
@@ -1973,10 +1973,10 @@ Calendar, Drive, Sheets, Docs and Contacts with your own Google Cloud OAuth Desk
 Nous Portal plan required, US$ 0.00 cost on Google Cloud APIs for personal use).
 
 - **Pre-installed dependencies (no `--install-deps` needed):** the upstream
-  `nousresearch/hermes-agent:v1.0.7` image builds the sealed `/opt/hermes/.venv` with
+  `nousresearch/hermes-agent:v1.1.0` image builds the sealed `/opt/hermes/.venv` with
   `--all-extras` (excluding only opt-in `kittentts`), which already ships the `[google]` extra:
-  `google-api-python-client==2.201.0`, `google-auth==2.62.0`, `google-auth-oauthlib==1.5.0`,
-  `google-auth-httplib2==0.4.4`, `httplib2==0.32.0` and `pyasn1==0.6.5`.
+  `google-api-python-client==2.204.1`, `google-auth==2.63.6`, `google-auth-oauthlib==1.5.0`,
+  `google-auth-httplib2==0.4.4`, `httplib2==0.32.1` and `pyasn1==0.6.5`.
   `docker/hermes/Dockerfile` verifies all of those imports at build time so every published
   `ghcr.io/leomachadop/harpy-bot-hermes` image guarantees them. Do **not** run
   `setup.py --install-deps`: the dependencies are already baked into the image.
@@ -2069,7 +2069,7 @@ Get-Content -Raw "$env:USERPROFILE\Downloads\client_secret_XXXX.json" | `
 
 #### Scopes and security notes
 
-- **Requested scopes (`google_api.py` in Hermes `v1.0.7`):** `gmail.readonly`, `gmail.send`,
+- **Requested scopes (`google_api.py` in Hermes `v1.1.0`):** `gmail.readonly`, `gmail.send`,
   `gmail.modify`, `calendar`, `drive`, `contacts.readonly`, `spreadsheets` and `documents`.
   `setup.py` has no built-in read-only flag.
 - **Credential storage:** `google_client_secret.json` and `google_token.json` are stored in plain
@@ -2192,5 +2192,5 @@ For architecture, contracts, invariants and contributor details, see
   HTTP/AWS clients.
 - New worker modules live under `src/worker/` and import as `worker.<module>` (`PYTHONPATH=/app` in
   the image, `pythonpath = src` in pytest).
-- Hermes behavior is documented from the pinned upstream version (`v1.0.7`) — do not invent CLI
+- Hermes behavior is documented from the pinned upstream version (`v1.1.0`) — do not invent CLI
   flags or endpoints; verify against the image/source before wiring new behavior.
