@@ -1972,6 +1972,10 @@ The optional `official/productivity/google-workspace` skill lets the `admin` pro
 Calendar, Drive, Sheets, Docs and Contacts with your own Google Cloud OAuth Desktop client (no
 Nous Portal plan required, US$ 0.00 cost on Google Cloud APIs for personal use).
 
+- **Release versioning:** bumping the base image from `nousresearch/hermes-agent:v1.0.7` to
+  `v1.1.0` is shipped as a **major** release (`v2.0.0` from `v1.14.0`). Existing
+  `harpy_hermes_data` volume data and `seed.py` behavior are preserved; roll back by reverting
+  `ARG HERMES_IMAGE` to `v1.0.7` or pinning a previous tag with `scripts\windows\rollback.ps1`.
 - **Pre-installed dependencies (no `--install-deps` needed):** the upstream
   `nousresearch/hermes-agent:v1.1.0` image builds the sealed `/opt/hermes/.venv` with
   `--all-extras` (excluding only opt-in `kittentts`), which already ships the `[google]` extra:
