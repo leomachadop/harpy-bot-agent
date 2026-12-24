@@ -34,7 +34,7 @@ Windows 11 host — Docker Compose (harpy-bot-agent); only host port is Caddy on
 │   admin /newtopic: createForumTopic → register topic in /workspaces/admin/topics.json     │
 │                              │ compose network, hermes:8642                                │
 │                              ▼                                                             │
-│ hermes (ghcr.io/leomachadop/harpy-bot-hermes:$HARPY_VERSION ← hermes-agent:v1.0.7)         │
+│ hermes (ghcr.io/leomachadop/harpy-bot-hermes:$HARPY_VERSION ← hermes-agent:v1.1.0)         │
 │   command: gateway run (s6-supervised multiplexed gateway)                                  │
 │   /opt/data  ── named volume harpy_hermes_data (config, memory, sessions, state.db)        │
 │     ├─ config.yaml rendered every boot (compression 120000/35000; admin browser.cdp_url)  │
@@ -79,7 +79,7 @@ run-harpy.ps1                      # root entrypoint wrapper → scripts/windows
 harpy.cmd / harpy.ps1              # lightweight shims for the global `harpy` command
 docker-compose.yml                 # hermes, docker-proxy, hermes-dashboard, caddy, watchtower, worker
 docker/hermes/
-  Dockerfile                       # FROM ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.7} + docker CLI/Compose
+  Dockerfile                       # FROM ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.1.0} + docker CLI/Compose + [google] extra check
   .dockerignore                    # Hermes build allowlist: Dockerfile, hook, seed.py, templates
   50-harpy-profiles                # s6 cont-init hook: runs seed.py before gateway starts
                                    # (skipped when HARPY_SKIP_PROFILE_SEED=1, e.g. dashboard container)
@@ -699,7 +699,7 @@ long Hermes turns, so a stale file means the worker is stuck.
 ## Hermes Agent inside Docker
 
 **Installation.** `docker/hermes/Dockerfile` is a thin layer over the official image
-`nousresearch/hermes-agent:v1.0.7` (`ARG HERMES_IMAGE`, overridable via `HERMES_IMAGE` for dev
+`nousresearch/hermes-agent:v1.1.0` (`ARG HERMES_IMAGE`, overridable via `HERMES_IMAGE` for dev
 builds). The release workflow publishes it to `ghcr.io/leomachadop/harpy-bot-hermes`, which
 `docker-compose.yml` pulls by `HARPY_VERSION`; `docker-compose.dev.yml` builds it locally. It adds:
 
@@ -913,7 +913,7 @@ default.
 - Same derived image as `hermes`; `restart: unless-stopped`; starts after `hermes` is healthy.
 - `command: ["dashboard", "--host", "0.0.0.0", "--port", "9119", "--no-open"]` — the legacy Hermes
   dashboard UI (upstream marks it deprecated in favor of the gateway Webapp, but it is the
-  documented `hermes-dashboard` Compose pattern and still shipped in v1.0.7).
+  documented `hermes-dashboard` Compose pattern and still shipped in v1.1.0).
 - Shares `hermes_data:/opt/data` with the gateway (upstream-supported Compose dashboard topology:
   second copy of Hermes beside the gateway; `dashboard.sessions` stays `legacy` because the fresh
   config does not enable the gateway session relay). It does **not** run the gateway or seed
@@ -922,7 +922,7 @@ default.
   `hermes: service_healthy`) guarantees `/opt/data` is already seeded and initialized.
 - `expose: ["9119"]` only — **no `ports:` mapping**. The dashboard is not reachable directly from
   the host.
-- **Auth gate (required):** Hermes v1.0.7 refuses a non-loopback dashboard bind without a sign-in
+- **Auth gate (required):** Hermes v1.1.0 refuses a non-loopback dashboard bind without a sign-in
   provider (`DashboardAuthRefusal`, exit 78; `--insecure` is a deprecated no-op). The compose env
   passes `HERMES_DASHBOARD_BASIC_AUTH_USERNAME` (default `admin`),
   `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD` and `HERMES_DASHBOARD_BASIC_AUTH_SECRET` (required via
@@ -985,7 +985,7 @@ release-main` (no cancel) serializes merges so tags and images cannot race.
    `docker/setup-buildx-action@v4` enables the GHA cache; `docker/build-push-action@v7` builds and
    pushes `ghcr.io/leomachadop/harpy-bot-worker` (context `.`, `docker/worker/Dockerfile`) and
    `ghcr.io/leomachadop/harpy-bot-hermes` (context `./docker/hermes`, Dockerfile default base
-   `nousresearch/hermes-agent:v1.0.7`), each tagged `X.Y.Z`, `X.Y` and `latest`, with
+   `nousresearch/hermes-agent:v1.1.0`), each tagged `X.Y.Z`, `X.Y` and `latest`, with
    `cache-from/cache-to: type=gha` scoped per image. Publishing in the same workflow avoids needing
    a PAT to trigger a second workflow.
 
@@ -1966,6 +1966,128 @@ The worker handles Telegram document attachments directly inside `harpy-bot-work
   `60`), and unsupported formats (including legacy `.doc` in v1) are reported back via
   `attachment_error` so Hermes explains the reason instead of guessing missing contents.
 
+### Google Workspace (`admin` profile)
+
+The optional `official/productivity/google-workspace` skill lets the `admin` profile use Gmail,
+Calendar, Drive, Sheets, Docs and Contacts with your own Google Cloud OAuth Desktop client (no
+Nous Portal plan required, US$ 0.00 cost on Google Cloud APIs for personal use).
+
+- **Release versioning:** bumping the base image from `nousresearch/hermes-agent:v1.0.7` to
+  `v1.1.0` is shipped as a **major** release (`v2.0.0` from `v1.14.0`). Existing
+  `harpy_hermes_data` volume data and `seed.py` behavior are preserved; roll back by reverting
+  `ARG HERMES_IMAGE` to `v1.0.7` or pinning a previous tag with `scripts\windows\rollback.ps1`.
+- **Pre-installed dependencies (no `--install-deps` needed):** the upstream
+  `nousresearch/hermes-agent:v1.1.0` image builds the sealed `/opt/hermes/.venv` with
+  `--all-extras` (excluding only opt-in `kittentts`), which already ships the `[google]` extra:
+  `google-api-python-client==2.204.1`, `google-auth==2.63.6`, `google-auth-oauthlib==1.5.0`,
+  `google-auth-httplib2==0.4.4`, `httplib2==0.32.1` and `pyasn1==0.6.5`.
+  `docker/hermes/Dockerfile` verifies all of those imports at build time so every published
+  `ghcr.io/leomachadop/harpy-bot-hermes` image guarantees them. Do **not** run
+  `setup.py --install-deps`: the dependencies are already baked into the image.
+- **Persistence across restarts and Watchtower updates:** the skill directory
+  (`/opt/data/profiles/admin/skills/`), client secret
+  (`/opt/data/profiles/admin/google_client_secret.json`) and auto-refreshing OAuth token
+  (`/opt/data/profiles/admin/google_token.json`) all live inside the `harpy_hermes_data` volume,
+  owned by the unprivileged `hermes` user. `seed.py` only rewrites `.env`, `config.yaml` and
+  `SOUL.md` at boot, so skills and Google credentials survive container rebuilds and automatic
+  Watchtower updates untouched.
+
+#### 1. Google Cloud OAuth setup (one-time)
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and create or select a project.
+2. Under **APIs & Services → Library**, enable the APIs you need:
+   - **Gmail API**
+   - **Google Calendar API**
+   - **Google Drive API**
+   - **Google Sheets API**
+   - **Google Docs API**
+   - **People API** (for Contacts)
+3. Under **APIs & Services → OAuth consent screen**, configure the app (External or Internal) and
+   add your Google account as a test user if required.
+4. **Publish the app to "In production"** (personal use does not require external verification for
+   your own account, though Google shows an "unverified app" warning once during sign-in). Leaving
+   the consent screen in **Testing** mode causes refresh tokens to expire every 7 days.
+5. Under **APIs & Services → Credentials → Create Credentials → OAuth client ID**, choose
+   **Desktop app**, create the client, and download the `client_secret_*.json` file.
+
+#### 2. Install and authorize on the `admin` profile
+
+Run these commands from the HarpyBot folder (where `docker-compose.yml` lives). Always pass
+`-u hermes` so created files are owned by `hermes`, not `root`, and never print or commit the
+JSON/token contents.
+
+```bash
+# 1. Install the skill scoped to the admin profile (persists in /opt/data/profiles/admin/skills/)
+docker compose exec -u hermes hermes \
+  hermes -p admin skills install official/productivity/google-workspace
+
+# 2. Stream the downloaded OAuth Desktop JSON into the volume with mode 0600 (bash/POSIX)
+docker compose exec -T -u hermes hermes sh -c \
+  'umask 077 && cat > /opt/data/profiles/admin/google_client_secret.json' \
+  < ~/Downloads/client_secret_XXXX.json
+
+# 3. Register the client secret and print the authorization URL
+docker compose exec -u hermes hermes \
+  env HERMES_HOME=/opt/data/profiles/admin \
+  /opt/hermes/.venv/bin/python \
+  /opt/data/profiles/admin/skills/productivity/google-workspace/scripts/setup.py \
+  --client-secret /opt/data/profiles/admin/google_client_secret.json
+
+docker compose exec -u hermes hermes \
+  env HERMES_HOME=/opt/data/profiles/admin \
+  /opt/hermes/.venv/bin/python \
+  /opt/data/profiles/admin/skills/productivity/google-workspace/scripts/setup.py --auth-url
+
+# 4. Open the printed URL in your browser, approve access, and exchange the code or full redirect URL
+#    (do not paste the code or redirect URL into a shared chat)
+docker compose exec -u hermes hermes \
+  env HERMES_HOME=/opt/data/profiles/admin \
+  /opt/hermes/.venv/bin/python \
+  /opt/data/profiles/admin/skills/productivity/google-workspace/scripts/setup.py \
+  --auth-code "<CODE_OR_REDIRECT_URL>"
+
+# 5. Verify stored credentials locally and with a live Calendar API call
+docker compose exec -u hermes hermes \
+  env HERMES_HOME=/opt/data/profiles/admin \
+  /opt/hermes/.venv/bin/python \
+  /opt/data/profiles/admin/skills/productivity/google-workspace/scripts/setup.py --check
+
+docker compose exec -u hermes hermes \
+  env HERMES_HOME=/opt/data/profiles/admin \
+  /opt/hermes/.venv/bin/python \
+  /opt/data/profiles/admin/skills/productivity/google-workspace/scripts/setup.py --check-live
+
+# Revoke and delete the stored token at any time
+docker compose exec -u hermes hermes \
+  env HERMES_HOME=/opt/data/profiles/admin \
+  /opt/hermes/.venv/bin/python \
+  /opt/data/profiles/admin/skills/productivity/google-workspace/scripts/setup.py --revoke
+```
+
+On Windows PowerShell, step 2 becomes:
+
+```powershell
+Get-Content -Raw "$env:USERPROFILE\Downloads\client_secret_XXXX.json" | `
+  docker compose exec -T -u hermes hermes sh -c 'umask 077 && cat > /opt/data/profiles/admin/google_client_secret.json'
+```
+
+#### Scopes and security notes
+
+- **Requested scopes (`google_api.py` in Hermes `v1.1.0`):** `gmail.readonly`, `gmail.send`,
+  `gmail.modify`, `calendar`, `drive`, `contacts.readonly`, `spreadsheets` and `documents`.
+  `setup.py` has no built-in read-only flag.
+- **Credential storage:** `google_client_secret.json` and `google_token.json` are stored in plain
+  JSON inside `harpy_hermes_data` (`/opt/data/profiles/admin/`) with private permissions
+  (`0600` via `umask 077` and `setup.py`'s `write_private_json`). Treat backups of
+  `harpy_hermes_data` as sensitive.
+- **Profile isolation:** only senders on the `admin` allowlist in `harpy-iac` reach `/p/admin`
+  (authenticated with `HERMES_ADMIN_API_KEY`). `default`, `guest`, `casa` and `partner` keep
+  `connections`, `terminal` and `file` disabled.
+- **Prompt-injection risk:** the `admin` profile also has local `terminal` and `docker-proxy`
+  access. Reading untrusted emails or Drive documents increases prompt-injection exposure; keep
+  human confirmation before irreversible actions such as sending email, deleting events or changing
+  add-ons.
+
 ### Updates, Data & Safety
 
 - **Automatic updates:** Watchtower checks the GHCR images every 5 minutes
@@ -2074,5 +2196,5 @@ For architecture, contracts, invariants and contributor details, see
   HTTP/AWS clients.
 - New worker modules live under `src/worker/` and import as `worker.<module>` (`PYTHONPATH=/app` in
   the image, `pythonpath = src` in pytest).
-- Hermes behavior is documented from the pinned upstream version (`v1.0.7`) — do not invent CLI
+- Hermes behavior is documented from the pinned upstream version (`v1.1.0`) — do not invent CLI
   flags or endpoints; verify against the image/source before wiring new behavior.

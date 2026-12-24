@@ -62,6 +62,10 @@ Then open <http://harpy.localhost>, send a message to `@harpy_leo_bot` and check
   with `/newtopic`.
 - **Commands.** `/stop` stops running tasks. `/pcoff` shuts down the PC and cuts its smart
   outlet, and `/pccancel` cancels that within about 30 seconds. These are admin-only.
+- **Google Workspace (optional, `admin` only).** Connect Gmail, Calendar, Drive, Sheets, Docs
+  and Contacts with your own free Google Cloud OAuth Desktop client; the required Python
+  libraries are verified in the Hermes image and tokens persist in `harpy_hermes_data`. See
+  [AGENTS.md](AGENTS.md#google-workspace-admin-profile) for the setup runbook.
 
 ## Models
 
