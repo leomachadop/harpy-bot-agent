@@ -33,8 +33,11 @@ print('[harpy] verified [google] extra:', ', '.join(f'{p}=={importlib.metadata.v
 
 COPY seed.py /opt/harpy/seed.py
 COPY templates/ /opt/harpy/profiles/
+COPY skills/ /opt/harpy/skills/
 COPY 50-harpy-profiles /etc/cont-init.d/50-harpy-profiles
 
 RUN chmod 0644 /opt/harpy/seed.py \
-    && chmod -R a+rX /opt/harpy/profiles \
-    && chmod 0755 /etc/cont-init.d/50-harpy-profiles
+    && chmod -R a+rX /opt/harpy/profiles /opt/harpy/skills \
+    && chmod 0755 /opt/harpy/skills/harpy-google-extras/scripts/google_extras.py \
+    && chmod 0755 /etc/cont-init.d/50-harpy-profiles \
+    && /opt/hermes/.venv/bin/python /opt/harpy/skills/harpy-google-extras/scripts/google_extras.py --help > /dev/null
