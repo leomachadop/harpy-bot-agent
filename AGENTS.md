@@ -934,6 +934,24 @@ default.
   `/opt/data/.env` does not define them).
 - Healthcheck: `curl -fsS http://127.0.0.1:9119/api/status` (public status endpoint; returns
   `auth_required: true` and `auth_providers: ["basic"]`).
+- **Cross-container gateway status (`GATEWAY_HEALTH_URL`):** because `hermes-dashboard` runs in a
+  separate container with its own PID namespace, local `gateway.pid` / `gateway_state.json` probes
+  cannot see `harpy-hermes`. Setting `GATEWAY_HEALTH_URL: http://hermes:8642` enables the
+  built-in HTTP liveness probe (`hermes_cli/web_server_gateway.py:_probe_gateway_health`, falling
+  back from `/health/detailed` to the unauthenticated `/health` endpoint on the compose network)
+  so `/api/status` reports `gateway_running: true` / `gateway_state: "running"`.
+- **"Restart Gateway" button is unsupported in this split-container topology (expected):**
+  `hermes_cli/container_boot.py` intentionally skips registering s6 gateway slots inside a
+  dashboard-only container (`dashboard` argv) to prevent `flock()` races on shared `s6-log` files.
+  Clicking **Restart Gateway** spawns `hermes -p default gateway restart` inside
+  `harpy-hermes-dashboard`, which fails with `no such gateway 'default'` (`GatewayNotRegisteredError`).
+  Do **not** create a `profiles/default` directory (root `/opt/data` is already the `default`
+  multiplexer host). Restart the gateway through Docker Compose instead: `harpy restart hermes`
+  (or `docker compose restart hermes`).
+- **Transient startup MCP DNS warnings:** because `worker` waits for `hermes` to become healthy
+  (`depends_on: hermes: condition: service_healthy`), `harpy-hermes` may log
+  `harpy_channels` / `Name or service not known` while booting before `worker` enters Docker DNS.
+  This clears once `harpy-worker` starts.
 
 **`caddy` service** (`container_name: harpy-caddy`):
 
@@ -2002,6 +2020,7 @@ Nous Portal plan required, US$ 0.00 cost on Google Cloud APIs for personal use).
    - **Google Sheets API**
    - **Google Docs API**
    - **People API** (for Contacts)
+   - **Google Tasks API** (for Tasks via `harpy-google-extras`)
 3. Under **APIs & Services → OAuth consent screen**, configure the app (External or Internal) and
    add your Google account as a test user if required.
 4. **Publish the app to "In production"** (personal use does not require external verification for
@@ -2070,6 +2089,56 @@ On Windows PowerShell, step 2 becomes:
 Get-Content -Raw "$env:USERPROFILE\Downloads\client_secret_XXXX.json" | `
   docker compose exec -T -u hermes hermes sh -c 'umask 077 && cat > /opt/data/profiles/admin/google_client_secret.json'
 ```
+
+#### Contacts write & Tasks (`harpy-google-extras` baked skill)
+
+The upstream `official/productivity/google-workspace` skill only exposes `contacts list` and has
+no Tasks commands; its `setup.py` requests `contacts.readonly` and no `tasks` scope. To add
+full Contacts (`list`, `search`, `get`, `create`, `update`, `delete`) and Tasks
+(`lists`, `list`, `create`, `update`, `complete`, `reopen`, `delete`) without editing or
+fighting the official skill in the volume, HarpyBot bakes a separate skill at
+`/opt/harpy/skills/harpy-google-extras` into `ghcr.io/leomachadop/harpy-bot-hermes` and exposes
+it **only to the `admin` profile** via `skills.external_dirs` in
+`docker/hermes/templates/admin/config.yaml`. It reuses the same
+`/opt/data/profiles/admin/google_token.json` and `google_client_secret.json` files and the
+pre-installed `[google]` packages in `/opt/hermes/.venv`. `seed.py` and the other profiles
+(`default`, `guest`, `casa`, `partner`) are unchanged.
+
+```bash
+# 1. Check whether the stored token already grants contacts (write) and tasks scopes
+docker compose exec -u hermes hermes \
+  env HERMES_HOME=/opt/data/profiles/admin \
+  /opt/hermes/.venv/bin/python \
+  /opt/harpy/skills/harpy-google-extras/scripts/google_extras.py auth check
+
+# 2. Only if missing (after enabling People API and Google Tasks API in GCP Console):
+docker compose exec -u hermes hermes \
+  env HERMES_HOME=/opt/data/profiles/admin \
+  /opt/hermes/.venv/bin/python \
+  /opt/harpy/skills/harpy-google-extras/scripts/google_extras.py auth url
+
+docker compose exec -u hermes hermes \
+  env HERMES_HOME=/opt/data/profiles/admin \
+  /opt/hermes/.venv/bin/python \
+  /opt/harpy/skills/harpy-google-extras/scripts/google_extras.py \
+  auth exchange "<CODE_OR_REDIRECT_URL>"
+
+# 3. Examples
+docker compose exec -u hermes hermes \
+  env HERMES_HOME=/opt/data/profiles/admin \
+  /opt/hermes/.venv/bin/python \
+  /opt/harpy/skills/harpy-google-extras/scripts/google_extras.py contacts create \
+  --given-name "Maria" --family-name "Silva" --email "maria@example.com"
+
+docker compose exec -u hermes hermes \
+  env HERMES_HOME=/opt/data/profiles/admin \
+  /opt/hermes/.venv/bin/python \
+  /opt/harpy/skills/harpy-google-extras/scripts/google_extras.py tasks list --tasklist @default
+```
+
+Upgrading the token via `auth url` / `auth exchange` keeps all 8 scopes requested by upstream
+`google-workspace` plus `https://www.googleapis.com/auth/contacts` and
+`https://www.googleapis.com/auth/tasks`, so the official skill continues working without changes.
 
 #### Scopes and security notes
 

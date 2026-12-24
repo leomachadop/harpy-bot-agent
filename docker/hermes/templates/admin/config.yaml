@@ -25,5 +25,9 @@ platform_toolsets:
   api_server: [hermes-api-server]
   cron: [hermes-cli]
 
+skills:
+  external_dirs:
+    - /opt/harpy/skills
+
 __BROWSER_BLOCK__
 __COMPRESSION_BLOCK__

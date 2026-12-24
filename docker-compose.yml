@@ -159,6 +159,9 @@ services:
       HERMES_DASHBOARD_BASIC_AUTH_SECRET: ${HERMES_DASHBOARD_BASIC_AUTH_SECRET:?set HERMES_DASHBOARD_BASIC_AUTH_SECRET in .env}
       # Public origin behind Caddy (also used for Host/Origin validation).
       HERMES_DASHBOARD_PUBLIC_URL: http://${LOCAL_DASHBOARD_HOST:-harpy.localhost}
+      # Cross-container gateway liveness probe (separate PID namespace; falls
+      # back to the unauthenticated /health endpoint on the compose network).
+      GATEWAY_HEALTH_URL: http://hermes:8642
     volumes:
       - hermes_data:/opt/data
     expose:

@@ -10,6 +10,8 @@
 !seed.py
 !templates/
 !templates/**
+!skills/
+!skills/**
 
 # Explicit denylist kept as defense in depth (last matching pattern wins).
 .env

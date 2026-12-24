@@ -158,6 +158,8 @@ def test_hermes_dockerignore_allowlists_only_seeder_hook_and_templates():
         "!seed.py",
         "!templates/",
         "!templates/**",
+        "!skills/",
+        "!skills/**",
     }
     for expected in (
         ".env",
@@ -194,6 +196,7 @@ def test_dockerfiles_only_copy_expected_runtime_files_and_no_secrets():
     assert _dockerfile_copy_sources(HERMES_DOCKERFILE) == [
         "seed.py",
         "templates/",
+        "skills/",
         "50-harpy-profiles",
     ]
 
