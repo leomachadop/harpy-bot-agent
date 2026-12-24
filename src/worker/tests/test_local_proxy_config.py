@@ -58,6 +58,7 @@ def test_dashboard_service_is_internal_and_requires_basic_auth():
     assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD" in dashboard
     assert "HERMES_DASHBOARD_BASIC_AUTH_SECRET" in dashboard
     assert "HERMES_DASHBOARD_PUBLIC_URL: http://${LOCAL_DASHBOARD_HOST:-harpy.localhost}" in dashboard
+    assert "GATEWAY_HEALTH_URL: http://hermes:8642" in dashboard
     assert "HARPY_SKIP_PROFILE_SEED" in dashboard
     assert "hermes_data:/opt/data" in dashboard
     assert 'expose:\n      - "9119"' in dashboard
