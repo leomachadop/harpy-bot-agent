@@ -109,6 +109,23 @@ To build the images locally instead of pulling them:
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 ```
 
+## Android Emulator (optional)
+
+The `admin` profile can control an Android emulator through the `harpy-mobile` skill.
+The emulator runs as the `android` service (profile `mobile`) and is off by default.
+
+```powershell
+# Set HARPY_VPN_BIND_IP in .env to this PC's VPN IP so noVNC is reachable over the VPN.
+docker compose --profile mobile up -d android
+docker compose -f docker-compose.yml -f docker-compose.dev.yml build hermes
+docker compose up -d hermes
+```
+
+- noVNC: `http://<HARPY_VPN_BIND_IP>:6080` (defaults to `127.0.0.1`).
+- Screenshots and files pulled from the emulator are saved in `workspaces/outbox/mobile/`
+  and delivered to Telegram with `MEDIA:` / `MEDIA_DOC:` lines.
+- Sensitive actions pause on a checkpoint until you confirm in Telegram (10 minute expiry).
+
 ## More Details
 
 For the full configuration reference, architecture, contracts, operations and contributor

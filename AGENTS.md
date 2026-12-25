@@ -2257,6 +2257,37 @@ is in `AGENTS.md`.
 For architecture, contracts, invariants and contributor details, see
 **[AGENTS.md](AGENTS.md)**.
 
+## Android emulator automation (`harpy-mobile`)
+
+- `docker-compose.yml` defines the `android` service with `profiles: ["mobile"]`, so it only
+  starts with `docker compose --profile mobile up -d android`. It uses
+  `budtmo/docker-android:emulator_playstore_14.0`, the rolling free Play Store Android 14 tag,
+  intentionally left unpinned per the owner's preference. It needs `/dev/kvm`, persists the AVD
+  in the `android_avd_data` volume (`/home/androidusr`), sets `WEB_VNC=true`, and publishes
+  noVNC as `${HARPY_VPN_BIND_IP:-127.0.0.1}:6080:6080`. `hermes` has no `depends_on` on it.
+- `hermes` joins the default Compose network, where the emulator container is reachable as
+  `android:5555` (docker-android forwards its container IP port 5555 to the emulator ADB).
+  The `adb_keys` volume is mounted at `/opt/data/.android` (HOME of the `hermes` user, uid
+  10000) so the ADB key survives image rebuilds.
+- `docker/hermes/Dockerfile` installs `android-tools-adb` and `mobilerun==1.0.0`. The Hermes
+  venv is Python 3.14 and mobilerun requires `>=3.11,<3.14`, so mobilerun lives in a separate
+  Python 3.13 venv at `/opt/harpy/mobile-venv`.
+- The skill is baked at `/opt/harpy/skills/harpy-mobile` and exposed to `admin` through
+  `skills.external_dirs`. `scripts/mobile_cli.py` provides `status`, `screenshot`, `downloads`,
+  `pull`, `ui` and `checkpoint-*` commands and prints JSON.
+- Concurrency: device commands take an exclusive `fcntl.flock` on
+  `${HARPY_MOBILE_STATE_DIR:-/opt/data/mobile-checkpoints}/.lock`.
+- Checkpoints: `checkpoint-create` stores `<action_id>.json` (`pending`, TTL default 600 s,
+  screen fingerprint, optional `expected_text`/`expected_total`). The run then replies with the
+  summary, screenshot and noVNC link and ends. After explicit confirmation,
+  `checkpoint-confirm` requires `pending`, an unexpired TTL and a matching screen;
+  `checkpoint-executed` then prevents replay. Cancelled and expired checkpoints cannot run.
+- Media delivery: the worker mounts `hermes_data` at `/opt/data` read-only, but `/opt/data` is
+  mode 0700 owned by `hermes`, so the worker (uid 10001) cannot read it. Screenshots and pulled
+  files are written to `${HARPY_MOBILE_MEDIA_DIR:-/workspaces/outbox/mobile}` with mode 0644.
+  `/workspaces` is bind-mounted in both containers and readable by the worker. The CLI returns
+  `MEDIA:<path>` for images and `MEDIA_DOC:<path>` for other files.
+
 ## Conventions
 
 - Code, comments, commit messages and documentation are written in English.

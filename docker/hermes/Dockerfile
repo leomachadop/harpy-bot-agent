@@ -12,11 +12,12 @@
 ARG HERMES_IMAGE=nousresearch/hermes-agent:v1.1.0
 FROM ${HERMES_IMAGE}
 
-# Docker CLI and Compose v2 plugin for the admin add-ons zone. Debian ships
+# Docker CLI and Compose v2 plugin for the admin add-ons zone, plus the ADB
+# client and a Python 3.13 venv used by the harpy-mobile skill. Debian ships
 # docker-compose as a docker CLI plugin with /usr/bin/docker-compose as well.
 RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update \
     && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-        docker-cli docker-compose \
+        docker-cli docker-compose android-tools-adb python3.13-venv \
     && rm -rf /var/lib/apt/lists/*
 
 # Verify the google-workspace skill dependencies (Hermes [google] extra) are
@@ -41,3 +42,16 @@ RUN chmod 0644 /opt/harpy/seed.py \
     && chmod 0755 /opt/harpy/skills/harpy-google-extras/scripts/google_extras.py \
     && chmod 0755 /etc/cont-init.d/50-harpy-profiles \
     && /opt/hermes/.venv/bin/python /opt/harpy/skills/harpy-google-extras/scripts/google_extras.py --help > /dev/null
+
+# Mobile automation (harpy-mobile skill). mobilerun 1.0.0 requires
+# Python >=3.11,<3.14, while the sealed Hermes venv runs Python 3.14, so
+# mobilerun is installed into a dedicated Python 3.13 virtualenv instead.
+# The ADB key directory lives in the persistent hermes_data volume and is
+# also backed by the adb_keys named volume mounted in docker-compose.yml.
+RUN python3.13 -m venv /opt/harpy/mobile-venv \
+    && /opt/harpy/mobile-venv/bin/pip install --no-cache-dir --disable-pip-version-check "mobilerun==1.0.0" \
+    && /opt/harpy/mobile-venv/bin/python -c "import mobilerun, mobilerun.core.devices.android; print('[harpy] mobilerun', mobilerun.__version__)" \
+    && adb version \
+    && chmod 0755 /opt/harpy/skills/harpy-mobile/scripts/mobile_cli.py \
+    && mkdir -p /opt/data/.android \
+    && chown 10000:10000 /opt/data/.android
