@@ -40,6 +40,36 @@ def adb_target() -> str:
     return os.environ.get("HARPY_ADB_TARGET", DEFAULT_ADB_TARGET).strip() or DEFAULT_ADB_TARGET
 
 
+DEFAULT_ANDROID_USER_HOME = "/opt/data/.android"
+
+
+def android_user_home() -> Path:
+    """Return the directory where adb stores its RSA keypair."""
+    configured = os.environ.get("ANDROID_USER_HOME", "").strip()
+    return Path(configured or DEFAULT_ANDROID_USER_HOME)
+
+
+def adb_environment() -> dict[str, str]:
+    """Return an environment that pins adb's key directory.
+
+    Debian's adb (android-tools-adb 34.x) ignores ``ANDROID_USER_HOME`` and
+    stores ``adbkey`` in ``$HOME/.android``. Newer adb releases honor
+    ``ANDROID_USER_HOME``. Setting both, plus ``ADB_VENDOR_KEYS``, keeps the
+    keypair in the persistent ``adb_keys`` volume regardless of the caller's
+    ``$HOME`` (for example when adb runs as root).
+    """
+    env = dict(os.environ)
+    key_dir = android_user_home()
+    env["ANDROID_USER_HOME"] = str(key_dir)
+    env["HOME"] = str(key_dir.parent) if key_dir.name == ".android" else env.get("HOME", str(key_dir.parent))
+    vendor = env.get("ADB_VENDOR_KEYS", "")
+    entries = [item for item in vendor.split(":") if item]
+    if str(key_dir) not in entries:
+        entries.insert(0, str(key_dir))
+    env["ADB_VENDOR_KEYS"] = ":".join(entries)
+    return env
+
+
 def media_dir() -> Path:
     """Return the directory shared with the worker for Telegram media."""
     return Path(os.environ.get("HARPY_MOBILE_MEDIA_DIR", DEFAULT_MEDIA_DIR))
@@ -117,6 +147,7 @@ class AdbClient:
                 capture_output=True,
                 timeout=timeout or self._timeout,
                 check=False,
+                env=adb_environment(),
             )
         except FileNotFoundError:
             raise AdbError("adb binary not found in PATH") from None

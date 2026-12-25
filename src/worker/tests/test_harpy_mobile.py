@@ -47,7 +47,7 @@ class FakeRunner:
             "-rw-rw---- 1 root sdcard_rw 99 2026-12-24 08:00 photo.jpg\n"
         )
 
-    def __call__(self, cmd, capture_output=True, timeout=None, check=False):
+    def __call__(self, cmd, capture_output=True, timeout=None, check=False, env=None):
         args = cmd[1:]
         self.calls.append(args)
         out, err, code = b"", b"", 0
@@ -385,3 +385,50 @@ def test_compose_and_dockerfile_wire_mobile_stack() -> None:
     dockerfile = (REPO_ROOT / "docker" / "hermes" / "Dockerfile").read_text()
     assert "android-tools-adb" in dockerfile and '"mobilerun==1.0.0"' in dockerfile
     assert (SKILL_DIR / "SKILL.md").is_file()
+
+
+# --- adb key persistence ----------------------------------------------------
+
+def test_adb_environment_pins_key_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANDROID_USER_HOME", raising=False)
+    monkeypatch.delenv("ADB_VENDOR_KEYS", raising=False)
+    monkeypatch.setenv("HOME", "/root")
+    env = client.adb_environment()
+    assert env["ANDROID_USER_HOME"] == "/opt/data/.android"
+    assert env["HOME"] == "/opt/data"
+    assert env["ADB_VENDOR_KEYS"] == "/opt/data/.android"
+
+
+def test_adb_environment_respects_configured_dir_and_keeps_vendor_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANDROID_USER_HOME", "/srv/keys/.android")
+    monkeypatch.setenv("ADB_VENDOR_KEYS", "/extra/key")
+    env = client.adb_environment()
+    assert env["HOME"] == "/srv/keys"
+    assert env["ADB_VENDOR_KEYS"] == "/srv/keys/.android:/extra/key"
+
+
+def test_adb_client_passes_pinned_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", "/root")
+    monkeypatch.delenv("ANDROID_USER_HOME", raising=False)
+    seen: dict[str, str] = {}
+
+    def runner(cmd, **kwargs):
+        seen.update(kwargs.get("env") or {})
+        return subprocess.CompletedProcess(cmd, 0, b"List of devices attached\n", b"")
+
+    client.AdbClient(runner=runner).device_state()
+    assert seen["HOME"] == "/opt/data"
+    assert seen["ANDROID_USER_HOME"] == "/opt/data/.android"
+
+
+def test_image_and_boot_hook_prepare_adb_key_directory() -> None:
+    compose = (REPO_ROOT / "docker-compose.yml").read_text()
+    assert "ANDROID_USER_HOME: /opt/data/.android" in compose
+    assert "ADB_VENDOR_KEYS: /opt/data/.android" in compose
+    dockerfile = (REPO_ROOT / "docker" / "hermes" / "Dockerfile").read_text()
+    assert "ENV ANDROID_USER_HOME=/opt/data/.android" in dockerfile
+    assert "chown 10000:10000 /opt/data/.android" in dockerfile
+    assert "chmod 0700 /opt/data/.android" in dockerfile
+    hook = (REPO_ROOT / "docker" / "hermes" / "50-harpy-profiles").read_text()
+    assert "chown -R hermes:hermes" in hook
+    assert 'chmod 0700 "$ADB_KEY_DIR"' in hook

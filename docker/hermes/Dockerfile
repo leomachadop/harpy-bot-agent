@@ -48,10 +48,13 @@ RUN chmod 0644 /opt/harpy/seed.py \
 # mobilerun is installed into a dedicated Python 3.13 virtualenv instead.
 # The ADB key directory lives in the persistent hermes_data volume and is
 # also backed by the adb_keys named volume mounted in docker-compose.yml.
+# A fresh named volume copies this directory's ownership (hermes, 0700).
+ENV ANDROID_USER_HOME=/opt/data/.android
 RUN python3.13 -m venv /opt/harpy/mobile-venv \
     && /opt/harpy/mobile-venv/bin/pip install --no-cache-dir --disable-pip-version-check "mobilerun==1.0.0" \
     && /opt/harpy/mobile-venv/bin/python -c "import mobilerun, mobilerun.core.devices.android; print('[harpy] mobilerun', mobilerun.__version__)" \
     && adb version \
     && chmod 0755 /opt/harpy/skills/harpy-mobile/scripts/mobile_cli.py \
     && mkdir -p /opt/data/.android \
-    && chown 10000:10000 /opt/data/.android
+    && chown 10000:10000 /opt/data/.android \
+    && chmod 0700 /opt/data/.android

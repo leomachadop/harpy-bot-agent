@@ -79,6 +79,10 @@ services:
       HARPY_MOBILE_STATE_DIR: ${HARPY_MOBILE_STATE_DIR:-/opt/data/mobile-checkpoints}
       # Shared with the worker through the /workspaces bind mount.
       HARPY_MOBILE_MEDIA_DIR: ${HARPY_MOBILE_MEDIA_DIR:-/workspaces/outbox/mobile}
+      # adb key location. Debian adb stores the key in $HOME/.android (HOME of
+      # the hermes user is /opt/data); ANDROID_USER_HOME covers newer adb builds.
+      ANDROID_USER_HOME: /opt/data/.android
+      ADB_VENDOR_KEYS: /opt/data/.android
     volumes:
       # Hermes config, memory, sessions and state.db (WAL-safe native volume)
       - hermes_data:/opt/data
