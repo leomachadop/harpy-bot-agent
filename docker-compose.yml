@@ -73,9 +73,22 @@ services:
       HARPY_BROWSER_CDP_URL: ${HARPY_BROWSER_CDP_URL:-}
       FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY:-}
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      # Android emulator automation (harpy-mobile skill, admin profile).
+      HARPY_ADB_TARGET: ${HARPY_ADB_TARGET:-android:5555}
+      HARPY_MOBILE_NOVNC_URL: ${HARPY_MOBILE_NOVNC_URL:-http://${HARPY_VPN_BIND_IP:-127.0.0.1}:6080}
+      HARPY_MOBILE_STATE_DIR: ${HARPY_MOBILE_STATE_DIR:-/opt/data/mobile-checkpoints}
+      # Shared with the worker through the /workspaces bind mount.
+      HARPY_MOBILE_MEDIA_DIR: ${HARPY_MOBILE_MEDIA_DIR:-/workspaces/outbox/mobile}
+      # adb key location. Debian adb stores the key in $HOME/.android (HOME of
+      # the hermes user is /opt/data); ANDROID_USER_HOME covers newer adb builds.
+      ANDROID_USER_HOME: /opt/data/.android
+      ADB_VENDOR_KEYS: /opt/data/.android
     volumes:
       # Hermes config, memory, sessions and state.db (WAL-safe native volume)
       - hermes_data:/opt/data
+      # Persistent ADB client keys (hermes user HOME is /opt/data), so the
+      # emulator does not ask "Allow USB debugging?" again after rebuilds.
+      - adb_keys:/opt/data/.android
       # Per-user persistent workspaces and shared household files
       - ./workspaces:/workspaces
       # Admin-only self-contained auxiliary Docker services
@@ -278,6 +291,34 @@ services:
     mem_limit: 1g
     stop_grace_period: 30s
 
+  android:
+    # On-demand Android emulator with Google Play for the harpy-mobile skill.
+    # Start it only when needed:
+    #
+    #   docker compose --profile mobile up -d android
+    #
+    # The tag is the rolling free Play Store Android 14 tag and is intentionally
+    # left unpinned. Requires /dev/kvm on the Docker host (Docker Desktop/WSL2).
+    # Hermes reaches the emulator ADB at android:5555 on the default network;
+    # hermes does not depend on this service, so the stack starts without it.
+    image: budtmo/docker-android:emulator_playstore_14.0
+    profiles: ["mobile"]
+    container_name: harpy-android
+    restart: unless-stopped
+    devices:
+      - /dev/kvm:/dev/kvm
+    environment:
+      WEB_VNC: "true"
+      EMULATOR_DEVICE: ${HARPY_ANDROID_DEVICE:-Samsung Galaxy S10}
+    ports:
+      # noVNC restricted to the VPN IP; defaults to localhost for CI and local use.
+      - "${HARPY_VPN_BIND_IP:-127.0.0.1}:6080:6080"
+    volumes:
+      # Persist the AVD (installed apps, logins, snapshots) across recreation.
+      - android_avd_data:/home/androidusr
+    mem_limit: ${HARPY_ANDROID_MEM_LIMIT:-6g}
+    stop_grace_period: 30s
+
   watchtower:
     # Maintained fork of the unmaintained containrrr/watchtower:1.7.1 image,
     # which crash-loops on Docker Engine 29+ with "client version 1.25 is too
@@ -314,6 +355,10 @@ volumes:
     name: harpy_caddy_data
   caddy_config:
     name: harpy_caddy_config
+  android_avd_data:
+    name: harpy_android_avd_data
+  adb_keys:
+    name: harpy_adb_keys
 
 networks:
   # Internal-only control network shared by hermes and docker-proxy, with no
