@@ -1360,3 +1360,86 @@ def test_start_stack_and_rollback_handle_docker_stderr_under_stop_preference(
         )
         for call in calls
     )
+
+
+# --- Android noVNC URL and the boot-time Tailscale race ----------------------
+
+_NOVNC_FAKE_DOCKER = """#!/bin/sh
+echo "FAKE-DOCKER $*" >> "$HARPY_FAKE_DOCKER_LOG"
+case "$1" in
+  inspect)
+    if [ -f "$FAKE_TS_UP" ]; then echo true; else echo false; fi ;;
+  exec)
+    case "$4" in
+      status) echo '{"BackendState":"Running","Self":{"DNSName":"harpy-browser.taila1ebae.ts.net."}}' ;;
+      serve) if [ "$5" = "status" ]; then echo '{}'; fi ;;
+    esac ;;
+esac
+exit 0
+"""
+
+
+def _run_novnc_scenario(tmp_path: Path, initial: str, up_after_sync: bool) -> tuple[str, list[str]]:
+    exe = _powershell_executable()
+    assert exe is not None
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    shutil.copyfile(COMPOSE, repo / "docker-compose.yml")
+    env_file = repo / ".env"
+    env_file.write_text(f"A=1\nHARPY_MOBILE_NOVNC_URL={initial}\n", encoding="utf-8")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    if os.name == "nt":
+        pytest.skip("scenario uses a POSIX fake docker")
+    docker = fake_bin / "docker"
+    docker.write_text(_NOVNC_FAKE_DOCKER, encoding="ascii")
+    docker.chmod(0o755)
+    up_flag = tmp_path / "ts-up"
+    script = tmp_path / "scenario.ps1"
+    after = f"New-Item -ItemType File -Force '{up_flag}' | Out-Null\n" if up_after_sync else ""
+    script.write_text(
+        f". '{WINDOWS_SCRIPTS / 'tailscale-novnc.ps1'}'\n"
+        f"Sync-AndroidNoVncUrl -EnvFile '{env_file}'\n"
+        + after
+        + f"$null = Update-AndroidNoVncAfterPublish -EnvFile '{env_file}'\n",
+        encoding="utf-8",
+    )
+    log = tmp_path / "docker.log"
+    env = dict(os.environ)
+    env.update(
+        PATH=str(fake_bin) + os.pathsep + env.get("PATH", ""),
+        HARPY_FAKE_DOCKER_LOG=str(log),
+        FAKE_TS_UP=str(up_flag),
+        HARPY_TAILSCALE_WAIT_SECONDS="1",
+        HARPY_TAILSCALE_POLL_SECONDS="0.2",
+    )
+    if not up_after_sync:
+        up_flag.touch()
+    result = subprocess.run([exe, "-NoProfile", "-File", str(script)], env=env, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    return env_file.read_text(encoding="utf-8"), calls
+
+
+def test_novnc_url_uses_tailscale_when_node_is_ready(tmp_path):
+    if _powershell_executable() is None:
+        pytest.skip("PowerShell is not installed")
+    text, calls = _run_novnc_scenario(tmp_path, "http://127.0.0.1:6080", up_after_sync=False)
+    assert "HARPY_MOBILE_NOVNC_URL=https://harpy-browser.taila1ebae.ts.net:6080" in text
+    assert not any("--no-deps" in call for call in calls)
+
+
+def test_novnc_url_recovers_when_tailscale_becomes_ready_after_sync(tmp_path):
+    if _powershell_executable() is None:
+        pytest.skip("PowerShell is not installed")
+    text, calls = _run_novnc_scenario(tmp_path, "http://127.0.0.1:6080", up_after_sync=True)
+    assert "HARPY_MOBILE_NOVNC_URL=https://harpy-browser.taila1ebae.ts.net:6080" in text
+    assert any(re.search(r"compose .* up -d --no-deps hermes$", call) for call in calls), calls
+
+
+def test_novnc_url_manual_override_survives_boot_race(tmp_path):
+    if _powershell_executable() is None:
+        pytest.skip("PowerShell is not installed")
+    text, calls = _run_novnc_scenario(tmp_path, "https://custom.example:9999", up_after_sync=True)
+    assert "HARPY_MOBILE_NOVNC_URL=https://custom.example:9999" in text
+    assert not any("--no-deps" in call for call in calls)

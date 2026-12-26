@@ -2266,6 +2266,17 @@ For architecture, contracts, invariants and contributor details, see
   intentionally left unpinned per the owner's preference. It needs `/dev/kvm`, persists the AVD
   in the `android_avd_data` volume (`/home/androidusr`), sets `WEB_VNC=true`, and publishes
   noVNC on the host as `127.0.0.1:6080:6080`. `hermes` has no `depends_on` on it.
+- Restart safety: on its first successful start docker-android runs `sudo sed -i '1d' /etc/passwd`,
+  which deletes the `root` line from the container's writable layer. On a later container restart
+  or Windows reboot, `sudo` fails with `sudo: unknown user root`, `/dev/kvm` stays unreadable and
+  the emulator dies. The service therefore starts as `user: "0:0"` with an inline bash
+  `entrypoint` (inline because the Windows release bundle ships `docker-compose.yml` but no extra
+  helper files). On every start it restores `root:x:0:0:root:/root:/bin/bash` when `^root:` is
+  missing, runs `chown 1300:1301 /dev/kvm`, removes only stale lock files (`/tmp/.X*-lock`,
+  `/tmp/.X11-unix/X*`, `/home/androidusr/.android/avd/*.avd/*.lock`; never `.img`, `.qcow2` or
+  other AVD data), sets `HOME=/home/androidusr` and `USER=androidusr`, and drops to `1300:1301`
+  with `setpriv --reuid=1300 --regid=1301 --init-groups` before running the image's `run.sh`.
+  `command: []` prevents the image `Cmd` from being appended as an argument.
 - Data partition: the `android` service sets
   `EMULATOR_DATA_PARTITION: ${HARPY_ANDROID_DATA_PARTITION:-10240m}`, so a newly created AVD gets a
   10 GB `/data` partition instead of the emulator default of 6 GB. docker-android writes the value
@@ -2302,8 +2313,13 @@ For architecture, contracts, invariants and contributor details, see
   script. Before `docker compose up` they set `HARPY_MOBILE_NOVNC_URL` in `.env` to
   `https://<node>.ts.net:6080` (node name read from `tailscale status --json`) or to
   `http://127.0.0.1:6080` when `harpy-tailscale` is not running. A custom value that is neither
-  of those is kept. After `up` they publish the serve endpoint. Failures are logged and never
-  fail the stack start. `harpy status` and the runner summary print `Android noVNC URL`.
+  of those is kept. When the `harpy-tailscale` container exists but is not ready yet (typical on
+  Windows boot), they first wait up to `HARPY_TAILSCALE_WAIT_SECONDS` (default 120, polling every
+  `HARPY_TAILSCALE_POLL_SECONDS`, default 3) for `BackendState` `Running` with a DNS name. After
+  `up` they publish the serve endpoint; if the URL in `.env` is still the local fallback and
+  Tailscale is ready by then, they write the Tailscale URL and recreate only `hermes`
+  (`docker compose up -d --no-deps hermes`). Manual overrides are never changed. Failures are
+  logged and never fail the stack start. `harpy status` and the runner summary print `Android noVNC URL`.
 - Media delivery: the worker mounts `hermes_data` at `/opt/data` read-only, but `/opt/data` is
   mode 0700 owned by `hermes`, so the worker (uid 10001) cannot read it. Screenshots and pulled
   files are written to `${HARPY_MOBILE_MEDIA_DIR:-/workspaces/outbox/mobile}` with mode 0644.

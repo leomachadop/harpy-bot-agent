@@ -177,7 +177,7 @@ try {
 if ($exitCode -eq 0) {
     Write-Log "HarpyBot stack is up"
     if (Get-Command Publish-AndroidNoVnc -ErrorAction SilentlyContinue) {
-        $null = Publish-AndroidNoVnc -Log { param($message) Write-Log $message }
+        $null = Update-AndroidNoVncAfterPublish -EnvFile $envFile -Log { param($message) Write-Log $message }
     }
 } else {
     Write-Log ("HarpyBot stack failed to start (exit code {0})" -f $exitCode) "ERROR"

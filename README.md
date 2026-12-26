@@ -125,6 +125,12 @@ docker compose stop android
 - noVNC over Tailscale: `https://<tailscale-node>:6080` (same `harpy-tailscale` node as the
   browser, tailnet only). `harpy status` prints the current Android noVNC URL.
 - noVNC on the PC itself: `http://127.0.0.1:6080`.
+- The emulator survives container restarts and Windows reboots: it starts as root, repairs the
+  `root` entry that the docker-android image removes from `/etc/passwd`, clears stale lock files
+  and then drops back to the `androidusr` user.
+- On Windows boot, if `harpy-tailscale` is not ready yet, the stack waits briefly for it before
+  choosing the noVNC URL, and corrects the URL (recreating only `hermes`) if Tailscale becomes
+  ready during startup.
 - Screenshots and files pulled from the emulator are saved in `workspaces/outbox/mobile/`
   and delivered to Telegram with `MEDIA:` / `MEDIA_DOC:` lines.
 - Sensitive actions pause on a checkpoint until you confirm in Telegram (10 minute expiry).
