@@ -2277,6 +2277,11 @@ For architecture, contracts, invariants and contributor details, see
   other AVD data), sets `HOME=/home/androidusr` and `USER=androidusr`, and drops to `1300:1301`
   with `setpriv --reuid=1300 --regid=1301 --init-groups` before running the image's `run.sh`.
   `command: []` prevents the image `Cmd` from being appended as an argument.
+- Data partition: the `android` service sets
+  `EMULATOR_DATA_PARTITION: ${HARPY_ANDROID_DATA_PARTITION:-10240m}`, so a newly created AVD gets a
+  10 GB `/data` partition instead of the emulator default of 6 GB. docker-android writes the value
+  to `disk.dataPartition.size` in the AVD `config.ini` only when it creates the AVD; an existing
+  AVD persisted in `android_avd_data` is not resized by changing this variable.
 - `hermes` joins the default Compose network, where the emulator container is reachable as
   `android:5555` (docker-android forwards its container IP port 5555 to the emulator ADB).
   The `adb_keys` volume is mounted at `/opt/data/.android` (HOME of the `hermes` user, uid

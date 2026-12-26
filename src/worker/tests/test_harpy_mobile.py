@@ -447,6 +447,14 @@ def _android_block(compose: str) -> str:
     return compose[start:end]
 
 
+def test_android_data_partition_defaults_to_10g() -> None:
+    compose = (REPO_ROOT / "docker-compose.yml").read_text()
+    block = _android_block(compose)
+    assert "EMULATOR_DATA_PARTITION: ${HARPY_ANDROID_DATA_PARTITION:-10240m}" in block
+    env_example = (REPO_ROOT / ".env.example").read_text()
+    assert "# HARPY_ANDROID_DATA_PARTITION=10240m" in env_example
+
+
 def test_android_joins_addons_network_for_tailscale() -> None:
     compose = (REPO_ROOT / "docker-compose.yml").read_text()
     block = _android_block(compose)

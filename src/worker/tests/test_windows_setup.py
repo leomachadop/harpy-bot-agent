@@ -1371,7 +1371,7 @@ case "$1" in
     if [ -f "$FAKE_TS_UP" ]; then echo true; else echo false; fi ;;
   exec)
     case "$4" in
-      status) echo '{"BackendState":"Running","Self":{"DNSName":"harpy-browser.taila1ebae.ts.net."}}' ;;
+      status) echo '{"BackendState":"Running","Self":{"DNSName":"harpy-browser.example.ts.net."}}' ;;
       serve) if [ "$5" = "status" ]; then echo '{}'; fi ;;
     esac ;;
 esac
@@ -1425,7 +1425,7 @@ def test_novnc_url_uses_tailscale_when_node_is_ready(tmp_path):
     if _powershell_executable() is None:
         pytest.skip("PowerShell is not installed")
     text, calls = _run_novnc_scenario(tmp_path, "http://127.0.0.1:6080", up_after_sync=False)
-    assert "HARPY_MOBILE_NOVNC_URL=https://harpy-browser.taila1ebae.ts.net:6080" in text
+    assert "HARPY_MOBILE_NOVNC_URL=https://harpy-browser.example.ts.net:6080" in text
     assert not any("--no-deps" in call for call in calls)
 
 
@@ -1433,7 +1433,7 @@ def test_novnc_url_recovers_when_tailscale_becomes_ready_after_sync(tmp_path):
     if _powershell_executable() is None:
         pytest.skip("PowerShell is not installed")
     text, calls = _run_novnc_scenario(tmp_path, "http://127.0.0.1:6080", up_after_sync=True)
-    assert "HARPY_MOBILE_NOVNC_URL=https://harpy-browser.taila1ebae.ts.net:6080" in text
+    assert "HARPY_MOBILE_NOVNC_URL=https://harpy-browser.example.ts.net:6080" in text
     assert any(re.search(r"compose .* up -d --no-deps hermes$", call) for call in calls), calls
 
 
