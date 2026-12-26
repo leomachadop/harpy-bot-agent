@@ -304,6 +304,38 @@ services:
     # emulator is slow to start or fails.
     image: budtmo/docker-android:emulator_playstore_14.0
     container_name: harpy-android
+    # Restart-safe start. On its first successful start the image runs
+    # `sudo sed -i '1d' /etc/passwd`, deleting the root line from the
+    # container's writable layer. On any later restart sudo then fails with
+    # "sudo: unknown user root", /dev/kvm stays unreadable and the emulator
+    # dies. Start as root, restore root in /etc/passwd, fix /dev/kvm, remove
+    # stale lock files, then drop to androidusr (1300:1301) and run the
+    # image's original command. Inline on purpose: the Windows release bundle
+    # ships docker-compose.yml but no extra script files.
+    user: "0:0"
+    entrypoint:
+      - /bin/bash
+      - -ceu
+      - |
+        set -eu
+        # budtmo/docker-android deletes the root line from /etc/passwd on its first
+        # start (sudo sed -i '1d' /etc/passwd), so sudo fails on every later restart.
+        if ! grep -q '^root:' /etc/passwd; then
+          tmp_passwd="$$(mktemp)"
+          { printf '%s\n' 'root:x:0:0:root:/root:/bin/bash'; cat /etc/passwd; } > "$$tmp_passwd"
+          cat "$$tmp_passwd" > /etc/passwd
+          rm -f "$$tmp_passwd"
+          echo 'harpy: restored the root entry in /etc/passwd'
+        fi
+        if [ -e /dev/kvm ]; then
+          chown 1300:1301 /dev/kvm
+        fi
+        # Stale locks left by an unclean stop. Only lock files are removed, never
+        # disk images (.img, .qcow2) or other AVD data.
+        rm -f /tmp/.X*-lock /tmp/.X11-unix/X* /home/androidusr/.android/avd/*.avd/*.lock
+        export HOME=/home/androidusr USER=androidusr LOGNAME=androidusr
+        exec /usr/bin/setpriv --reuid=1300 --regid=1301 --init-groups /bin/sh -c "$${APP_PATH}/mixins/scripts/run.sh"
+    command: []
     restart: unless-stopped
     devices:
       - /dev/kvm:/dev/kvm
