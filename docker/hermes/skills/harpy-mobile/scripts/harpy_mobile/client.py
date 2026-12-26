@@ -246,11 +246,13 @@ def mobilerun_screenshot(target: str) -> bytes | None:
     try:
         import asyncio
 
-        from mobilerun.core.devices.android import AndroidDevice  # type: ignore[import-not-found]
+        from mobilerun_core import AsyncMobilerun  # type: ignore[import-not-found]
 
         async def capture() -> bytes:
-            async with AndroidDevice(serial=target) as device:
-                return await device.screenshot_bytes()
+            async with AsyncMobilerun() as mr:
+                device = await mr.connect(target)
+                async with device:
+                    return await device.screenshot_bytes()
 
         data = asyncio.run(capture())
     except Exception:
