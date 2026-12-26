@@ -52,7 +52,7 @@ RUN chmod 0644 /opt/harpy/seed.py \
 ENV ANDROID_USER_HOME=/opt/data/.android
 RUN python3.13 -m venv /opt/harpy/mobile-venv \
     && /opt/harpy/mobile-venv/bin/pip install --no-cache-dir --disable-pip-version-check "mobilerun==1.0.0" \
-    && /opt/harpy/mobile-venv/bin/python -c "import mobilerun, mobilerun.core.devices.android; print('[harpy] mobilerun', mobilerun.__version__)" \
+    && /opt/harpy/mobile-venv/bin/python -c "import mobilerun, mobilerun_core; from mobilerun_core import AsyncMobilerun; print('[harpy] mobilerun', mobilerun.__version__)" \
     && adb version \
     && chmod 0755 /opt/harpy/skills/harpy-mobile/scripts/mobile_cli.py \
     && mkdir -p /opt/data/.android \
