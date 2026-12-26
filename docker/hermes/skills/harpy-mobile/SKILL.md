@@ -14,7 +14,7 @@ metadata:
 
 Controls the `android` Compose service (budtmo/docker-android, Play Store image) from the
 `admin` profile. The emulator is reachable as `android:5555` on the Compose network and its
-screen is visible through noVNC at `HARPY_MOBILE_NOVNC_URL` (VPN only). It always starts with the
+screen is visible through noVNC at `HARPY_MOBILE_NOVNC_URL` (the harpy-tailscale HTTPS URL `https://<node>.ts.net:6080`, or `http://127.0.0.1:6080` locally). It always starts with the
 Harpy stack (`docker compose up -d`). If it is stopped, start it again with
 `docker compose start android` (admin add-ons path).
 

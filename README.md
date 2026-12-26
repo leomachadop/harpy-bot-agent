@@ -116,13 +116,15 @@ The emulator runs as the `android` service and always starts together with the r
 Harpy stack.
 
 ```powershell
-# Set HARPY_VPN_BIND_IP in .env to this PC's VPN IP so noVNC is reachable over the VPN.
-docker compose up -d
+# harpy update / harpy start also publish noVNC on Tailscale automatically.
+harpy update
 # Stop only the emulator if ever needed:
 docker compose stop android
 ```
 
-- noVNC: `http://<HARPY_VPN_BIND_IP>:6080` (defaults to `127.0.0.1`).
+- noVNC over Tailscale: `https://<tailscale-node>:6080` (same `harpy-tailscale` node as the
+  browser, tailnet only). `harpy status` prints the current Android noVNC URL.
+- noVNC on the PC itself: `http://127.0.0.1:6080`.
 - Screenshots and files pulled from the emulator are saved in `workspaces/outbox/mobile/`
   and delivered to Telegram with `MEDIA:` / `MEDIA_DOC:` lines.
 - Sensitive actions pause on a checkpoint until you confirm in Telegram (10 minute expiry).

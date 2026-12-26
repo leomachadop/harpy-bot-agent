@@ -380,7 +380,8 @@ def test_compose_and_dockerfile_wire_mobile_stack() -> None:
     assert "budtmo/docker-android:emulator_playstore_14.0\n" in compose
     assert "profiles:" not in compose
     assert "--profile mobile" not in compose
-    assert '"${HARPY_VPN_BIND_IP:-127.0.0.1}:6080:6080"' in compose
+    assert '"127.0.0.1:6080:6080"' in compose
+    assert "HARPY_VPN_BIND_IP" not in compose
     assert "android_avd_data:/home/androidusr" in compose
     assert "adb_keys:/opt/data/.android" in compose
     dockerfile = (REPO_ROOT / "docker" / "hermes" / "Dockerfile").read_text()
@@ -433,3 +434,46 @@ def test_image_and_boot_hook_prepare_adb_key_directory() -> None:
     hook = (REPO_ROOT / "docker" / "hermes" / "50-harpy-profiles").read_text()
     assert "chown -R hermes:hermes" in hook
     assert 'chmod 0700 "$ADB_KEY_DIR"' in hook
+
+# --- tailscale noVNC --------------------------------------------------------
+
+WINDOWS_DIR = REPO_ROOT / "scripts" / "windows"
+NOVNC_SCRIPT = WINDOWS_DIR / "tailscale-novnc.ps1"
+
+
+def _android_block(compose: str) -> str:
+    start = compose.index("\n  android:\n")
+    end = compose.index("\n  watchtower:\n")
+    return compose[start:end]
+
+
+def test_android_joins_addons_network_for_tailscale() -> None:
+    compose = (REPO_ROOT / "docker-compose.yml").read_text()
+    block = _android_block(compose)
+    assert "networks:" in block
+    assert "      - harpy_addons" in block
+    assert "      - default" in block
+    hermes = compose[compose.index("\n  hermes:\n"):compose.index("\n  docker-proxy:\n")]
+    deps = hermes.split("depends_on:")[1].split("environment:")[0]
+    assert "android" not in deps
+    assert "tailscale" not in deps
+
+
+def test_tailscale_novnc_script_publishes_dedicated_https_port() -> None:
+    script = NOVNC_SCRIPT.read_text()
+    assert '"--https=6080"' in script
+    assert '"http://android:6080"' in script
+    assert '"--bg"' in script
+    assert "serve reset" not in script
+    assert "https://{0}:{1}" in script
+    assert "http://127.0.0.1:6080" in script
+
+
+def test_windows_entrypoints_sync_and_publish_novnc() -> None:
+    for name in ("run-harpy.ps1", "start-stack.ps1"):
+        text = (WINDOWS_DIR / name).read_text()
+        assert "tailscale-novnc.ps1" in text, name
+        assert "Sync-AndroidNoVncUrl -EnvFile $envFile" in text, name
+        assert "Publish-AndroidNoVnc" in text, name
+    cli = (WINDOWS_DIR / "harpy-cli.ps1").read_text()
+    assert "Android noVNC URL:" in cli
