@@ -496,7 +496,7 @@ def test_run_harpy_rerun_preserves_env_appends_new_keys_and_updates_stack(tmp_pa
     secret = secret_line.split("=", 1)[1]
     assert re.fullmatch(r"[0-9a-f]{64}", secret)
 
-    calls = [line.strip() for line in docker_log.read_text(encoding="utf-8").splitlines()]
+    calls = [line.strip() for line in docker_log.read_text(encoding="utf-8").splitlines() if "harpy-tailscale" not in line]
     assert len(calls) == 3, calls
     assert re.search(r"compose .* pull$", calls[0])
     assert re.search(r"compose .* up -d --remove-orphans$", calls[1])
@@ -583,7 +583,7 @@ def test_root_run_harpy_runs_from_bundle_root_and_forwards_parameters(tmp_path):
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
-    calls = [line.strip() for line in docker_log.read_text(encoding="utf-8").splitlines()]
+    calls = [line.strip() for line in docker_log.read_text(encoding="utf-8").splitlines() if "harpy-tailscale" not in line]
     assert len(calls) == 3, calls
     assert re.search(r"compose .* pull$", calls[0])
     assert re.search(r"compose .* up -d --remove-orphans$", calls[1])
@@ -1210,7 +1210,7 @@ def test_run_harpy_handles_docker_stderr_under_stop_preference(tmp_path, shell_n
     assert "docker: Image harness Pulling" in log
     assert "docker: Container harness Started" in log
     assert "Dashboard URL: http://harpy.localhost" in log
-    calls = [line.strip() for line in _read(docker_log).splitlines()]
+    calls = [line.strip() for line in _read(docker_log).splitlines() if "harpy-tailscale" not in line]
     assert len(calls) == 3, calls
     assert re.search(r"compose .* pull$", calls[0])
     assert re.search(r"compose .* up -d --remove-orphans$", calls[1])
@@ -1241,7 +1241,7 @@ def test_run_harpy_detects_docker_failure_from_exit_code_with_stderr(tmp_path, s
     log = _read(run_log)
     assert "docker: Image harness Pulling" in log
     assert "docker compose pull failed (exit code 1)" in log
-    calls = [line.strip() for line in _read(docker_log).splitlines()]
+    calls = [line.strip() for line in _read(docker_log).splitlines() if "harpy-tailscale" not in line]
     assert len(calls) == 1, calls
     assert re.search(r"compose .* pull$", calls[0])
 
