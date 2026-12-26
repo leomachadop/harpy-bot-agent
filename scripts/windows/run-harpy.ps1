@@ -457,6 +457,14 @@ if ($missing.Count -gt 0) {
     Write-Log "Update these values in .env if the stack does not start correctly." "WARN"
 }
 
+# Publish Android noVNC through harpy-tailscale and record its URL in .env
+# before the containers are (re)created, so hermes receives the URL.
+$tailscaleNoVncScript = Join-Path $scriptDir "tailscale-novnc.ps1"
+if (Test-Path -LiteralPath $tailscaleNoVncScript -PathType Leaf) {
+    . $tailscaleNoVncScript
+    Sync-AndroidNoVncUrl -EnvFile $envFile -Log { param($message) Write-Log $message }
+}
+
 # ── 3. Safe stack start/update (never builds locally, never removes volumes) ─
 Push-Location -LiteralPath $RepoRoot
 try {
@@ -519,6 +527,10 @@ if ($envValues.ContainsKey("LOCAL_DASHBOARD_HOST")) {
     if ($configuredHost) { $dashboardHost = $configuredHost }
 }
 Write-Log ("Dashboard URL: http://{0}" -f $dashboardHost)
+if (Get-Command Publish-AndroidNoVnc -ErrorAction SilentlyContinue) {
+    $null = Publish-AndroidNoVnc -Log { param($message) Write-Log $message }
+    Write-Log ("Android noVNC URL: {0}" -f (Get-AndroidNoVncUrl -EnvFile $envFile))
+}
 Write-Log "Logs: docker compose logs -f worker hermes watchtower"
 
 if ($taskError) {

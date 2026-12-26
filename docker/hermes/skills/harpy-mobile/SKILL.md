@@ -1,6 +1,6 @@
 ---
 name: harpy-mobile
-description: "Control the on-demand Android emulator over ADB: screenshots and device files delivered to Telegram, plus asynchronous confirmation checkpoints for sensitive actions."
+description: "Control the Android emulator over ADB: screenshots and device files delivered to Telegram, plus asynchronous confirmation checkpoints for sensitive actions."
 version: 1.0.0
 author: HarpyBot
 license: MIT
@@ -14,8 +14,9 @@ metadata:
 
 Controls the `android` Compose service (budtmo/docker-android, Play Store image) from the
 `admin` profile. The emulator is reachable as `android:5555` on the Compose network and its
-screen is visible through noVNC at `HARPY_MOBILE_NOVNC_URL` (VPN only). Start it on demand
-with `docker compose --profile mobile up -d android` (admin add-ons path) when it is down.
+screen is visible through noVNC at `HARPY_MOBILE_NOVNC_URL` (the harpy-tailscale HTTPS URL `https://<node>.ts.net:6080`, or `http://127.0.0.1:6080` locally). It always starts with the
+Harpy stack (`docker compose up -d`). If it is stopped, start it again with
+`docker compose start android` (admin add-ons path).
 
 Always use the helper CLI with the dedicated Python 3.13 virtualenv (mobilerun does not
 support the Python 3.14 of the Hermes venv):

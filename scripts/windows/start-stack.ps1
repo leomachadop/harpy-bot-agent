@@ -118,6 +118,10 @@ function Invoke-NativeCommand {
 
 $composeFile = Join-Path $RepoRoot "docker-compose.yml"
 $envFile = Join-Path $RepoRoot ".env"
+$tailscaleNoVncScript = Join-Path $scriptDir "tailscale-novnc.ps1"
+if (Test-Path -LiteralPath $tailscaleNoVncScript -PathType Leaf) {
+    . $tailscaleNoVncScript
+}
 
 if (-not (Test-Path -LiteralPath $composeFile)) {
     Write-Log ("docker-compose.yml not found in {0}" -f $RepoRoot) "ERROR"
@@ -149,6 +153,10 @@ if (-not $ready) {
     exit 1
 }
 
+if (Get-Command Sync-AndroidNoVncUrl -ErrorAction SilentlyContinue) {
+    Sync-AndroidNoVncUrl -EnvFile $envFile -Log { param($message) Write-Log $message }
+}
+
 Write-Log "Docker engine is ready - running docker compose up -d"
 $exitCode = 1
 Push-Location -LiteralPath $RepoRoot
@@ -168,6 +176,9 @@ try {
 
 if ($exitCode -eq 0) {
     Write-Log "HarpyBot stack is up"
+    if (Get-Command Publish-AndroidNoVnc -ErrorAction SilentlyContinue) {
+        $null = Publish-AndroidNoVnc -Log { param($message) Write-Log $message }
+    }
 } else {
     Write-Log ("HarpyBot stack failed to start (exit code {0})" -f $exitCode) "ERROR"
 }

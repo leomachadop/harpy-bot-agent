@@ -2259,12 +2259,13 @@ For architecture, contracts, invariants and contributor details, see
 
 ## Android emulator automation (`harpy-mobile`)
 
-- `docker-compose.yml` defines the `android` service with `profiles: ["mobile"]`, so it only
-  starts with `docker compose --profile mobile up -d android`. It uses
+- `docker-compose.yml` defines the `android` service without a Compose profile, so it always
+  starts with the rest of the stack (`docker compose up -d`, `harpy update`). It can be stopped
+  individually with `docker compose stop android`. It uses
   `budtmo/docker-android:emulator_playstore_14.0`, the rolling free Play Store Android 14 tag,
   intentionally left unpinned per the owner's preference. It needs `/dev/kvm`, persists the AVD
   in the `android_avd_data` volume (`/home/androidusr`), sets `WEB_VNC=true`, and publishes
-  noVNC as `${HARPY_VPN_BIND_IP:-127.0.0.1}:6080:6080`. `hermes` has no `depends_on` on it.
+  noVNC on the host as `127.0.0.1:6080:6080`. `hermes` has no `depends_on` on it.
 - `hermes` joins the default Compose network, where the emulator container is reachable as
   `android:5555` (docker-android forwards its container IP port 5555 to the emulator ADB).
   The `adb_keys` volume is mounted at `/opt/data/.android` (HOME of the `hermes` user, uid
@@ -2282,6 +2283,22 @@ For architecture, contracts, invariants and contributor details, see
   summary, screenshot and noVNC link and ends. After explicit confirmation,
   `checkpoint-confirm` requires `pending`, an unexpired TTL and a matching screen;
   `checkpoint-executed` then prevents replay. Cancelled and expired checkpoints cannot run.
+- Tailscale noVNC: the `harpy-tailscale` add-on (container `harpy-tailscale`, network
+  `harpy_addons`, plain `tailscaled` without containerboot) serves the browser add-on at
+  `https://<node>.ts.net` (port 443). `android` also joins `harpy_addons`, so the Tailscale node
+  reaches noVNC at `http://android:6080`. `scripts/windows/tailscale-novnc.ps1` publishes it on a
+  dedicated HTTPS port of the same node with
+  `tailscale serve --bg --https=6080 http://android:6080`, giving
+  `https://<node>.ts.net:6080/`. A dedicated port keeps noVNC root-relative assets (`/app/...`,
+  `/core/...`) and the `/websockify` WebSocket working. The command is idempotent (skipped when
+  `serve status --json` already maps `:6080` to `http://android:6080`) and never resets the
+  existing 443 handlers.
+- `run-harpy.ps1` (`harpy start`/`harpy update`) and `start-stack.ps1` (boot task) dot-source that
+  script. Before `docker compose up` they set `HARPY_MOBILE_NOVNC_URL` in `.env` to
+  `https://<node>.ts.net:6080` (node name read from `tailscale status --json`) or to
+  `http://127.0.0.1:6080` when `harpy-tailscale` is not running. A custom value that is neither
+  of those is kept. After `up` they publish the serve endpoint. Failures are logged and never
+  fail the stack start. `harpy status` and the runner summary print `Android noVNC URL`.
 - Media delivery: the worker mounts `hermes_data` at `/opt/data` read-only, but `/opt/data` is
   mode 0700 owned by `hermes`, so the worker (uid 10001) cannot read it. Screenshots and pulled
   files are written to `${HARPY_MOBILE_MEDIA_DIR:-/workspaces/outbox/mobile}` with mode 0644.

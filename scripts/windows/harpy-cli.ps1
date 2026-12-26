@@ -314,6 +314,11 @@ function Invoke-Status {
         $script:ExitCode = 1
     }
     Write-Output ("Dashboard URL: http://{0}" -f $dashboardHost)
+    $tailscaleNoVncScript = Join-Path $scriptDir "tailscale-novnc.ps1"
+    if (Test-Path -LiteralPath $tailscaleNoVncScript -PathType Leaf) {
+        . $tailscaleNoVncScript
+        Write-Output ("Android noVNC URL: {0}" -f (Get-AndroidNoVncUrl -EnvFile $envFile))
+    }
 }
 
 function Invoke-Logs {
