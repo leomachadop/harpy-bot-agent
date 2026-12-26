@@ -477,3 +477,41 @@ def test_windows_entrypoints_sync_and_publish_novnc() -> None:
         assert "Publish-AndroidNoVnc" in text, name
     cli = (WINDOWS_DIR / "harpy-cli.ps1").read_text()
     assert "Android noVNC URL:" in cli
+
+
+def test_android_entrypoint_is_restart_safe() -> None:
+    compose = (REPO_ROOT / "docker-compose.yml").read_text()
+    block = _android_block(compose)
+    assert '    user: "0:0"' in block
+    assert "      - /bin/bash" in block
+    assert "      - -ceu" in block
+    # Restores the root line that docker-android deletes on its first start.
+    assert "grep -q '^root:' /etc/passwd" in block
+    assert "root:x:0:0:root:/root:/bin/bash" in block
+    assert "cat \"$$tmp_passwd\" > /etc/passwd" in block
+    assert "chown 1300:1301 /dev/kvm" in block
+    # Only stale lock files are removed.
+    assert "rm -f /tmp/.X*-lock /tmp/.X11-unix/X* /home/androidusr/.android/avd/*.avd/*.lock" in block
+    assert ".img" not in block.split("rm -f")[1].split("\n")[0]
+    assert ".qcow2" not in block.split("rm -f")[1].split("\n")[0]
+    # Drops to androidusr with HOME/USER preserved and runs the image command.
+    assert "export HOME=/home/androidusr USER=androidusr" in block
+    assert "setpriv --reuid=1300 --regid=1301 --init-groups" in block
+    assert "$${APP_PATH}/mixins/scripts/run.sh" in block
+    assert "    command: []" in block
+    # Self-contained: no host-mounted helper file (the Windows bundle only
+    # ships docker-compose.yml and scripts/windows).
+    assert "./" not in block.split("volumes:")[1].split("networks:")[0]
+
+
+def test_tailscale_novnc_waits_for_tailscale_and_resyncs_after_publish() -> None:
+    script = NOVNC_SCRIPT.read_text()
+    assert "function Wait-TailscaleReady" in script
+    assert "HARPY_TAILSCALE_WAIT_SECONDS" in script
+    assert "HARPY_TAILSCALE_POLL_SECONDS" in script
+    assert "$dns = Wait-TailscaleReady -Log $Log" in script
+    assert "function Update-AndroidNoVncAfterPublish" in script
+    assert '"--no-deps", "hermes"' in script
+    for name in ("run-harpy.ps1", "start-stack.ps1"):
+        text = (WINDOWS_DIR / name).read_text()
+        assert "Update-AndroidNoVncAfterPublish -EnvFile $envFile" in text, name

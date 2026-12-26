@@ -125,10 +125,62 @@ function Get-AndroidNoVncUrl {
     return $script:LocalNoVncUrl
 }
 
+function Get-NoVncWaitSetting {
+    param([string]$Name, [double]$Default)
+    $raw = [Environment]::GetEnvironmentVariable($Name)
+    $value = 0.0
+    if ($raw -and [double]::TryParse($raw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$value) -and $value -ge 0) {
+        return $value
+    }
+    return $Default
+}
+
+function Get-TailscaleContainerState {
+    # "running", "stopped" or "missing". Output that is neither true nor
+    # false counts as missing.
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { return "missing" }
+    $result = Invoke-NoVncDocker -Arguments @("inspect", "-f", "{{.State.Running}}", $script:TailscaleContainer)
+    if ($result.ExitCode -ne 0) { return "missing" }
+    $value = $result.Output.Trim().ToLowerInvariant()
+    if ($value -eq "true") { return "running" }
+    if ($value -eq "false") { return "stopped" }
+    return "missing"
+}
+
+function Wait-TailscaleReady {
+    # On Windows boot the stack task can run before harpy-tailscale has
+    # started and logged in. When the container exists, wait (bounded) until
+    # it reports BackendState Running with a DNS name. Returns the DNS name
+    # or $null. HARPY_TAILSCALE_WAIT_SECONDS (default 120) and
+    # HARPY_TAILSCALE_POLL_SECONDS (default 3) tune the wait; 0 disables it.
+    param([scriptblock]$Log)
+    $state = Get-TailscaleContainerState
+    if ($state -eq "missing") { return $null }
+    $timeout = Get-NoVncWaitSetting -Name "HARPY_TAILSCALE_WAIT_SECONDS" -Default 120
+    $poll = Get-NoVncWaitSetting -Name "HARPY_TAILSCALE_POLL_SECONDS" -Default 3
+    if ($poll -le 0) { $poll = 1 }
+    $deadline = (Get-Date).AddSeconds($timeout)
+    $announced = $false
+    while ($true) {
+        $dns = Get-TailscaleDnsName
+        if ($dns) { return $dns }
+        if ((Get-Date) -ge $deadline) {
+            if ($Log) { $null = & $Log ("harpy-tailscale not ready after {0}s; Android noVNC URL falls back to {1} for now" -f $timeout, $script:LocalNoVncUrl) }
+            return $null
+        }
+        if (-not $announced -and $Log) {
+            $null = & $Log ("Waiting up to {0}s for harpy-tailscale to be ready..." -f $timeout)
+            $announced = $true
+        }
+        Start-Sleep -Milliseconds ([int]($poll * 1000))
+    }
+}
+
 function Sync-AndroidNoVncUrl {
     param(
         [Parameter(Mandatory = $true)][string]$EnvFile,
-        [scriptblock]$Log
+        [scriptblock]$Log,
+        [switch]$SkipWait
     )
     if (-not (Test-Path -LiteralPath $EnvFile -PathType Leaf)) { return }
     try {
@@ -137,7 +189,7 @@ function Sync-AndroidNoVncUrl {
             if ($Log) { & $Log ("Android noVNC URL kept (manual override): {0}" -f $current) }
             return
         }
-        $dns = Get-TailscaleDnsName
+        if ($SkipWait) { $dns = Get-TailscaleDnsName } else { $dns = Wait-TailscaleReady -Log $Log }
         if ($dns) {
             $desired = "https://{0}:{1}" -f $dns, $script:AndroidNoVncPort
         } else {
@@ -195,3 +247,39 @@ function Publish-AndroidNoVnc {
         return $false
     }
 }
+
+function Update-AndroidNoVncAfterPublish {
+    # Runs after `docker compose up`. Publishes the serve endpoint and, when
+    # the pre-start sync fell back to localhost (Tailscale became ready only
+    # during startup), writes the Tailscale URL to .env and recreates only
+    # hermes so it picks the URL up. Manual overrides are never changed.
+    param(
+        [Parameter(Mandatory = $true)][string]$EnvFile,
+        [scriptblock]$Log
+    )
+    $published = Publish-AndroidNoVnc -Log $Log
+    if (-not $published) { return $false }
+    try {
+        if (-not (Test-Path -LiteralPath $EnvFile -PathType Leaf)) { return $true }
+        $current = Get-NoVncEnvValue -Path $EnvFile -Key "HARPY_MOBILE_NOVNC_URL"
+        if (-not (Test-AutoNoVncUrl -Value $current)) { return $true }
+        $dns = Get-TailscaleDnsName
+        if (-not $dns) { return $true }
+        $desired = "https://{0}:{1}" -f $dns, $script:AndroidNoVncPort
+        if ($current -eq $desired) { return $true }
+        Set-NoVncEnvValue -Path $EnvFile -Value $desired
+        if ($Log) { & $Log ("Android noVNC URL set to {0}" -f $desired) }
+        $root = Split-Path -Parent (Resolve-Path -LiteralPath $EnvFile).Path
+        $composeFile = Join-Path $root "docker-compose.yml"
+        $result = Invoke-NoVncDocker -Arguments @("compose", "--project-directory", $root, "-f", $composeFile, "--env-file", $EnvFile, "up", "-d", "--no-deps", "hermes")
+        if ($result.ExitCode -ne 0) {
+            if ($Log) { & $Log ("Could not recreate hermes with the Android noVNC URL: {0}" -f $result.Output.Trim()) }
+        } elseif ($Log) {
+            & $Log "Recreated hermes with the Android noVNC Tailscale URL"
+        }
+    } catch {
+        if ($Log) { & $Log ("Android noVNC post-publish sync skipped: {0}" -f $_.Exception.GetType().Name) }
+    }
+    return $true
+}
+

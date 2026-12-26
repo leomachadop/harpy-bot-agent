@@ -528,7 +528,7 @@ if ($envValues.ContainsKey("LOCAL_DASHBOARD_HOST")) {
 }
 Write-Log ("Dashboard URL: http://{0}" -f $dashboardHost)
 if (Get-Command Publish-AndroidNoVnc -ErrorAction SilentlyContinue) {
-    $null = Publish-AndroidNoVnc -Log { param($message) Write-Log $message }
+    $null = Update-AndroidNoVncAfterPublish -EnvFile $envFile -Log { param($message) Write-Log $message }
     Write-Log ("Android noVNC URL: {0}" -f (Get-AndroidNoVncUrl -EnvFile $envFile))
 }
 Write-Log "Logs: docker compose logs -f worker hermes watchtower"
