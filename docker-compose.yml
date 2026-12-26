@@ -310,6 +310,11 @@ services:
     environment:
       WEB_VNC: "true"
       EMULATOR_DEVICE: ${HARPY_ANDROID_DEVICE:-Samsung Galaxy S10}
+      # Android /data partition size for a newly created AVD. docker-android writes
+      # this value to disk.dataPartition.size only when it creates the AVD, so an
+      # existing AVD in android_avd_data keeps the size it was created with.
+      # Accepts emulator size syntax such as 10240m, 10G or a byte count.
+      EMULATOR_DATA_PARTITION: ${HARPY_ANDROID_DATA_PARTITION:-10240m}
     ports:
       # Local noVNC access on the Windows host only. Remote access goes through
       # harpy-tailscale (HTTPS on port 6080 of the tailnet node).

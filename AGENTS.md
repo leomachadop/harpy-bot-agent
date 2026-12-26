@@ -2266,6 +2266,11 @@ For architecture, contracts, invariants and contributor details, see
   intentionally left unpinned per the owner's preference. It needs `/dev/kvm`, persists the AVD
   in the `android_avd_data` volume (`/home/androidusr`), sets `WEB_VNC=true`, and publishes
   noVNC on the host as `127.0.0.1:6080:6080`. `hermes` has no `depends_on` on it.
+- Data partition: the `android` service sets
+  `EMULATOR_DATA_PARTITION: ${HARPY_ANDROID_DATA_PARTITION:-10240m}`, so a newly created AVD gets a
+  10 GB `/data` partition instead of the emulator default of 6 GB. docker-android writes the value
+  to `disk.dataPartition.size` in the AVD `config.ini` only when it creates the AVD; an existing
+  AVD persisted in `android_avd_data` is not resized by changing this variable.
 - `hermes` joins the default Compose network, where the emulator container is reachable as
   `android:5555` (docker-android forwards its container IP port 5555 to the emulator ADB).
   The `adb_keys` volume is mounted at `/opt/data/.android` (HOME of the `hermes` user, uid

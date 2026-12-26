@@ -128,6 +128,10 @@ docker compose stop android
 - Screenshots and files pulled from the emulator are saved in `workspaces/outbox/mobile/`
   and delivered to Telegram with `MEDIA:` / `MEDIA_DOC:` lines.
 - Sensitive actions pause on a checkpoint until you confirm in Telegram (10 minute expiry).
+- Internal storage: a newly created AVD gets a 10 GB `/data` partition
+  (`EMULATOR_DATA_PARTITION`, default `10240m`, overridable with `HARPY_ANDROID_DATA_PARTITION`).
+  docker-android applies this only when it creates the AVD, so an existing AVD in the
+  `android_avd_data` volume keeps the size it was created with.
 
 ## More Details
 
