@@ -378,7 +378,8 @@ def test_cli_reports_unreachable_device(monkeypatch: pytest.MonkeyPatch, capsys:
 def test_compose_and_dockerfile_wire_mobile_stack() -> None:
     compose = (REPO_ROOT / "docker-compose.yml").read_text()
     assert "budtmo/docker-android:emulator_playstore_14.0\n" in compose
-    assert 'profiles: ["mobile"]' in compose
+    assert "profiles:" not in compose
+    assert "--profile mobile" not in compose
     assert '"${HARPY_VPN_BIND_IP:-127.0.0.1}:6080:6080"' in compose
     assert "android_avd_data:/home/androidusr" in compose
     assert "adb_keys:/opt/data/.android" in compose

@@ -292,17 +292,16 @@ services:
     stop_grace_period: 30s
 
   android:
-    # On-demand Android emulator with Google Play for the harpy-mobile skill.
-    # Start it only when needed:
-    #
-    #   docker compose --profile mobile up -d android
+    # Android emulator with Google Play for the harpy-mobile skill. It is part
+    # of the Harpy stack and always starts with `docker compose up -d`.
+    # Stop it individually if ever needed: docker compose stop android
     #
     # The tag is the rolling free Play Store Android 14 tag and is intentionally
     # left unpinned. Requires /dev/kvm on the Docker host (Docker Desktop/WSL2).
     # Hermes reaches the emulator ADB at android:5555 on the default network;
-    # hermes does not depend on this service, so the stack starts without it.
+    # hermes does not depend on this service, so hermes boots even if the
+    # emulator is slow to start or fails.
     image: budtmo/docker-android:emulator_playstore_14.0
-    profiles: ["mobile"]
     container_name: harpy-android
     restart: unless-stopped
     devices:

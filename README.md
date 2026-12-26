@@ -109,16 +109,17 @@ To build the images locally instead of pulling them:
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 ```
 
-## Android Emulator (optional)
+## Android Emulator
 
 The `admin` profile can control an Android emulator through the `harpy-mobile` skill.
-The emulator runs as the `android` service (profile `mobile`) and is off by default.
+The emulator runs as the `android` service and always starts together with the rest of the
+Harpy stack.
 
 ```powershell
 # Set HARPY_VPN_BIND_IP in .env to this PC's VPN IP so noVNC is reachable over the VPN.
-docker compose --profile mobile up -d android
-docker compose -f docker-compose.yml -f docker-compose.dev.yml build hermes
-docker compose up -d hermes
+docker compose up -d
+# Stop only the emulator if ever needed:
+docker compose stop android
 ```
 
 - noVNC: `http://<HARPY_VPN_BIND_IP>:6080` (defaults to `127.0.0.1`).

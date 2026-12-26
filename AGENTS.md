@@ -2259,8 +2259,9 @@ For architecture, contracts, invariants and contributor details, see
 
 ## Android emulator automation (`harpy-mobile`)
 
-- `docker-compose.yml` defines the `android` service with `profiles: ["mobile"]`, so it only
-  starts with `docker compose --profile mobile up -d android`. It uses
+- `docker-compose.yml` defines the `android` service without a Compose profile, so it always
+  starts with the rest of the stack (`docker compose up -d`, `harpy update`). It can be stopped
+  individually with `docker compose stop android`. It uses
   `budtmo/docker-android:emulator_playstore_14.0`, the rolling free Play Store Android 14 tag,
   intentionally left unpinned per the owner's preference. It needs `/dev/kvm`, persists the AVD
   in the `android_avd_data` volume (`/home/androidusr`), sets `WEB_VNC=true`, and publishes
