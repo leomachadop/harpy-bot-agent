@@ -16,6 +16,8 @@ from worker.mission_delivery import MissionDeliveryClient
 from worker.mission_engine import MissionEngine
 from worker.mission_evaluator import MissionEvaluator
 from worker.mission_scheduler import MissionScheduler
+from worker.mission_callbacks import MissionCallbackHandler
+from worker.mission_telegram_state import MissionTelegramStateStore
 from worker.mission_tools import MissionTelegramNotifier, MissionTools
 from worker.missions import MissionAuditLog, MissionStore
 from worker.processor import MessageProcessor
@@ -81,9 +83,12 @@ def build_worker(settings: Settings) -> Worker:
     mission_engine = None
     mission_tools = None
     mission_scheduler = None
+    mission_telegram_state = None
+    mission_callbacks = None
     if settings.missions_webhook_secret:
         mission_store = MissionStore(settings.workspaces_root)
         mission_audit = MissionAuditLog(settings.workspaces_root)
+        mission_telegram_state = MissionTelegramStateStore(settings.workspaces_root)
         mission_evaluator = MissionEvaluator(router)
         mission_delivery = MissionDeliveryClient(
             outbound_url=settings.missions_outbound_url,
@@ -91,7 +96,13 @@ def build_worker(settings: Settings) -> Worker:
             auth_value=settings.missions_outbound_auth_value,
             timeout_seconds=settings.missions_outbound_timeout_seconds,
         )
-        mission_notifier = MissionTelegramNotifier(telegram, topics=topics)
+        mission_notifier = MissionTelegramNotifier(
+            telegram,
+            topics=topics,
+            telegram_state=mission_telegram_state,
+            language=settings.missions_notification_language,
+            display_timezone=settings.missions_display_timezone,
+        )
         mission_engine = MissionEngine(
             store=mission_store,
             evaluator=mission_evaluator,
@@ -100,12 +111,23 @@ def build_worker(settings: Settings) -> Worker:
             debounce_seconds=settings.missions_debounce_seconds,
             default_profile=settings.missions_default_profile,
             on_notify=mission_notifier,
+            telegram_state=mission_telegram_state,
+            owner_takeover_on_from_me=settings.missions_owner_takeover_on_from_me,
         )
         mission_tools = MissionTools(mission_engine, tool_contexts=tool_contexts)
+        mission_callbacks = MissionCallbackHandler(
+            engine=mission_engine,
+            tools=mission_tools,
+            telegram=telegram,
+            telegram_state=mission_telegram_state,
+            topics=topics,
+        )
         mission_scheduler = MissionScheduler(
             mission_engine,
             interval_seconds=settings.missions_scheduler_interval_seconds,
         )
+        processor._mission_telegram_state = mission_telegram_state
+        processor._mission_callbacks = mission_callbacks
     tools_server = None
     if settings.tools_server_port > 0:
         tools_server = ChannelToolsMcpServer(

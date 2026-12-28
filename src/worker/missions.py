@@ -9,6 +9,7 @@ broken state file is never silently overwritten or ignored.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -35,7 +36,10 @@ MISSIONS_AUDIT_FILENAME = "missions_audit.jsonl"
 MISSIONS_VERSION = 1
 MISSIONS_FILE_MODE = 0o600
 
-MISSION_MODES: frozenset[str] = frozenset({"approve", "auto"})
+MISSION_MODES: frozenset[str] = frozenset({"approve", "hybrid", "auto"})
+SUGGESTION_KINDS: frozenset[str] = frozenset({"referral", "follow_up_at"})
+SUGGESTION_STATUSES: frozenset[str] = frozenset({"pending", "accepted", "rejected"})
+MAX_SUGGESTIONS_PER_MISSION = 5
 MISSION_STATUSES: frozenset[str] = frozenset(
     {
         "active",
@@ -100,6 +104,39 @@ class MissionHistoryEntry:
 
 
 @dataclass(frozen=True)
+class MissionSuggestion:
+    """Structured next-step suggestion proposed by the evaluator and persisted by the worker."""
+
+    suggestion_id: str
+    kind: str
+    label: str
+    phone: str | None = None
+    url_or_handle: str | None = None
+    follow_up_at: str | None = None
+    note: str = ""
+    status: str = "pending"
+    created_mission_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "suggestion_id": self.suggestion_id,
+            "kind": self.kind,
+            "label": self.label,
+            "phone": self.phone,
+            "url_or_handle": self.url_or_handle,
+            "follow_up_at": self.follow_up_at,
+            "note": self.note,
+            "status": self.status,
+            "created_mission_id": self.created_mission_id,
+        }
+
+
+def hash_opening_message(text: str) -> str:
+    """Return a deterministic SHA-256 hex digest binding approval to an exact opening text."""
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
 class Mission:
     """Conversation mission state owned deterministically by the worker."""
 
@@ -142,6 +179,15 @@ class Mission:
     activation_dispatch_claimed: bool = False
     # True once a scheduled mission has been activated (or closed before start).
     schedule_activated: bool = False
+    # Optional logical group name for consolidated outcome comparison.
+    group: str | None = None
+    # Persisted close intent for reply_and_close held in pending_approval or deferred by quiet hours.
+    pending_close_reason: str | None = None
+    pending_close_summary: str | None = None
+    # Structured next-step suggestions (referral or follow_up_at), awaiting owner decision.
+    suggestions: tuple[MissionSuggestion, ...] = ()
+    # SHA-256 hash of scheduled_initial_message when pre-approved by the owner.
+    scheduled_initial_message_approved_hash: str | None = None
 
 
 def utc_now_iso(now: datetime | None = None) -> str:
@@ -246,6 +292,11 @@ def mission_to_dict(mission: Mission) -> dict[str, Any]:
         "scheduled_initial_message": mission.scheduled_initial_message,
         "activation_dispatch_claimed": mission.activation_dispatch_claimed,
         "schedule_activated": mission.schedule_activated,
+        "group": mission.group,
+        "pending_close_reason": mission.pending_close_reason,
+        "pending_close_summary": mission.pending_close_summary,
+        "suggestions": [item.to_dict() for item in mission.suggestions],
+        "scheduled_initial_message_approved_hash": mission.scheduled_initial_message_approved_hash,
     }
 
 
@@ -294,6 +345,49 @@ def _parse_history_entry(raw: Any) -> MissionHistoryEntry:
         text=text,
         ts=ts.strip(),
         message_id=message_id,
+    )
+
+
+def _parse_suggestion(raw: Any) -> MissionSuggestion:
+    if not isinstance(raw, Mapping):
+        raise MissionStoreError("invalid_suggestions")
+    suggestion_id = raw.get("suggestion_id")
+    kind = raw.get("kind")
+    label = raw.get("label")
+    if not isinstance(suggestion_id, str) or not suggestion_id.strip():
+        raise MissionStoreError("invalid_suggestions")
+    if kind not in SUGGESTION_KINDS:
+        raise MissionStoreError("invalid_suggestions")
+    if not isinstance(label, str) or not label.strip():
+        raise MissionStoreError("invalid_suggestions")
+    phone = _optional_str(raw, "phone")
+    url_or_handle = _optional_str(raw, "url_or_handle")
+    follow_up_at = _optional_str(raw, "follow_up_at")
+    note_raw = raw.get("note", "")
+    if not isinstance(note_raw, str):
+        raise MissionStoreError("invalid_suggestions")
+    status = raw.get("status", "pending")
+    if status not in SUGGESTION_STATUSES:
+        raise MissionStoreError("invalid_suggestions")
+    created_mission_id = _optional_str(raw, "created_mission_id")
+    return MissionSuggestion(
+        suggestion_id=suggestion_id.strip(),
+        kind=kind,
+        label=label.strip(),
+        phone=phone.strip() if isinstance(phone, str) and phone.strip() else None,
+        url_or_handle=(
+            url_or_handle.strip()
+            if isinstance(url_or_handle, str) and url_or_handle.strip()
+            else None
+        ),
+        follow_up_at=(
+            follow_up_at.strip()
+            if isinstance(follow_up_at, str) and follow_up_at.strip()
+            else None
+        ),
+        note=note_raw.strip(),
+        status=status,
+        created_mission_id=created_mission_id,
     )
 
 
@@ -415,6 +509,17 @@ def parse_mission(raw: Any) -> Mission:
     activated_raw = raw.get("schedule_activated", False)
     if not isinstance(activated_raw, bool):
         raise MissionStoreError("invalid_schedule_activated")
+    group_raw = _optional_str(raw, "group")
+    group = group_raw.strip() if isinstance(group_raw, str) and group_raw.strip() else None
+    pending_close_reason = _optional_str(raw, "pending_close_reason")
+    pending_close_summary = _optional_str(raw, "pending_close_summary")
+    suggestions_raw = raw.get("suggestions", [])
+    if not isinstance(suggestions_raw, list):
+        raise MissionStoreError("invalid_suggestions")
+    suggestions = tuple(
+        _parse_suggestion(item) for item in suggestions_raw[:MAX_SUGGESTIONS_PER_MISSION]
+    )
+    approved_hash = _optional_str(raw, "scheduled_initial_message_approved_hash")
 
     return Mission(
         mission_id=mission_id,
@@ -452,6 +557,11 @@ def parse_mission(raw: Any) -> Mission:
         scheduled_initial_message=scheduled_initial_message,
         activation_dispatch_claimed=claimed_raw,
         schedule_activated=activated_raw,
+        group=group,
+        pending_close_reason=pending_close_reason,
+        pending_close_summary=pending_close_summary,
+        suggestions=suggestions,
+        scheduled_initial_message_approved_hash=approved_hash,
     )
 
 
@@ -563,6 +673,8 @@ class MissionStore:
         start_at: str | None = None,
         scheduled_initial_message: str | None = None,
         status: str = "active",
+        group: str | None = None,
+        scheduled_initial_message_approved_hash: str | None = None,
     ) -> Mission:
         """Create and persist a new mission atomically."""
         if status not in ("active", "scheduled"):
@@ -618,6 +730,11 @@ class MissionStore:
                     "scheduled_initial_message": scheduled_initial_message,
                     "activation_dispatch_claimed": False,
                     "schedule_activated": False,
+                    "group": group.strip() if isinstance(group, str) and group.strip() else None,
+                    "pending_close_reason": None,
+                    "pending_close_summary": None,
+                    "suggestions": [],
+                    "scheduled_initial_message_approved_hash": scheduled_initial_message_approved_hash,
                 }
             )
             return [*missions, new_mission], new_mission
