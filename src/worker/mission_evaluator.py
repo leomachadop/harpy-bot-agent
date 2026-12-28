@@ -6,7 +6,7 @@ Isolation contract:
   never loads or writes to any user chat transcript.
 - No workspace request-context block is injected.
 - The prompt contains ONLY the mission objective, done_criteria,
-  allowed_facts, bounded mission history, and the latest debounced
+  allowed_facts, current date, bounded mission history, and the latest debounced
   contact messages, with an explicit instruction not to invoke tools or rely
   on any external memory.
 - Output is parsed strictly against a minimal JSON schema. Any parse error,
@@ -20,11 +20,18 @@ import json
 import logging
 import re
 import secrets
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
+from worker.config import DEFAULT_MISSIONS_DISPLAY_TIMEZONE
 from worker.hermes import HermesError, HermesRunCancelled
+from worker.mission_suggestions import (
+    MAX_SUGGESTION_OPENING_CHARS,
+    local_datetime,
+    suggestion_timezone,
+)
 from worker.missions import (
     MAX_SUGGESTIONS_PER_MISSION,
     Mission,
@@ -94,8 +101,13 @@ def _fail_closed(reason: str) -> EvaluationDecision:
 def build_mission_prompt(
     mission: Mission,
     new_messages: Sequence[str],
+    *,
+    now: datetime | None = None,
+    display_timezone: str = DEFAULT_MISSIONS_DISPLAY_TIMEZONE,
 ) -> str:
     """Build a strictly isolated prompt containing only allowed mission data."""
+    tz_name = suggestion_timezone(mission, display_timezone)
+    current = local_datetime(now or datetime.now(timezone.utc), tz_name)
     lines: list[str] = [
         "You are an isolated, stateless conversation mission evaluator.",
         "STRICT RULES:",
@@ -110,6 +122,8 @@ def build_mission_prompt(
         "  * 'high': any commitment or sensitive action (confirming/booking an appointment, accepting a price, agreeing to pay, payment/PIX/transfer/boleto, sharing personal data, making a promise). When in doubt, use 'high'.",
         "- Use 'reply_and_close' (or 'close' with 'reply_text') when the objective is finished and a brief polite closing reply should also be sent.",
         "- Optional 'suggestions' (max 5 items) on 'close' or 'reply_and_close' when the contact suggests another professional/place ('referral') or asks to reconnect on a future date ('follow_up_at').",
+        f"- For each suggestion, include a short 'opening_message' (max {MAX_SUGGESTION_OPENING_CHARS} characters) to start the new conversation: an information-gathering message or a polite follow-up, without commitments, payments, or personal data outside ALLOWED_FACTS.",
+        "- Resolve relative or yearless follow-up dates (such as '13/01') against CURRENT_DATE below to the next future occurrence, and write the full date. Only suggest future dates.",
         "- Respond with a single JSON object ONLY (no prose before or after).",
         "",
         "REQUIRED JSON SCHEMA:",
@@ -119,9 +133,10 @@ def build_mission_prompt(
         '- {"action": "ask_owner", "question": "<short question for the mission owner>"}',
         '- {"action": "close", "close_reason": "goal_met"|"declined"|"irrelevant", "summary": "<short outcome summary>", "suggestions": [...]}',
         "SUGGESTION ITEM SCHEMAS (optional):",
-        '- {"kind": "referral", "label": "<contact/place name>", "phone": "<digits if given>", "url_or_handle": "<website/handle if given>", "note": "<short context>"}',
-        '- {"kind": "follow_up_at", "date": "<YYYY-MM-DD or ISO-8601 with offset>", "label": "<short label>", "note": "<short context>"}',
+        '- {"kind": "referral", "label": "<contact/place name>", "phone": "<digits if given>", "url_or_handle": "<website/handle if given>", "note": "<short context>", "opening_message": "<short opening message>"}',
+        '- {"kind": "follow_up_at", "date": "<YYYY-MM-DD or ISO-8601 with offset>", "label": "<short label>", "note": "<short context>", "opening_message": "<short opening message>"}',
         "",
+        f"CURRENT_DATE: {current.strftime('%Y-%m-%d')} ({_WEEKDAYS[current.weekday()]}, {current.strftime('%H:%M')}, timezone {tz_name})",
         f"TARGET_LABEL: {mission.target_label}",
         f"OBJECTIVE: {mission.objective}",
         f"DONE_CRITERIA: {mission.done_criteria}",
@@ -159,6 +174,21 @@ def _parse_risk_level(raw: Any) -> str:
     if isinstance(raw, str) and raw.strip().lower() in VALID_RISK_LEVELS:
         return raw.strip().lower()
     return "high"
+
+
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def _parse_opening_message(item: dict[str, Any]) -> str | None:
+    """Keep an optional opening message only when it is valid and within bounds."""
+    raw = item.get("opening_message")
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > MAX_SUGGESTION_OPENING_CHARS:
+        # Never truncate: the owner must see and send a complete message.
+        return None
+    return cleaned
 
 
 def _parse_suggestions(raw: Any) -> tuple[MissionSuggestion, ...]:
@@ -205,6 +235,7 @@ def _parse_suggestions(raw: Any) -> tuple[MissionSuggestion, ...]:
                     phone=phone,
                     url_or_handle=url_or_handle,
                     note=note,
+                    opening_message=_parse_opening_message(item),
                 )
             )
         elif kind == "follow_up_at":
@@ -231,6 +262,7 @@ def _parse_suggestions(raw: Any) -> tuple[MissionSuggestion, ...]:
                     label=label,
                     follow_up_at=follow_up_at,
                     note=note,
+                    opening_message=_parse_opening_message(item),
                 )
             )
     return tuple(parsed)
@@ -340,16 +372,30 @@ def parse_evaluation_response(raw: str) -> EvaluationDecision:
 class MissionEvaluator:
     """Runs isolated mission evaluation turns through Hermes."""
 
-    def __init__(self, router: Any) -> None:
+    def __init__(
+        self,
+        router: Any,
+        *,
+        display_timezone: str = DEFAULT_MISSIONS_DISPLAY_TIMEZONE,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
         self._router = router
+        self._display_timezone = display_timezone
+        self._now_fn = now_fn
 
     def evaluate(
         self,
         mission: Mission,
         new_messages: Sequence[str],
+        *,
+        now: datetime | None = None,
     ) -> EvaluationDecision:
         """Evaluate mission in an ephemeral isolated Hermes session."""
-        prompt = build_mission_prompt(mission, new_messages)
+        if now is None and self._now_fn is not None:
+            now = self._now_fn()
+        prompt = build_mission_prompt(
+            mission, new_messages, now=now, display_timezone=self._display_timezone
+        )
         ephemeral_id = f"mission-eval-{mission.mission_id}-{secrets.token_hex(6)}"
         try:
             client = self._router.client_for(mission.profile)

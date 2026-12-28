@@ -12,7 +12,6 @@ from __future__ import annotations
 import html
 import json
 import logging
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -25,7 +24,7 @@ from worker.config import (
     DEFAULT_MISSIONS_NOTIFICATION_LANGUAGE,
 )
 from worker.mission_delivery import MissionDeliveryError
-from worker.mission_dlp import inspect_reply
+from worker.mission_dlp import inspect_commitment_guard, inspect_reply
 from worker.mission_engine import MissionEngine, MissionNotification
 from worker.mission_evaluator import MAX_REPLY_TEXT_CHARS
 from worker.missions import (
@@ -42,6 +41,12 @@ from worker.missions import (
     parse_iso_with_offset,
     utc_now_iso,
 )
+from worker.mission_suggestions import (
+    normalize_referral_chat_id,
+    parse_follow_up_date,
+    suggestion_timezone,
+)
+from worker.telegram import TELEGRAM_MAX_MESSAGE_LENGTH, utf16_length
 from worker.topics import TopicRegistry
 
 logger = logging.getLogger("worker.mission_tools")
@@ -106,7 +111,6 @@ _GUARD_REASON_PT_BR: dict[str, str] = {
     "personal_data_mention": "menção a dado pessoal",
 }
 
-_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 @dataclass(frozen=True)
@@ -237,12 +241,22 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
             "description": (
                 "Pause, resume (active), or close/cancel an existing conversation mission. "
                 "For a scheduled mission: pass start_at to reschedule it, status active to "
-                "start it now, or status closed to cancel it."
+                "start it now, or status closed to cancel it. Pass initial_message alone to "
+                "add the opening message to an active or scheduled mission that has not sent "
+                "or stored any opening message yet."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "mission_id": {"type": "string"},
+                    "initial_message": {
+                        "type": "string",
+                        "maxLength": MAX_INITIAL_MESSAGE_CHARS,
+                        "description": (
+                            "Opening message approved by the owner, only for a mission that "
+                            "has none yet. Pass without status or start_at."
+                        ),
+                    },
                     "status": {"type": "string", "enum": ["active", "paused", "closed"]},
                     "summary": {"type": "string", "description": "Optional summary when closing."},
                     "start_at": {
@@ -308,7 +322,9 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
             "description": (
                 "Accept or reject a persisted next-step suggestion (referral or follow_up_at) "
                 "from a mission. Accepting creates the new mission deterministically on the worker "
-                "without sending anything unless initial_message is explicitly provided."
+                "and uses the suggestion's opening_message (sent for referrals, stored for scheduled "
+                "follow-ups) unless an explicit initial_message overrides it. DLP and commitment "
+                "checks may hold the opening message for approval."
             ),
             "inputSchema": {
                 "type": "object",
@@ -316,10 +332,10 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
                     "mission_id": {"type": "string", "description": "Source mission ID that holds the suggestion."},
                     "suggestion_id": {"type": "string", "description": "Persisted suggestion ID to accept or reject."},
                     "decision": {"type": "string", "enum": ["accept", "reject"]},
-                    "target_chat_id": {"type": "string", "description": "Optional explicit chat/phone ID when accepting a referral."},
+                    "target_chat_id": {"type": "string", "description": "Optional explicit chat/phone ID when accepting a referral. Phone numbers are normalized to the source mission's chat ID format."},
                     "start_at": {"type": "string", "description": "Optional ISO-8601 start_at override when accepting a follow_up_at."},
                     "deadline_at": {"type": "string", "description": "Optional ISO-8601 deadline override."},
-                    "initial_message": {"type": "string", "maxLength": MAX_INITIAL_MESSAGE_CHARS, "description": "Optional opening message."},
+                    "initial_message": {"type": "string", "maxLength": MAX_INITIAL_MESSAGE_CHARS, "description": "Opening message override. Pass one when accepting a suggestion that has no opening_message."},
                     "mode": {"type": "string", "enum": ["approve", "hybrid", "auto"]},
                 },
                 "required": ["mission_id", "suggestion_id", "decision"],
@@ -430,6 +446,9 @@ def _esc(text: str) -> str:
 
 def _render_suggestions_blocks(
     suggestions: tuple[MissionSuggestion, ...],
+    *,
+    source_chat_id: str | None = None,
+    openings_sent_separately: bool = False,
 ) -> tuple[list[str], list[str]]:
     pending = [s for s in suggestions if s.status == "pending"]
     if not pending:
@@ -438,14 +457,21 @@ def _render_suggestions_blocks(
     plain_lines = ["Próximos passos sugeridos:"]
     for item in pending:
         if item.kind == "referral":
-            if item.phone:
+            note_part = f" — {item.note}" if item.note else ""
+            usable = bool(item.phone) and (
+                source_chat_id is None
+                or normalize_referral_chat_id(item.phone or "", source_chat_id) is not None
+            )
+            if item.phone and usable:
                 contact_info = f"tel. {item.phone}"
-                note_part = f" — {item.note}" if item.note else ""
                 html_lines.append(f"• Indicação: <b>{_esc(item.label)}</b> ({_esc(contact_info)}){_esc(note_part)}")
                 plain_lines.append(f"• Indicação: {item.label} ({contact_info}){note_part}")
             else:
-                ref = item.url_or_handle or "sem telefone"
-                note_part = f" — {item.note}" if item.note else ""
+                ref = (
+                    f"tel. {item.phone}"
+                    if item.phone
+                    else item.url_or_handle or "sem telefone"
+                )
                 html_lines.append(
                     f"• Indicação: <b>{_esc(item.label)}</b> ({_esc(ref)} — precisa de número para abrir missão){_esc(note_part)}"
                 )
@@ -457,6 +483,21 @@ def _render_suggestions_blocks(
             note_part = f" — {item.note}" if item.note else ""
             html_lines.append(f"• Retomar contato em <b>{_esc(when)}</b>{_esc(note_part)}")
             plain_lines.append(f"• Retomar contato em {when}{note_part}")
+        if item.opening_message:
+            heading = (
+                "Mensagem inicial sugerida:"
+                if item.kind == "referral"
+                else "Mensagem inicial para a data agendada:"
+            )
+            if openings_sent_separately:
+                html_lines.append("Mensagem inicial: veja a mensagem anterior.")
+                plain_lines.append("Mensagem inicial: veja a mensagem anterior.")
+            else:
+                html_lines.append(f"{heading}\n<blockquote>{_esc(item.opening_message)}</blockquote>")
+                plain_lines.append(f"{heading}\n{item.opening_message}")
+        else:
+            html_lines.append("Sem mensagem inicial sugerida.")
+            plain_lines.append("Sem mensagem inicial sugerida.")
     return html_lines, plain_lines
 
 
@@ -465,6 +506,7 @@ def render_mission_notification(
     *,
     language: str = DEFAULT_MISSIONS_NOTIFICATION_LANGUAGE,
     display_timezone: str = DEFAULT_MISSIONS_DISPLAY_TIMEZONE,
+    openings_sent_separately: bool = False,
 ) -> RenderedNotification:
     """Render a clean pt-BR (default) HTML notification and its plain-text fallback.
 
@@ -565,7 +607,11 @@ def render_mission_notification(
         sent_msg = _latest_outbound_text(m)
         reason = _human_close_reason(m.close_reason, language=language)
         summary = _excerpt(m.close_summary or "Missão finalizada.")
-        sug_html, sug_plain = _render_suggestions_blocks(m.suggestions)
+        sug_html, sug_plain = _render_suggestions_blocks(
+            m.suggestions,
+            source_chat_id=m.target_chat_id,
+            openings_sent_separately=openings_sent_separately,
+        )
         return _pack(
             [
                 f"{contact_html} — resposta final enviada e missão encerrada ({_esc(reason)})",
@@ -778,7 +824,19 @@ def render_mission_notification(
             )
             all_suggestions.extend(s for s in member.suggestions if s.status == "pending")
         if all_suggestions:
-            sug_html, sug_plain = _render_suggestions_blocks(tuple(all_suggestions))
+            sug_html, sug_plain = [], []
+            for member in members:
+                member_html, member_plain = _render_suggestions_blocks(
+                    member.suggestions,
+                    source_chat_id=member.target_chat_id,
+                    openings_sent_separately=openings_sent_separately,
+                )
+                if member_html:
+                    if sug_html:
+                        member_html = member_html[1:]
+                        member_plain = member_plain[1:]
+                    sug_html.extend(member_html)
+                    sug_plain.extend(member_plain)
             html_blocks.append("\n".join(sug_html))
             plain_blocks.append("\n".join(sug_plain))
         return _pack(html_blocks, plain_blocks)
@@ -786,7 +844,11 @@ def render_mission_notification(
     if event == "closed":
         reason = _human_close_reason(m.close_reason, language=language)
         summary = _excerpt(m.close_summary or "Missão finalizada.")
-        sug_html, sug_plain = _render_suggestions_blocks(m.suggestions)
+        sug_html, sug_plain = _render_suggestions_blocks(
+            m.suggestions,
+            source_chat_id=m.target_chat_id,
+            openings_sent_separately=openings_sent_separately,
+        )
         return _pack(
             [
                 f"{contact_html} — missão encerrada ({_esc(reason)})",
@@ -856,6 +918,57 @@ class MissionTelegramNotifier:
             language=self._language,
             display_timezone=self._display_timezone,
         )
+        # The owner accepts suggestions based on the opening text shown, so make
+        # sure every opening message is delivered in full before the buttons.
+        if (
+            notification.event in ("closed", "hybrid_auto_sent_and_closed", "group_completed")
+            and utf16_length(rendered.html_text) > TELEGRAM_MAX_MESSAGE_LENGTH
+        ):
+            sources = (
+                (notification.group_members or (mission,))
+                if notification.event == "group_completed"
+                else (mission,)
+            )
+            previews = [
+                (src, sug)
+                for src in sources
+                for sug in src.suggestions
+                if sug.status == "pending" and sug.opening_message
+            ]
+            if previews:
+                for src, sug in previews:
+                    opening = sug.opening_message or ""
+                    heading = f"Mensagem inicial sugerida para {sug.label}:"
+                    preview_id: int | None = None
+                    if hasattr(self._telegram, "send_formatted_message"):
+                        preview_id = self._telegram.send_formatted_message(
+                            mission.origin_chat_id,
+                            f"<b>{_esc(heading)}</b>\n<blockquote>{_esc(opening)}</blockquote>",
+                            plain_fallback=f"{heading}\n{opening}",
+                            message_thread_id=mission.origin_thread_id,
+                        )
+                    else:
+                        preview_res = self._telegram.send_message(
+                            mission.origin_chat_id,
+                            f"{heading}\n{opening}",
+                            message_thread_id=mission.origin_thread_id,
+                        )
+                        if isinstance(preview_res, int) and preview_res > 0:
+                            preview_id = preview_res
+                    if self._telegram_state is not None and preview_id is not None:
+                        self._telegram_state.record_message(
+                            src.profile,
+                            chat_id=mission.origin_chat_id,
+                            message_id=preview_id,
+                            mission_id=src.mission_id,
+                            event=notification.event,
+                        )
+                rendered = render_mission_notification(
+                    notification,
+                    language=self._language,
+                    display_timezone=self._display_timezone,
+                    openings_sent_separately=True,
+                )
         reply_markup, tokens = self._build_reply_markup(notification)
 
         sent_message_id: int | None = None
@@ -985,7 +1098,10 @@ class MissionTelegramNotifier:
                 for sug in src.suggestions:
                     if sug.status != "pending":
                         continue
-                    if sug.kind == "referral" and not sug.phone:
+                    if sug.kind == "referral" and (
+                        not sug.phone
+                        or normalize_referral_chat_id(sug.phone, src.target_chat_id) is None
+                    ):
                         continue
                     acc_tok = self._telegram_state.register_callback(
                         src.profile,
@@ -1319,8 +1435,77 @@ class MissionTools:
         ]
         return json.dumps({"missions": summary}, ensure_ascii=False)
 
+    def _add_missing_initial_message(
+        self, arguments: Mapping[str, Any], *, profile: str, mission_id: str
+    ) -> str:
+        if any(arguments.get(key) is not None for key in ("status", "start_at", "summary")):
+            raise ChannelToolError(
+                "invalid_arguments", "Pass initial_message without other update arguments."
+            )
+        text = _req_str(arguments, "initial_message")
+        if len(text) > MAX_INITIAL_MESSAGE_CHARS:
+            raise ChannelToolError(
+                "initial_message_too_long",
+                f"initial_message must be at most {MAX_INITIAL_MESSAGE_CHARS} characters.",
+            )
+        mission = self._store.get_mission(profile, mission_id)
+        if mission is None:
+            raise ChannelToolError("mission_not_found", "Mission not found.")
+        limit = self._engine.check_deterministic_limits(mission)
+        if limit is not None:
+            raise ChannelToolError("invalid_state", "Mission reached its deadline or message limit.")
+
+        def _claim(m: Mission) -> Mission:
+            if (
+                m.status not in ("active", "scheduled")
+                or m.outbound_count != 0
+                or m.pending_reply
+                or m.scheduled_initial_message
+                or m.activation_dispatch_claimed
+            ):
+                raise MissionStoreError("invalid_state")
+            if m.status == "scheduled":
+                return replace(
+                    m,
+                    scheduled_initial_message=text,
+                    scheduled_initial_message_approved_hash=None,
+                )
+            # Reserve the opening before sending so concurrent calls cannot send twice.
+            return replace(m, status="pending_approval", pending_reply=text)
+
+        claimed = self._store.update_mission(profile, mission_id, _claim)
+        if claimed.status == "scheduled":
+            violations = inspect_reply(text, claimed.allowed_facts).violations
+            result: dict[str, Any] = {
+                "mission_id": mission_id,
+                "status": claimed.status,
+                "initial_message": "scheduled_dlp_warning" if violations else "scheduled",
+                "sent": False,
+                "scheduled_initial_message": text,
+            }
+            if violations:
+                result["dlp_violations"] = list(violations)
+            return json.dumps(result, ensure_ascii=False)
+
+        updated, outcome, violations = self._engine.dispatch_initial_message(claimed, text)
+        result = {
+            "mission_id": mission_id,
+            "status": updated.status,
+            "initial_message": outcome,
+            "sent": outcome == "sent",
+        }
+        if outcome != "sent":
+            result["pending_reply"] = updated.pending_reply
+        if violations:
+            result["dlp_violations"] = list(violations)
+        return json.dumps(result, ensure_ascii=False)
+
     def _update_mission_status(self, arguments: Mapping[str, Any], *, profile: str) -> str:
         mission_id = _req_str(arguments, "mission_id")
+        if arguments.get("initial_message") is not None:
+            return self._add_missing_initial_message(
+                arguments, profile=profile, mission_id=mission_id
+            )
         status_raw = arguments.get("status")
         start_raw = arguments.get("start_at")
         if status_raw is None and start_raw is None:
@@ -1630,17 +1815,23 @@ class MissionTools:
             raise ChannelToolError("suggestion_already_resolved", "Suggestion was already resolved.")
 
         if decision == "reject":
-            self._store.update_mission(
-                profile,
-                mission_id,
-                lambda m: replace(
+            def _reject(m: Mission) -> Mission:
+                current = next(
+                    (s for s in m.suggestions if s.suggestion_id == suggestion_id), None
+                )
+                if current is None:
+                    raise MissionStoreError("suggestion_not_found")
+                if current.status != "pending":
+                    raise MissionStoreError("suggestion_already_resolved")
+                return replace(
                     m,
                     suggestions=tuple(
                         replace(s, status="rejected") if s.suggestion_id == suggestion_id else s
                         for s in m.suggestions
                     ),
-                ),
-            )
+                )
+
+            self._store.update_mission(profile, mission_id, _reject)
             self._engine.audit(
                 profile,
                 mission_id=mission_id,
@@ -1672,12 +1863,55 @@ class MissionTools:
                     f"initial_message must be at most {MAX_INITIAL_MESSAGE_CHARS} characters.",
                 )
 
+        if not initial_message and suggestion.opening_message:
+            initial_message = suggestion.opening_message
+
+        opening_outcome = "missing"
+        opening_violations: tuple[str, ...] = ()
+        guard_reasons: tuple[str, ...] = ()
+
         if suggestion.kind == "referral":
             override_chat = arguments.get("target_chat_id")
+            if override_chat is not None and not isinstance(override_chat, str):
+                raise ChannelToolError(
+                    "missing_contact_number", "target_chat_id must be a phone number or chat ID."
+                )
             if isinstance(override_chat, str) and override_chat.strip():
-                new_chat_id = override_chat.strip()
+                explicit = override_chat.strip()
+                if "@" in explicit:
+                    # The owner supplied a complete chat ID; keep it as given.
+                    local_part, _, suffix = explicit.partition("@")
+                    if not local_part or not suffix or "@" in suffix or any(
+                        ch.isspace() for ch in explicit
+                    ):
+                        raise ChannelToolError(
+                            "missing_contact_number",
+                            "The provided target_chat_id is invalid; provide a usable number.",
+                        )
+                    normalized_explicit = normalize_referral_chat_id(
+                        explicit, source.target_chat_id
+                    )
+                    new_chat_id = normalized_explicit or explicit
+                else:
+                    normalized_override = normalize_referral_chat_id(
+                        explicit, source.target_chat_id
+                    )
+                    if normalized_override is None:
+                        raise ChannelToolError(
+                            "missing_contact_number",
+                            "The provided number cannot be normalized; provide a complete "
+                            "target_chat_id in the same format as the source mission.",
+                        )
+                    new_chat_id = normalized_override
             elif suggestion.phone:
-                new_chat_id = suggestion.phone.strip()
+                normalized = normalize_referral_chat_id(suggestion.phone, source.target_chat_id)
+                if normalized is None:
+                    raise ChannelToolError(
+                        "missing_contact_number",
+                        "This referral's phone number is unusable or ambiguous; provide "
+                        "target_chat_id to create a messaging mission.",
+                    )
+                new_chat_id = normalized
             else:
                 raise ChannelToolError(
                     "missing_contact_number",
@@ -1707,17 +1941,20 @@ class MissionTools:
                 max_followups=source.max_followups,
                 followup_template=source.followup_template,
                 group=source.group,
+                from_suggestion=(mission_id, suggestion),
             )
             if initial_message:
-                new_mission, _, _ = self._engine.dispatch_initial_message(
-                    new_mission, initial_message
+                new_mission, opening_outcome, opening_violations = (
+                    self._engine.dispatch_initial_message(
+                        new_mission, initial_message, check_commitments=True
+                    )
                 )
+                if opening_outcome == "commitment_held":
+                    guard_reasons = inspect_commitment_guard(initial_message).reasons
         else:
             # kind == "follow_up_at"
             raw_start = arguments.get("start_at") or suggestion.follow_up_at
-            tz_name = (
-                source.quiet_hours.timezone if source.quiet_hours else DEFAULT_MISSIONS_DISPLAY_TIMEZONE
-            )
+            tz_name = suggestion_timezone(source, self._engine.display_timezone)
             start_dt, start_iso = _parse_suggestion_follow_up_date(raw_start, now=now, tz_name=tz_name)
             deadline_at = _choose_deadline(
                 arguments.get("deadline_at"),
@@ -1746,21 +1983,16 @@ class MissionTools:
                 scheduled_initial_message=initial_message or None,
                 status="scheduled",
                 group=source.group,
+                from_suggestion=(mission_id, suggestion),
             )
+            if initial_message:
+                opening_violations = inspect_reply(
+                    initial_message, new_mission.allowed_facts
+                ).violations
+                opening_outcome = (
+                    "scheduled_dlp_warning" if opening_violations else "scheduled"
+                )
 
-        self._store.update_mission(
-            profile,
-            mission_id,
-            lambda m: replace(
-                m,
-                suggestions=tuple(
-                    replace(s, status="accepted", created_mission_id=new_mission.mission_id)
-                    if s.suggestion_id == suggestion_id
-                    else s
-                    for s in m.suggestions
-                ),
-            ),
-        )
         self._engine.audit(
             profile,
             mission_id=mission_id,
@@ -1772,38 +2004,62 @@ class MissionTools:
                 "created_mission_id": new_mission.mission_id,
             },
         )
-        return json.dumps(
-            {
-                "mission_id": mission_id,
-                "suggestion_id": suggestion_id,
-                "status": "accepted",
-                "created_mission_id": new_mission.mission_id,
-                "created_status": new_mission.status,
-                "start_at": new_mission.start_at,
-                "deadline_at": new_mission.deadline_at,
-            },
-            ensure_ascii=False,
-        )
+        result: dict[str, Any] = {
+            "mission_id": mission_id,
+            "suggestion_id": suggestion_id,
+            "status": "accepted",
+            "created_mission_id": new_mission.mission_id,
+            "created_status": new_mission.status,
+            "target_chat_id": new_mission.target_chat_id,
+            "start_at": new_mission.start_at,
+            "deadline_at": new_mission.deadline_at,
+            "initial_message": opening_outcome,
+            "sent": opening_outcome == "sent",
+        }
+        if opening_violations:
+            result["dlp_violations"] = list(opening_violations)
+        if guard_reasons:
+            result["guard_reasons"] = list(guard_reasons)
+        if opening_outcome == "missing":
+            result["note"] = (
+                "Mission created without an opening message; nothing was sent and no opening "
+                "message is stored. Tell the owner and ask them for an opening message."
+            )
+        elif opening_outcome == "sent":
+            result["note"] = "Mission created and the opening message was sent to the contact."
+        elif opening_outcome == "scheduled":
+            result["note"] = (
+                "Mission scheduled with the opening message stored. Nothing was sent now. "
+                + (
+                    "The worker will send it at start_at."
+                    if new_mission.mode == "auto"
+                    else "At start_at it will wait for the owner's approval."
+                )
+            )
+        elif opening_outcome == "scheduled_dlp_warning":
+            result["note"] = (
+                "Mission scheduled, but the opening message is flagged by the sensitive-data "
+                "filter. Nothing was sent; at start_at it will be held for the owner's approval."
+            )
+        else:
+            result["pending_reply"] = new_mission.pending_reply
+            result["note"] = (
+                "Mission created, but the opening message was NOT sent. It is held in "
+                "pending_approval; tell the owner so they can approve, edit, or reject it."
+            )
+        return json.dumps(result, ensure_ascii=False)
 
 
 def _parse_suggestion_follow_up_date(
     raw: Any, *, now: datetime, tz_name: str
 ) -> tuple[datetime, str]:
-    if not isinstance(raw, str) or not raw.strip():
-        raise ChannelToolError("invalid_start_at", "follow_up_at date is missing or invalid.")
-    cleaned = raw.strip()
-    if _DATE_ONLY_RE.match(cleaned):
-        try:
-            tz = ZoneInfo(tz_name)
-        except (ZoneInfoNotFoundError, ValueError):
-            tz = timezone.utc
-        year, month, day = (int(part) for part in cleaned.split("-"))
-        local_dt = datetime(year, month, day, 9, 0, 0, tzinfo=tz)
-        utc_dt = local_dt.astimezone(timezone.utc)
-        if utc_dt <= now:
-            raise ChannelToolError("start_at_in_past", "follow_up_at must be in the future.")
-        return utc_dt, utc_now_iso(utc_dt)
-    return _parse_start_at(cleaned, now=now, deadline_at=None)
+    try:
+        start = parse_follow_up_date(raw, now=now, tz_name=tz_name)
+    except ValueError as exc:
+        if str(exc) == "past":
+            raise ChannelToolError("start_at_in_past", "follow_up_at must be in the future.") from None
+        raise ChannelToolError("invalid_start_at", "follow_up_at date is missing or invalid.") from None
+    return start, utc_now_iso(start)
 
 
 def _choose_deadline(
@@ -1822,7 +2078,8 @@ def _choose_deadline(
             src_dt = parse_iso_utc(source_deadline)
         except ValueError:
             src_dt = None
-        if src_dt is not None and src_dt > reference:
+        ref = reference if reference.tzinfo is not None else reference.replace(tzinfo=timezone.utc)
+        if src_dt is not None and src_dt - ref >= timedelta(days=2):
             return utc_now_iso(src_dt)
     return utc_now_iso(reference + timedelta(days=fallback_days))
 

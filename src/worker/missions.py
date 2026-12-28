@@ -116,6 +116,7 @@ class MissionSuggestion:
     note: str = ""
     status: str = "pending"
     created_mission_id: str | None = None
+    opening_message: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -128,6 +129,7 @@ class MissionSuggestion:
             "note": self.note,
             "status": self.status,
             "created_mission_id": self.created_mission_id,
+            "opening_message": self.opening_message,
         }
 
 
@@ -370,7 +372,13 @@ def _parse_suggestion(raw: Any) -> MissionSuggestion:
     if status not in SUGGESTION_STATUSES:
         raise MissionStoreError("invalid_suggestions")
     created_mission_id = _optional_str(raw, "created_mission_id")
+    opening_message = _optional_str(raw, "opening_message")
     return MissionSuggestion(
+        opening_message=(
+            opening_message.strip()
+            if isinstance(opening_message, str) and opening_message.strip()
+            else None
+        ),
         suggestion_id=suggestion_id.strip(),
         kind=kind,
         label=label.strip(),
@@ -675,6 +683,7 @@ class MissionStore:
         status: str = "active",
         group: str | None = None,
         scheduled_initial_message_approved_hash: str | None = None,
+        from_suggestion: tuple[str, MissionSuggestion] | None = None,
     ) -> Mission:
         """Create and persist a new mission atomically."""
         if status not in ("active", "scheduled"):
@@ -684,6 +693,19 @@ class MissionStore:
         candidate_id = (mission_id or f"m-{secrets.token_hex(4)}").strip()
 
         def _create(missions: list[Mission]) -> tuple[list[Mission], Mission]:
+            if from_suggestion is not None:
+                source_id, expected = from_suggestion
+                source = next((m for m in missions if m.mission_id == source_id), None)
+                if source is None:
+                    raise MissionStoreError("mission_not_found")
+                current = next(
+                    (s for s in source.suggestions if s.suggestion_id == expected.suggestion_id),
+                    None,
+                )
+                if current is None:
+                    raise MissionStoreError("suggestion_not_found")
+                if current.status != "pending" or current != expected:
+                    raise MissionStoreError("suggestion_already_resolved")
             if any(m.mission_id == candidate_id for m in missions):
                 raise MissionStoreError("duplicate_mission_id")
             if any(
@@ -737,6 +759,27 @@ class MissionStore:
                     "scheduled_initial_message_approved_hash": scheduled_initial_message_approved_hash,
                 }
             )
+            if from_suggestion is not None:
+                source_id, expected = from_suggestion
+                updated_missions: list[Mission] = []
+                for m in missions:
+                    if m.mission_id == source_id:
+                        m = replace(
+                            m,
+                            suggestions=tuple(
+                                replace(
+                                    s,
+                                    status="accepted",
+                                    created_mission_id=new_mission.mission_id,
+                                )
+                                if s.suggestion_id == expected.suggestion_id
+                                else s
+                                for s in m.suggestions
+                            ),
+                            updated_at=now_iso,
+                        )
+                    updated_missions.append(m)
+                return [*updated_missions, new_mission], new_mission
             return [*missions, new_mission], new_mission
 
         return self._locked_modify(path, _create)

@@ -26,10 +26,11 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
-from worker.config import PROFILE_NAMES
+from worker.config import DEFAULT_MISSIONS_DISPLAY_TIMEZONE, PROFILE_NAMES
 from worker.mission_delivery import MissionDeliveryClient, MissionDeliveryError
 from worker.mission_dlp import inspect_commitment_guard, inspect_reply
 from worker.mission_evaluator import EvaluationDecision, MissionEvaluator
+from worker.mission_suggestions import sanitize_follow_up_suggestions, suggestion_timezone
 from worker.missions import (
     DEFAULT_MISSION_CHANNEL,
     MAX_HISTORY_ENTRIES,
@@ -164,6 +165,7 @@ class MissionEngine:
         now_fn: Callable[[], datetime] | None = None,
         telegram_state: Any | None = None,
         owner_takeover_on_from_me: bool = False,
+        display_timezone: str = DEFAULT_MISSIONS_DISPLAY_TIMEZONE,
     ) -> None:
         self._store = store
         self._evaluator = evaluator
@@ -176,6 +178,7 @@ class MissionEngine:
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self._telegram_state = telegram_state
         self._owner_takeover_on_from_me = bool(owner_takeover_on_from_me)
+        self.display_timezone = display_timezone
         self._notified_groups_mem: set[str] = set()
         self._group_lock = threading.Lock()
 
@@ -469,7 +472,7 @@ class MissionEngine:
         return updated
 
     def dispatch_initial_message(
-        self, mission: Mission, text: str
+        self, mission: Mission, text: str, *, check_commitments: bool = False
     ) -> tuple[Mission, str, tuple[str, ...]]:
         """Send an owner-requested opening message for a freshly created mission.
 
@@ -500,6 +503,27 @@ class MissionEngine:
                 )
             )
             return updated, "dlp_blocked", dlp.violations
+
+        if check_commitments:
+            guard = inspect_commitment_guard(text)
+            if guard.triggered:
+                updated = self._hold_initial_message(mission, text)
+                self.audit(
+                    updated.profile,
+                    mission_id=updated.mission_id,
+                    event="initial_message_commitment_held",
+                    decision="pending_approval",
+                    reason="commitment_guard",
+                    details={"guard_reasons": list(guard.reasons)},
+                )
+                self.emit_notification(
+                    MissionNotification(
+                        event="pending_approval",
+                        mission=updated,
+                        guard_reasons=guard.reasons,
+                    )
+                )
+                return updated, "commitment_held", ()
 
         failure_reason = ""
         status_code: int | None = None
@@ -640,7 +664,10 @@ class MissionEngine:
             self.close_for_limit(mission, closed_reason)
             return
 
-        decision = self._evaluator.evaluate(mission, new_messages)
+        if isinstance(self._evaluator, MissionEvaluator):
+            decision = self._evaluator.evaluate(mission, new_messages, now=self.now())
+        else:
+            decision = self._evaluator.evaluate(mission, new_messages)
         self._apply_decision(mission, decision)
 
     def _handle_owner_takeover(self, msg: InboundMissionMessage) -> dict[str, Any] | None:
@@ -733,6 +760,15 @@ class MissionEngine:
             return True
 
     def _apply_decision(self, mission: Mission, decision: EvaluationDecision) -> None:
+        if decision.suggestions:
+            decision = replace(
+                decision,
+                suggestions=sanitize_follow_up_suggestions(
+                    decision.suggestions,
+                    now=self.now(),
+                    tz_name=suggestion_timezone(mission, self.display_timezone),
+                ),
+            )
         if decision.action == "wait":
             logger.info("mission_eval_decision mission_id=%s action=wait", mission.mission_id)
             self.audit(

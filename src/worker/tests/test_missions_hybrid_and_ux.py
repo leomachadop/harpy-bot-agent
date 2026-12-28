@@ -637,7 +637,7 @@ def test_suggestions_parsed_rendered_and_resolved_without_auto_sending(
     assert acc_ref["status"] == "accepted"
     created_ref = env["store"].get_mission("admin", acc_ref["created_mission_id"])
     assert created_ref is not None
-    assert created_ref.target_chat_id == "+55 11 98888-7777"
+    assert created_ref.target_chat_id == "5511988887777@c.us"
     assert created_ref.status == "active"
     assert len(env["outbound"]) == outbound_before
 

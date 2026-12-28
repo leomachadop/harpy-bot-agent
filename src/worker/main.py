@@ -89,7 +89,9 @@ def build_worker(settings: Settings) -> Worker:
         mission_store = MissionStore(settings.workspaces_root)
         mission_audit = MissionAuditLog(settings.workspaces_root)
         mission_telegram_state = MissionTelegramStateStore(settings.workspaces_root)
-        mission_evaluator = MissionEvaluator(router)
+        mission_evaluator = MissionEvaluator(
+            router, display_timezone=settings.missions_display_timezone
+        )
         mission_delivery = MissionDeliveryClient(
             outbound_url=settings.missions_outbound_url,
             auth_header=settings.missions_outbound_auth_header,
@@ -113,6 +115,7 @@ def build_worker(settings: Settings) -> Worker:
             on_notify=mission_notifier,
             telegram_state=mission_telegram_state,
             owner_takeover_on_from_me=settings.missions_owner_takeover_on_from_me,
+            display_timezone=settings.missions_display_timezone,
         )
         mission_tools = MissionTools(mission_engine, tool_contexts=tool_contexts)
         mission_callbacks = MissionCallbackHandler(

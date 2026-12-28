@@ -232,6 +232,16 @@ the worker's mission MCP tools:
 - `resolve_mission_suggestion` to accept or reject persisted next-step
   suggestions (referrals or follow-up dates) once the owner approves them in
   natural language. Never create a suggested mission without owner approval.
+  Check the suggestion with `list_missions` first. If it has an
+  `opening_message`, the worker uses that text unless you pass an explicit
+  `initial_message` to override it. If the suggestion has no `opening_message`,
+  pass a short `initial_message` to `resolve_mission_suggestion` when accepting
+  it, using only the mission's allowed facts and no commitments. If the owner accepted a
+  suggestion through a button and the new mission has no opening message, ask
+  the owner for one and pass the owner's approved text as `initial_message` to
+  `update_mission_status` for that new mission. If the worker reports that a
+  referral needs a number, ask the owner for the phone number and pass it as
+  `target_chat_id`.
 
 Mandatory rules:
 

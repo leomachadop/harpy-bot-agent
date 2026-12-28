@@ -31,6 +31,39 @@ logger = logging.getLogger("worker.mission_callbacks")
 
 _CANCEL_WORDS: frozenset[str] = frozenset({"cancelar", "cancela", "cancel"})
 
+_ERROR_PT_BR: dict[str, str] = {
+    "missing_contact_number": (
+        "preciso de um número de telefone válido para esse contato. "
+        "Responda aqui informando o número com DDD."
+    ),
+    "active_mission_exists": "já existe uma missão aberta com esse contato.",
+    "suggestion_already_resolved": "esta sugestão já foi resolvida.",
+    "suggestion_not_found": "esta sugestão não está mais disponível.",
+    "mission_not_found": "missão não encontrada.",
+    "start_at_in_past": "a data sugerida já passou. Responda aqui informando uma nova data.",
+    "invalid_start_at": "a data sugerida é inválida. Responda aqui informando uma nova data.",
+    "invalid_deadline_at": "o prazo informado é inválido.",
+    "start_at_after_deadline": "o prazo precisa ser depois do início da missão.",
+    "delivery_failed": "não consegui entregar a mensagem. Tente novamente.",
+    "invalid_state": "a missão mudou e esta ação não está mais disponível.",
+    "no_pending_reply": "não há mensagem aguardando aprovação.",
+    "invalid_edited_text": "o novo texto da mensagem é inválido.",
+    "invalid_initial_message": "a mensagem inicial é inválida.",
+    "initial_message_too_long": "a mensagem inicial é longa demais.",
+    "invalid_mode": "o modo de funcionamento da missão é inválido.",
+    "invalid_decision": "não reconheci a decisão para esta sugestão.",
+    "invalid_status": "não foi possível alterar o estado da missão.",
+    "invalid_arguments": "os dados informados são inválidos.",
+    "store_unreadable": "não consegui ler os dados das missões agora.",
+    "duplicate_mission_id": "houve um conflito ao criar a missão. Tente novamente.",
+}
+_DEFAULT_ERROR_PT_BR = "ocorreu um erro inesperado. Tente novamente respondendo aqui."
+
+
+def _error_text(reason: str) -> str:
+    """Map an internal error reason to a readable pt-BR message."""
+    return _ERROR_PT_BR.get(reason, _DEFAULT_ERROR_PT_BR)
+
 
 class MissionCallbackHandler:
     """Executes authorized, idempotent inline-button actions for missions."""
@@ -155,7 +188,7 @@ class MissionCallbackHandler:
                         APPROVE_MISSION_REPLY, {"mission_id": mission_id}, profile=profile
                     )
                 except ChannelToolError as exc:
-                    self._answer(cb.callback_query_id, f"Falha ao enviar: {exc.reason}.", show_alert=True)
+                    self._answer(cb.callback_query_id, f"Falha ao enviar: {_error_text(exc.reason)}", show_alert=True)
                     return "send_failed"
                 self._answer(cb.callback_query_id, "Mensagem enviada.")
                 self._reply_topic(
@@ -170,8 +203,12 @@ class MissionCallbackHandler:
                     self._tools.call(
                         REJECT_MISSION_REPLY, {"mission_id": mission_id}, profile=profile
                     )
-                except ChannelToolError:
-                    self._answer(cb.callback_query_id, "Não foi possível cancelar.", show_alert=True)
+                except ChannelToolError as exc:
+                    self._answer(
+                        cb.callback_query_id,
+                        f"Não foi possível cancelar: {_error_text(exc.reason)}",
+                        show_alert=True,
+                    )
                     return "cancel_failed"
                 self._answer(cb.callback_query_id, "Rascunho cancelado.")
                 self._reply_topic(
@@ -241,11 +278,19 @@ class MissionCallbackHandler:
                 )
                 return "preapproved"
 
-            self._tools.call(
-                UPDATE_MISSION_STATUS,
-                {"mission_id": mission_id, "status": "closed"},
-                profile=profile,
-            )
+            try:
+                self._tools.call(
+                    UPDATE_MISSION_STATUS,
+                    {"mission_id": mission_id, "status": "closed"},
+                    profile=profile,
+                )
+            except ChannelToolError as exc:
+                self._answer(
+                    cb.callback_query_id,
+                    f"Não foi possível cancelar: {_error_text(exc.reason)}",
+                    show_alert=True,
+                )
+                return "cancel_failed"
             self._answer(cb.callback_query_id, "Missão agendada cancelada.")
             return "scheduled_cancelled"
 
@@ -263,19 +308,60 @@ class MissionCallbackHandler:
                     profile=profile,
                 )
             except ChannelToolError as exc:
-                self._answer(cb.callback_query_id, f"Não foi possível concluir: {exc.reason}.", show_alert=True)
+                self._answer(
+                    cb.callback_query_id,
+                    f"Não foi possível concluir: {_error_text(exc.reason)}",
+                    show_alert=True,
+                )
                 return "suggestion_failed"
             if decision == "reject":
                 self._answer(cb.callback_query_id, "Sugestão ignorada.")
                 return "suggestion_rejected"
             parsed = json.loads(raw_res)
             self._answer(cb.callback_query_id, "Nova missão criada.")
-            status_txt = "agendada" if parsed.get("created_status") == "scheduled" else "criada"
-            self._reply_topic(
-                incoming,
-                f"Próximo passo aceito: nova missão {status_txt} com sucesso.",
-                f"Próximo passo aceito: nova missão {status_txt} com sucesso.",
+            scheduled = parsed.get("created_status") == "scheduled"
+            status_txt = "agendada" if scheduled else "criada"
+            created_id = parsed.get("created_mission_id")
+            created = (
+                self._store.get_mission(profile, str(created_id)) if created_id else None
             )
+            label = created.target_label if created is not None else ""
+            opening = parsed.get("initial_message")
+            if opening == "sent":
+                detail = "A mensagem inicial foi enviada."
+            elif opening == "scheduled":
+                detail = (
+                    "A mensagem inicial será enviada na data agendada."
+                    if created is not None and created.mode == "auto"
+                    else "A mensagem inicial ficará aguardando sua aprovação na data agendada."
+                )
+            elif opening == "scheduled_dlp_warning":
+                detail = (
+                    "A mensagem inicial foi retida pelo filtro de dados sensíveis; "
+                    "na data agendada ela ficará aguardando sua aprovação."
+                )
+            elif opening in ("dlp_blocked", "commitment_held", "delivery_failed"):
+                detail = "A mensagem inicial não foi enviada e está aguardando sua aprovação."
+            else:
+                detail = (
+                    "Nenhuma mensagem inicial foi definida, e nada foi enviado. "
+                    "Responda aqui com a mensagem inicial que você quer usar."
+                )
+            prefix = "Próximo passo aceito: nova missão"
+            suffix = f" {status_txt} com sucesso. {detail}"
+            html_prefix = f"{prefix} com <b>{html.escape(label)}</b>" if label else prefix
+            plain_prefix = f"{prefix} com {label}" if label else prefix
+            confirmation_id = self._reply_topic(
+                incoming, html_prefix + suffix, plain_prefix + suffix
+            )
+            if created is not None and confirmation_id is not None:
+                self._state.record_message(
+                    profile,
+                    chat_id=incoming.chat_id,
+                    message_id=confirmation_id,
+                    mission_id=created.mission_id,
+                    event="suggestion_accepted",
+                )
             return "suggestion_accepted"
 
         self._answer(cb.callback_query_id, "Ação desconhecida.", show_alert=True)
@@ -334,8 +420,8 @@ class MissionCallbackHandler:
         except ChannelToolError as exc:
             self._reply_topic(
                 incoming,
-                f"Não foi possível enviar o texto editado ({html.escape(exc.reason)}).",
-                f"Não foi possível enviar o texto editado ({exc.reason}).",
+                f"Não foi possível enviar o texto editado: {html.escape(_error_text(exc.reason))}",
+                f"Não foi possível enviar o texto editado: {_error_text(exc.reason)}",
             )
             return True
 
