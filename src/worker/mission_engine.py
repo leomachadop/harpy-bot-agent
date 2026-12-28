@@ -402,6 +402,118 @@ class MissionEngine:
         )
         return updated
 
+    def dispatch_initial_message(
+        self, mission: Mission, text: str
+    ) -> tuple[Mission, str, tuple[str, ...]]:
+        """Send an owner-requested opening message for a freshly created mission.
+
+        Runs the deterministic DLP check first and always fails closed: a DLP
+        violation, an unconfigured delivery client, or a delivery error parks
+        ``text`` as ``pending_reply`` in ``pending_approval`` so the owner can
+        approve, edit, or reject it. The mission itself is never lost.
+
+        Returns ``(mission, outcome, violations)`` where ``outcome`` is one of
+        ``"sent"``, ``"dlp_blocked"``, or ``"delivery_failed"``.
+        """
+        dlp = inspect_reply(text, mission.allowed_facts)
+        if not dlp.ok:
+            updated = self._hold_initial_message(mission, text)
+            self.audit(
+                updated.profile,
+                mission_id=updated.mission_id,
+                event="initial_message_dlp_blocked",
+                decision="pending_approval",
+                reason="dlp_violation",
+                details={"violations": list(dlp.violations)},
+            )
+            self.emit_notification(
+                MissionNotification(
+                    event="initial_message_dlp_blocked",
+                    mission=updated,
+                    violations=dlp.violations,
+                )
+            )
+            return updated, "dlp_blocked", dlp.violations
+
+        failure_reason = ""
+        status_code: int | None = None
+        if self._delivery is None or not self._delivery.is_configured:
+            failure_reason = "delivery_not_configured"
+        else:
+            try:
+                self._delivery.send_message(
+                    channel=mission.channel,
+                    chat_id=mission.target_chat_id,
+                    text=text,
+                    mission_id=mission.mission_id,
+                )
+            except MissionDeliveryError as exc:
+                failure_reason = "delivery_error"
+                status_code = exc.status_code
+                logger.warning(
+                    "mission_initial_delivery_failed mission_id=%s status_code=%s",
+                    mission.mission_id,
+                    exc.status_code,
+                )
+
+        if failure_reason:
+            updated = self._hold_initial_message(mission, text)
+            details: dict[str, Any] = {"reason": failure_reason}
+            if status_code is not None:
+                details["status_code"] = status_code
+            self.audit(
+                updated.profile,
+                mission_id=updated.mission_id,
+                event="initial_message_delivery_failed",
+                decision="pending_approval",
+                reason=failure_reason,
+                details=details,
+            )
+            self.emit_notification(
+                MissionNotification(
+                    event="initial_message_delivery_failed", mission=updated
+                )
+            )
+            return updated, "delivery_failed", ()
+
+        sent_ts = utc_now_iso(self._now_fn())
+        entry = MissionHistoryEntry(role="outbound", text=text, ts=sent_ts)
+
+        def _record_sent(current: Mission) -> Mission:
+            return replace(
+                current,
+                status="active",
+                outbound_count=current.outbound_count + 1,
+                last_outbound_at=sent_ts,
+                pending_reply=None,
+                pending_question=None,
+                history=(*current.history, entry)[-MAX_HISTORY_ENTRIES:],
+            )
+
+        updated = self._store.update_mission(
+            mission.profile, mission.mission_id, _record_sent
+        )
+        self.audit(
+            updated.profile,
+            mission_id=updated.mission_id,
+            event="initial_message_sent",
+            decision="sent",
+            details={"outbound_count": updated.outbound_count},
+        )
+        return updated, "sent", ()
+
+    def _hold_initial_message(self, mission: Mission, text: str) -> Mission:
+        return self._store.update_mission(
+            mission.profile,
+            mission.mission_id,
+            lambda m: replace(
+                m,
+                status="pending_approval",
+                pending_reply=text,
+                pending_question=None,
+            ),
+        )
+
     def evaluate_now(
         self, profile: str, mission_id: str, messages: list[str]
     ) -> None:
