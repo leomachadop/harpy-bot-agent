@@ -32,6 +32,7 @@ class Worker:
         tools_server: Any | None = None,
         control_listener: Any | None = None,
         stop_all_barrier: StopAllBarrier | None = None,
+        mission_scheduler: Any | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
@@ -39,6 +40,7 @@ class Worker:
         self.router = router
         self.tools_server = tools_server
         self.control_listener = control_listener
+        self.mission_scheduler = mission_scheduler
         if stop_all_barrier is not None:
             self.stop_all_barrier = stop_all_barrier
         else:
@@ -59,6 +61,7 @@ class Worker:
         self._stop_event.set()
 
     def close(self) -> None:
+        self._stop_mission_scheduler()
         self._stop_control_listener()
         self._stop_tools_server()
         for resource in (self.telegram, self.router):
@@ -102,6 +105,25 @@ class Worker:
             server.stop()
         except Exception as exc:  # noqa: BLE001 - best effort on shutdown
             logger.warning("tools_server_stop_failed error_type=%s", type(exc).__name__)
+
+    def _start_mission_scheduler(self) -> None:
+        if self.mission_scheduler is None:
+            return
+        try:
+            self.mission_scheduler.start()
+            logger.info("mission_scheduler_started")
+        except Exception as exc:  # noqa: BLE001 - best effort; main loop keeps working
+            logger.warning("mission_scheduler_failed error_type=%s", type(exc).__name__)
+            self.mission_scheduler = None
+
+    def _stop_mission_scheduler(self) -> None:
+        scheduler, self.mission_scheduler = self.mission_scheduler, None
+        if scheduler is None:
+            return
+        try:
+            scheduler.stop()
+        except Exception as exc:  # noqa: BLE001 - best effort on shutdown
+            logger.warning("mission_scheduler_stop_failed error_type=%s", type(exc).__name__)
 
     def touch_heartbeat(self) -> None:
         """Refresh the heartbeat file checked by the Docker healthcheck."""
@@ -170,6 +192,7 @@ class Worker:
         self.touch_heartbeat()
         self._start_tools_server()
         self._start_control_listener()
+        self._start_mission_scheduler()
         logger.info("worker_started region=%s", self.settings.aws_region)
         try:
             while not self._stop_event.is_set():
@@ -187,6 +210,7 @@ class Worker:
                     )
                     self._stop_event.wait(self.settings.poll_error_backoff_seconds)
         finally:
+            self._stop_mission_scheduler()
             self._stop_control_listener()
             self._stop_tools_server()
             logger.info("worker_stopped")

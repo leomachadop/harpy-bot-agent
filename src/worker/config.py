@@ -36,6 +36,10 @@ DEFAULT_ERROR_REPLY_TEXT = (
 DEFAULT_TELEGRAM_LONG_REPLY_THRESHOLD_CHARS = 3800
 MAX_TELEGRAM_LONG_REPLY_THRESHOLD_CHARS = 4096
 DEFAULT_DOCUMENT_CONVERT_TIMEOUT_SECONDS = 60.0
+DEFAULT_MISSIONS_DEBOUNCE_SECONDS = 45.0
+DEFAULT_MISSIONS_OUTBOUND_TIMEOUT_SECONDS = 15.0
+DEFAULT_MISSIONS_DEFAULT_PROFILE = "admin"
+DEFAULT_MISSIONS_SCHEDULER_INTERVAL_SECONDS = 60.0
 
 
 class ConfigError(Exception):
@@ -91,6 +95,14 @@ class Settings:
     tool_context_ttl_seconds: float = DEFAULT_TOOL_CONTEXT_TTL_SECONDS
     harpy_power_dir: str = DEFAULT_HARPY_POWER_DIR
     document_convert_timeout_seconds: float = DEFAULT_DOCUMENT_CONVERT_TIMEOUT_SECONDS
+    missions_webhook_secret: str = ""
+    missions_outbound_url: str = ""
+    missions_outbound_auth_header: str = ""
+    missions_outbound_auth_value: str = ""
+    missions_outbound_timeout_seconds: float = DEFAULT_MISSIONS_OUTBOUND_TIMEOUT_SECONDS
+    missions_debounce_seconds: float = DEFAULT_MISSIONS_DEBOUNCE_SECONDS
+    missions_default_profile: str = DEFAULT_MISSIONS_DEFAULT_PROFILE
+    missions_scheduler_interval_seconds: float = DEFAULT_MISSIONS_SCHEDULER_INTERVAL_SECONDS
     log_level: str = "INFO"
 
     @classmethod
@@ -213,6 +225,37 @@ class Settings:
                 DEFAULT_DOCUMENT_CONVERT_TIMEOUT_SECONDS,
                 minimum=1.0,
             ),
+            missions_webhook_secret=_optional(source, "HARPY_MISSIONS_WEBHOOK_SECRET", ""),
+            missions_outbound_url=_optional(source, "HARPY_MISSIONS_OUTBOUND_URL", ""),
+            missions_outbound_auth_header=_optional(
+                source, "HARPY_MISSIONS_OUTBOUND_AUTH_HEADER", ""
+            ),
+            missions_outbound_auth_value=_optional(
+                source, "HARPY_MISSIONS_OUTBOUND_AUTH_VALUE", ""
+            ),
+            missions_outbound_timeout_seconds=_number(
+                source,
+                "HARPY_MISSIONS_OUTBOUND_TIMEOUT_SECONDS",
+                DEFAULT_MISSIONS_OUTBOUND_TIMEOUT_SECONDS,
+                minimum=1.0,
+            ),
+            missions_debounce_seconds=_number(
+                source,
+                "HARPY_MISSIONS_DEBOUNCE_SECONDS",
+                DEFAULT_MISSIONS_DEBOUNCE_SECONDS,
+                minimum=0.0,
+            ),
+            missions_default_profile=_profile(
+                source,
+                "HARPY_MISSIONS_DEFAULT_PROFILE",
+                DEFAULT_MISSIONS_DEFAULT_PROFILE,
+            ),
+            missions_scheduler_interval_seconds=_number(
+                source,
+                "HARPY_MISSIONS_SCHEDULER_INTERVAL_SECONDS",
+                DEFAULT_MISSIONS_SCHEDULER_INTERVAL_SECONDS,
+                minimum=1.0,
+            ),
             log_level=_optional(source, "LOG_LEVEL", "INFO").upper(),
         )
 
@@ -272,4 +315,11 @@ def _integer(
         raise ConfigError(f"{name} must be >= {minimum}")
     if maximum is not None and value > maximum:
         raise ConfigError(f"{name} must be <= {maximum}")
+    return value
+
+
+def _profile(env: Mapping[str, str], name: str, default: str) -> str:
+    value = (env.get(name) or "").strip() or default
+    if value not in PROFILE_NAMES:
+        raise ConfigError(f"{name} must be a valid profile name")
     return value

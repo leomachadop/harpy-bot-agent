@@ -12,6 +12,12 @@ from worker.control import ActiveTurnRegistry, ControlListener, StopAllBarrier
 from worker.hermes import HermesClient
 from worker.logging_setup import configure_logging
 from worker.mcp_server import ChannelToolsMcpServer
+from worker.mission_delivery import MissionDeliveryClient
+from worker.mission_engine import MissionEngine
+from worker.mission_evaluator import MissionEvaluator
+from worker.mission_scheduler import MissionScheduler
+from worker.mission_tools import MissionTelegramNotifier, MissionTools
+from worker.missions import MissionAuditLog, MissionStore
 from worker.processor import MessageProcessor
 from worker.profiles import ProfileRouter, profile_base_url
 from worker.sessions import SessionRegistry
@@ -72,6 +78,34 @@ def build_worker(settings: Settings) -> Worker:
         active_turns=active_turns,
         stop_all_barrier=stop_all_barrier,
     )
+    mission_engine = None
+    mission_tools = None
+    mission_scheduler = None
+    if settings.missions_webhook_secret:
+        mission_store = MissionStore(settings.workspaces_root)
+        mission_audit = MissionAuditLog(settings.workspaces_root)
+        mission_evaluator = MissionEvaluator(router)
+        mission_delivery = MissionDeliveryClient(
+            outbound_url=settings.missions_outbound_url,
+            auth_header=settings.missions_outbound_auth_header,
+            auth_value=settings.missions_outbound_auth_value,
+            timeout_seconds=settings.missions_outbound_timeout_seconds,
+        )
+        mission_notifier = MissionTelegramNotifier(telegram, topics=topics)
+        mission_engine = MissionEngine(
+            store=mission_store,
+            evaluator=mission_evaluator,
+            delivery=mission_delivery,
+            audit_log=mission_audit,
+            debounce_seconds=settings.missions_debounce_seconds,
+            default_profile=settings.missions_default_profile,
+            on_notify=mission_notifier,
+        )
+        mission_tools = MissionTools(mission_engine, tool_contexts=tool_contexts)
+        mission_scheduler = MissionScheduler(
+            mission_engine,
+            interval_seconds=settings.missions_scheduler_interval_seconds,
+        )
     tools_server = None
     if settings.tools_server_port > 0:
         tools_server = ChannelToolsMcpServer(
@@ -79,6 +113,9 @@ def build_worker(settings: Settings) -> Worker:
             port=settings.tools_server_port,
             tools=channel_tools,
             profile_tokens=settings.hermes_api_keys,
+            mission_engine=mission_engine,
+            mission_webhook_secret=settings.missions_webhook_secret,
+            mission_tools=mission_tools,
         )
     control_listener = None
     if settings.sqs_control_queue_url:
@@ -104,6 +141,7 @@ def build_worker(settings: Settings) -> Worker:
         tools_server=tools_server,
         control_listener=control_listener,
         stop_all_barrier=stop_all_barrier,
+        mission_scheduler=mission_scheduler,
     )
 
 
