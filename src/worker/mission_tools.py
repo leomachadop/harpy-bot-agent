@@ -18,6 +18,7 @@ from worker.channels import ChannelToolError, ToolContextRegistry
 from worker.mission_delivery import MissionDeliveryError
 from worker.mission_dlp import inspect_reply
 from worker.mission_engine import MissionEngine, MissionNotification
+from worker.mission_evaluator import MAX_REPLY_TEXT_CHARS
 from worker.missions import (
     DEFAULT_MAX_OUTBOUND_MESSAGES,
     DEFAULT_MISSION_CHANNEL,
@@ -48,6 +49,7 @@ MISSION_TOOL_NAMES: tuple[str, ...] = (
 )
 
 MAX_NOTIFICATION_EXCERPT_CHARS = 400
+MAX_INITIAL_MESSAGE_CHARS = MAX_REPLY_TEXT_CHARS
 
 
 def mission_tool_schemas() -> list[dict[str, Any]]:
@@ -63,9 +65,11 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
         {
             "name": CREATE_MISSION,
             "description": (
-                "Create a new conversation mission for a target chat. Only facts listed in "
-                "allowed_facts are visible to the isolated mission evaluator. Notifications "
-                "are sent to the originating Telegram chat/topic."
+                "Create a new conversation mission for a target chat. Call once per target "
+                "contact. Only facts listed in allowed_facts are visible to the isolated "
+                "mission evaluator. Optionally pass initial_message to send the opening "
+                "outreach through the worker (DLP-checked and delivered by the harness). "
+                "Notifications are sent to the originating Telegram chat/topic."
             ),
             "inputSchema": {
                 "type": "object",
@@ -96,6 +100,17 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
                     "followup_after_hours": {"type": "number", "description": "Optional silence threshold in hours before sending a follow-up."},
                     "max_followups": {"type": "integer", "minimum": 0, "description": "Maximum number of follow-up nudges."},
                     "followup_template": {"type": "string", "description": "Optional fixed follow-up message text."},
+                    "initial_message": {
+                        "type": "string",
+                        "maxLength": MAX_INITIAL_MESSAGE_CHARS,
+                        "description": (
+                            "Optional opening outreach message to send to the contact right after "
+                            "creation. The worker runs the sensitive-data filter and delivers it. "
+                            "If the filter flags it or delivery fails, the mission is kept in "
+                            "pending_approval with this text as the pending reply for owner approval. "
+                            "Omit it to only start tracking replies."
+                        ),
+                    },
                     "origin_chat_id": {"type": "integer", "description": "Fallback Telegram chat_id when no tool_context_token is present."},
                     "origin_thread_id": {"type": "integer", "description": "Fallback Telegram message_thread_id."},
                     "tool_context_token": optional_token,
@@ -248,6 +263,19 @@ def format_mission_notification(notification: MissionNotification) -> str:
             f"Draft reply: {_excerpt(m.pending_reply)}\n"
             "Reply here to approve, edit, or reject."
         )
+    if notification.event == "initial_message_dlp_blocked":
+        flags = ", ".join(notification.violations) if notification.violations else "sensitive_data"
+        return (
+            f"{header} Opening message blocked by sensitive-data filter ({flags}); nothing was sent.\n"
+            f"Draft opening message: {_excerpt(m.pending_reply)}\n"
+            "Reply here to approve, edit, or reject."
+        )
+    if notification.event == "initial_message_delivery_failed":
+        return (
+            f"{header} Opening message could not be delivered; nothing was sent.\n"
+            f"Draft opening message: {_excerpt(m.pending_reply)}\n"
+            "Reply here to approve (retry), edit, or reject."
+        )
     if notification.event == "ask_owner":
         return (
             f"{header} Needs your input before continuing.\n"
@@ -360,6 +388,18 @@ class MissionTools:
         if followup_template is not None and not isinstance(followup_template, str):
             raise ChannelToolError("invalid_followup", "followup_template must be a string.")
 
+        initial_message = ""
+        initial_raw = arguments.get("initial_message")
+        if initial_raw is not None:
+            if not isinstance(initial_raw, str):
+                raise ChannelToolError("invalid_initial_message", "initial_message must be a string.")
+            initial_message = initial_raw.strip()
+            if len(initial_message) > MAX_INITIAL_MESSAGE_CHARS:
+                raise ChannelToolError(
+                    "initial_message_too_long",
+                    f"initial_message must be at most {MAX_INITIAL_MESSAGE_CHARS} characters.",
+                )
+
         origin_chat_id, origin_thread_id = self._resolve_origin(arguments, profile=profile)
         mission = self._store.create_mission(
             profile,
@@ -386,17 +426,41 @@ class MissionTools:
             decision=mission.mode,
             details={"target_label": mission.target_label},
         )
-        return json.dumps(
-            {
-                "mission_id": mission.mission_id,
-                "status": mission.status,
-                "mode": mission.mode,
-                "target_label": mission.target_label,
-                "origin_chat_id": mission.origin_chat_id,
-                "origin_thread_id": mission.origin_thread_id,
-            },
-            ensure_ascii=False,
-        )
+        result: dict[str, Any] = {
+            "mission_id": mission.mission_id,
+            "status": mission.status,
+            "mode": mission.mode,
+            "target_label": mission.target_label,
+            "origin_chat_id": mission.origin_chat_id,
+            "origin_thread_id": mission.origin_thread_id,
+        }
+        if initial_message:
+            mission, outcome, violations = self._engine.dispatch_initial_message(
+                mission, initial_message
+            )
+            result["status"] = mission.status
+            result["initial_message"] = outcome
+            result["outbound_count"] = mission.outbound_count
+            if outcome == "sent":
+                result["sent"] = True
+                result["note"] = "Mission created and the opening message was sent to the contact."
+            else:
+                result["sent"] = False
+                result["pending_reply"] = mission.pending_reply
+                if outcome == "dlp_blocked":
+                    result["dlp_violations"] = list(violations)
+                    result["note"] = (
+                        "Mission created, but the opening message was NOT sent because the "
+                        "sensitive-data filter flagged it. The mission is pending_approval "
+                        "awaiting owner approval; tell the owner so they can approve, edit, or reject it."
+                    )
+                else:
+                    result["note"] = (
+                        "Mission created, but the opening message was NOT sent because delivery "
+                        "failed or is not configured. The mission is kept in pending_approval "
+                        "awaiting owner approval; tell the owner so they can approve (retry), edit, or reject it."
+                    )
+        return json.dumps(result, ensure_ascii=False)
 
     def _list_missions(self, arguments: Mapping[str, Any], *, profile: str) -> str:
         include_closed = bool(arguments.get("include_closed", False))

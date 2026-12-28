@@ -212,7 +212,8 @@ the worker's mission MCP tools:
 - `create_mission` to start tracking a conversation with an explicit
   `objective`, `done_criteria`, and `allowed_facts` (pass `tool_context_token`
   from the request context so worker notifications go back to the originating
-  Telegram topic).
+  Telegram topic). Pass `initial_message` when an opening outreach message
+  should be sent to the contact.
 - `list_missions` to check active, paused, pending, or closed missions.
 - `update_mission_status` to pause, resume (`active`), or close/cancel a
   mission.
@@ -220,6 +221,25 @@ the worker's mission MCP tools:
   `reject_mission_reply` when the owner responds to a pending reply draft.
 - `answer_mission_escalation` when the owner answers a `waiting_owner`
   question (optionally adding the answer to `allowed_facts`).
+
+Mandatory rules:
+
+- Whenever the owner asks for a "mission", asks to follow up, track, or
+  resolve something with one or more third-party contacts over messaging, or
+  asks to message contacts and watch for their replies, ALWAYS call
+  `create_mission` once per target contact, even when contacting several
+  people at once. Do this before or right after the first outreach, so their
+  replies are matched to a mission.
+- Whenever an opening outreach message should be sent, pass it as
+  `initial_message` to `create_mission` for that contact. The worker then runs
+  the sensitive-data filter and handles delivery through the harness.
+- Never bypass the mission system by sending mission outreach directly via
+  shell, curl, or HTTP tools, and never send it outside a mission when the
+  owner expects the replies to be tracked.
+- When `create_mission` returns `pending_approval` (for example, because the
+  sensitive-data filter flagged the opening message, or delivery failed), the
+  opening message was NOT sent. Tell the owner what is pending so they can
+  approve, adjust, or reject it in natural language.
 
 The worker enforces all state transitions, sensitive-data filtering, quiet
 hours, deadlines, follow-up caps, and outbound delivery deterministically.

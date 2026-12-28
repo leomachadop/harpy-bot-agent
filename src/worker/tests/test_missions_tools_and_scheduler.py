@@ -525,3 +525,248 @@ def test_worker_compose_attaches_harpy_addons_and_admin_soul_documents_mission_t
     assert "create_mission" in soul
     assert "approve_mission_reply" in soul
     assert "answer_mission_escalation" in soul
+
+
+
+# --- create_mission initial_message ---
+
+
+def _initial_message_setup(tmp_path, *, delivery_status: int | None = 200):
+    now = datetime(2026, 6, 15, 14, 0, 0, tzinfo=timezone.utc)
+    store = MissionStore(tmp_path, now_fn=lambda: now)
+    audit = MissionAuditLog(tmp_path, now_fn=lambda: now)
+    sent_out: list[dict] = []
+    delivery = None
+    if delivery_status is not None:
+        delivery = _make_delivery(sent_out, status_code=delivery_status)
+    telegram = _FakeTelegram()
+    engine = MissionEngine(
+        store=store,
+        evaluator=_StubEvaluator(),
+        delivery=delivery,
+        audit_log=audit,
+        debounce_seconds=0.0,
+        on_notify=MissionTelegramNotifier(telegram),
+        now_fn=lambda: now,
+    )
+    return store, audit, sent_out, delivery, telegram, MissionTools(engine)
+
+
+def _create_args(**overrides) -> dict:
+    args = {
+        "target_chat_id": "contact-1",
+        "target_label": "Store A",
+        "objective": "Confirm availability of item 41",
+        "done_criteria": "Contact confirms availability",
+        "allowed_facts": ["Item 41"],
+        "origin_chat_id": -100555,
+        "origin_thread_id": 7,
+    }
+    args.update(overrides)
+    return args
+
+
+def test_create_mission_schema_exposes_optional_initial_message():
+    from worker.mission_tools import mission_tool_schemas
+
+    schema = next(s for s in mission_tool_schemas() if s["name"] == CREATE_MISSION)
+    prop = schema["inputSchema"]["properties"]["initial_message"]
+    assert prop["type"] == "string"
+    assert "initial_message" not in schema["inputSchema"]["required"]
+
+
+def test_create_mission_without_initial_message_is_backward_compatible(tmp_path):
+    store, audit, sent_out, delivery, telegram, tools = _initial_message_setup(tmp_path)
+    try:
+        for index, extra in enumerate(({}, {"initial_message": "   "})):
+            result = json.loads(
+                tools.call(
+                    CREATE_MISSION,
+                    _create_args(target_chat_id=f"contact-{index}", **extra),
+                    profile="admin",
+                )
+            )
+            assert result["status"] == "active"
+            assert "initial_message" not in result
+            assert "sent" not in result
+            mission = store.get_mission("admin", result["mission_id"])
+            assert mission.status == "active"
+            assert mission.outbound_count == 0
+            assert mission.history == ()
+            assert mission.last_outbound_at is None
+            events = [e["event"] for e in audit.read_entries("admin", mission_id=mission.mission_id)]
+            assert events == ["mission_created"]
+        assert sent_out == []
+        assert telegram.sent == []
+    finally:
+        delivery.close()
+
+
+def test_create_mission_with_initial_message_sends_through_delivery(tmp_path):
+    store, audit, sent_out, delivery, telegram, tools = _initial_message_setup(tmp_path)
+    try:
+        result = json.loads(
+            tools.call(
+                CREATE_MISSION,
+                _create_args(initial_message="  Hi! Is item 41 available?  "),
+                profile="admin",
+            )
+        )
+        assert result["status"] == "active"
+        assert result["initial_message"] == "sent"
+        assert result["sent"] is True
+        assert result["outbound_count"] == 1
+
+        assert len(sent_out) == 1
+        assert sent_out[0]["chat_id"] == "contact-1"
+        assert sent_out[0]["text"] == "Hi! Is item 41 available?"
+        assert sent_out[0]["mission_id"] == result["mission_id"]
+
+        mission = store.get_mission("admin", result["mission_id"])
+        assert mission.status == "active"
+        assert mission.outbound_count == 1
+        assert mission.last_outbound_at is not None
+        assert [(h.role, h.text) for h in mission.history] == [
+            ("outbound", "Hi! Is item 41 available?")
+        ]
+        assert mission.pending_reply is None
+        events = [e["event"] for e in audit.read_entries("admin", mission_id=mission.mission_id)]
+        assert events == ["mission_created", "initial_message_sent"]
+        assert telegram.sent == []
+    finally:
+        delivery.close()
+
+
+def test_create_mission_initial_message_blocked_by_dlp_fails_closed(tmp_path):
+    store, audit, sent_out, delivery, telegram, tools = _initial_message_setup(tmp_path)
+    try:
+        opening = "Hi, my CPF is 123.456.789-09, please check my order."
+        result = json.loads(
+            tools.call(CREATE_MISSION, _create_args(initial_message=opening), profile="admin")
+        )
+        assert result["status"] == "pending_approval"
+        assert result["initial_message"] == "dlp_blocked"
+        assert result["sent"] is False
+        assert "cpf" in result["dlp_violations"]
+        assert result["pending_reply"] == opening
+        assert "pending_approval" in result["note"]
+
+        assert sent_out == []
+        mission = store.get_mission("admin", result["mission_id"])
+        assert mission.status == "pending_approval"
+        assert mission.pending_reply == opening
+        assert mission.outbound_count == 0
+        assert mission.history == ()
+
+        entries = audit.read_entries("admin", mission_id=mission.mission_id)
+        blocked = [e for e in entries if e["event"] == "initial_message_dlp_blocked"]
+        assert len(blocked) == 1
+        assert "cpf" in blocked[0]["details"]["violations"]
+
+        assert len(telegram.sent) == 1
+        assert telegram.sent[0]["chat_id"] == -100555
+        assert telegram.sent[0]["thread_id"] == 7
+        assert "blocked by sensitive-data filter" in telegram.sent[0]["text"]
+
+        # The owner can approve the held opening message later via the existing flow.
+        approved = json.loads(
+            tools.call(APPROVE_MISSION_REPLY, {"mission_id": mission.mission_id}, profile="admin")
+        )
+        assert approved["sent"] is True
+        assert len(sent_out) == 1
+        assert store.get_mission("admin", mission.mission_id).status == "active"
+    finally:
+        delivery.close()
+
+
+def test_create_mission_initial_message_allowed_when_fact_is_allowed(tmp_path):
+    store, audit, sent_out, delivery, telegram, tools = _initial_message_setup(tmp_path)
+    try:
+        result = json.loads(
+            tools.call(
+                CREATE_MISSION,
+                _create_args(
+                    allowed_facts=["CPF 123.456.789-09"],
+                    initial_message="Hi, my CPF is 123.456.789-09.",
+                ),
+                profile="admin",
+            )
+        )
+        assert result["initial_message"] == "sent"
+        assert len(sent_out) == 1
+    finally:
+        delivery.close()
+
+
+@pytest.mark.parametrize("delivery_status", [500, None])
+def test_create_mission_initial_message_delivery_failure_fails_closed(tmp_path, delivery_status):
+    store, audit, sent_out, delivery, telegram, tools = _initial_message_setup(
+        tmp_path, delivery_status=delivery_status
+    )
+    try:
+        opening = "Hi! Is item 41 available?"
+        result = json.loads(
+            tools.call(CREATE_MISSION, _create_args(initial_message=opening), profile="admin")
+        )
+        assert result["status"] == "pending_approval"
+        assert result["initial_message"] == "delivery_failed"
+        assert result["sent"] is False
+        assert result["pending_reply"] == opening
+        assert "NOT sent" in result["note"]
+
+        mission = store.get_mission("admin", result["mission_id"])
+        assert mission is not None
+        assert mission.status == "pending_approval"
+        assert mission.pending_reply == opening
+        assert mission.outbound_count == 0
+        assert mission.history == ()
+
+        entries = audit.read_entries("admin", mission_id=mission.mission_id)
+        failed = [e for e in entries if e["event"] == "initial_message_delivery_failed"]
+        assert len(failed) == 1
+        if delivery_status is None:
+            assert failed[0]["reason"] == "delivery_not_configured"
+            assert sent_out == []
+        else:
+            assert failed[0]["reason"] == "delivery_error"
+            assert failed[0]["details"]["status_code"] == 500
+            assert len(sent_out) == 1
+
+        assert len(telegram.sent) == 1
+        assert telegram.sent[0]["chat_id"] == -100555
+        assert telegram.sent[0]["thread_id"] == 7
+        assert "could not be delivered" in telegram.sent[0]["text"]
+    finally:
+        if delivery is not None:
+            delivery.close()
+
+
+def test_create_mission_initial_message_validation(tmp_path):
+    from worker.channels import ChannelToolError
+    from worker.mission_tools import MAX_INITIAL_MESSAGE_CHARS
+
+    store, audit, sent_out, delivery, telegram, tools = _initial_message_setup(tmp_path)
+    try:
+        with pytest.raises(ChannelToolError):
+            tools.call(CREATE_MISSION, _create_args(initial_message=123), profile="admin")
+        with pytest.raises(ChannelToolError):
+            tools.call(
+                CREATE_MISSION,
+                _create_args(initial_message="x" * (MAX_INITIAL_MESSAGE_CHARS + 1)),
+                profile="admin",
+            )
+        assert store.list_missions("admin", include_closed=True) == []
+        assert sent_out == []
+    finally:
+        delivery.close()
+
+
+def test_admin_soul_requires_create_mission_per_contact_and_initial_message():
+    repo_root = Path(__file__).resolve().parents[3]
+    soul = (repo_root / "docker/hermes/templates/admin/SOUL.md").read_text(encoding="utf-8")
+    section = soul.split("## Conversation missions", 1)[1]
+    assert "ALWAYS call" in section
+    assert "once per target contact" in section
+    assert "initial_message" in section
+    assert "Never bypass the mission system" in section
+    assert "pending_approval" in section
