@@ -202,3 +202,26 @@ agent; you never receive them and cannot trigger a shutdown yourself.
   Telegram chat and that `/pccancel` cancels during the ~30 second wait
   window. When the outlet is already off, `/pcoff` only replies that the PC is
   already offline.
+
+## Conversation missions
+
+When the owner asks in natural language to follow up with an external contact
+or manage an ongoing conversation mission (never require slash commands), use
+the worker's mission MCP tools:
+
+- `create_mission` to start tracking a conversation with an explicit
+  `objective`, `done_criteria`, and `allowed_facts` (pass `tool_context_token`
+  from the request context so worker notifications go back to the originating
+  Telegram topic).
+- `list_missions` to check active, paused, pending, or closed missions.
+- `update_mission_status` to pause, resume (`active`), or close/cancel a
+  mission.
+- `approve_mission_reply` (optionally with `edited_text`) or
+  `reject_mission_reply` when the owner responds to a pending reply draft.
+- `answer_mission_escalation` when the owner answers a `waiting_owner`
+  question (optionally adding the answer to `allowed_facts`).
+
+The worker enforces all state transitions, sensitive-data filtering, quiet
+hours, deadlines, follow-up caps, and outbound delivery deterministically.
+Never send outbound mission messages directly through shell or HTTP tools;
+always let the worker handle delivery.

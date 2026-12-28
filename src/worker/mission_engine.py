@@ -1,0 +1,652 @@
+"""Deterministic ingress, deduplication, debounce, auto-mode, and state coordinator.
+
+All ingress gates run deterministically before any LLM call:
+- Ignore unsupported event types, self-sent messages (``from_me``), group chats,
+  and empty text.
+- Ignore chats that have no active (non-closed) mission (zero LLM tokens).
+- Deduplicate by ``message_id`` against ``processed_message_ids``.
+- Record incoming messages for paused/waiting/pending missions without triggering
+  duplicate evaluations or replies.
+- Auto-close missions that reached their deadline or outbound message cap without
+  invoking the LLM.
+- Debounce consecutive inbound messages per mission before running a single
+  isolated evaluation turn.
+- Validate replies with the deterministic DLP filter. In ``auto`` mode, send
+  only when schema is valid, DLP passes, outside quiet hours, within deadline,
+  and under ``max_outbound_messages``; any DLP violation or delivery error
+  fails closed to ``pending_approval``.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from typing import Any
+
+from worker.config import PROFILE_NAMES
+from worker.mission_delivery import MissionDeliveryClient, MissionDeliveryError
+from worker.mission_dlp import inspect_reply
+from worker.mission_evaluator import EvaluationDecision, MissionEvaluator
+from worker.missions import (
+    DEFAULT_MISSION_CHANNEL,
+    MAX_HISTORY_ENTRIES,
+    MAX_PROCESSED_MESSAGE_IDS,
+    Mission,
+    MissionAuditLog,
+    MissionHistoryEntry,
+    MissionStore,
+    is_within_quiet_hours,
+    parse_iso_utc,
+    utc_now_iso,
+)
+
+logger = logging.getLogger("worker.mission_engine")
+
+DEFAULT_DEBOUNCE_SECONDS = 45.0
+_GROUP_CHAT_SUFFIXES: tuple[str, ...] = ("@g.us", "@broadcast")
+_SUPPORTED_ENVELOPE_EVENTS: frozenset[str] = frozenset({"message"})
+
+
+@dataclass(frozen=True)
+class InboundMissionMessage:
+    """Provider-agnostic inbound message normalized from a webhook payload."""
+
+    message_id: str
+    chat_id: str
+    text: str
+    from_me: bool
+    is_group: bool
+    channel: str = DEFAULT_MISSION_CHANNEL
+    profile: str = "admin"
+    timestamp: str | None = None
+
+
+@dataclass(frozen=True)
+class MissionNotification:
+    """Structured notification emitted for owner visibility (Telegram notifier)."""
+
+    event: str
+    mission: Mission
+    violations: tuple[str, ...] = ()
+
+
+def _first_str(mapping: Mapping[str, Any], *keys: str) -> str:
+    for key in keys:
+        value = mapping.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _first_bool(mapping: Mapping[str, Any], *keys: str) -> bool:
+    for key in keys:
+        value = mapping.get(key)
+        if isinstance(value, bool):
+            return value
+    return False
+
+
+def parse_inbound_webhook(
+    payload: Any,
+    *,
+    default_profile: str = "admin",
+    default_channel: str = DEFAULT_MISSION_CHANNEL,
+) -> InboundMissionMessage | None:
+    """Normalize flat or nested webhook payloads into ``InboundMissionMessage``.
+
+    Returns ``None`` when the payload represents an unsupported event type.
+    """
+    if not isinstance(payload, Mapping):
+        return None
+
+    event_name = payload.get("event")
+    if event_name is not None:
+        if not isinstance(event_name, str) or event_name not in _SUPPORTED_ENVELOPE_EVENTS:
+            return None
+
+    nested = payload.get("payload")
+    source: Mapping[str, Any] = nested if isinstance(nested, Mapping) else payload
+
+    chat_id = _first_str(source, "chat_id", "chatId", "from")
+    text = _first_str(source, "text", "body")
+    message_id = _first_str(source, "message_id", "messageId", "id")
+    from_me = _first_bool(source, "from_me", "fromMe")
+    is_group = _first_bool(source, "is_group", "isGroup") or any(
+        chat_id.endswith(suffix) for suffix in _GROUP_CHAT_SUFFIXES
+    )
+    channel = _first_str(payload, "channel") or _first_str(source, "channel") or default_channel
+    profile = _first_str(payload, "profile") or _first_str(source, "profile") or default_profile
+    if profile not in PROFILE_NAMES:
+        profile = default_profile
+
+    raw_ts = source.get("timestamp") or payload.get("timestamp")
+    timestamp: str | None = None
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        timestamp = raw_ts.strip()
+    elif isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        try:
+            timestamp = utc_now_iso(datetime.fromtimestamp(float(raw_ts), tz=timezone.utc))
+        except (ValueError, OSError, OverflowError):
+            timestamp = None
+
+    return InboundMissionMessage(
+        message_id=message_id,
+        chat_id=chat_id,
+        text=text,
+        from_me=from_me,
+        is_group=is_group,
+        channel=channel,
+        profile=profile,
+        timestamp=timestamp,
+    )
+
+
+class MissionEngine:
+    """Coordinates webhook ingress, deduplication, debouncing, and mission evaluation."""
+
+    def __init__(
+        self,
+        *,
+        store: MissionStore,
+        evaluator: MissionEvaluator,
+        delivery: MissionDeliveryClient | None = None,
+        audit_log: MissionAuditLog | None = None,
+        debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
+        default_profile: str = "admin",
+        default_channel: str = DEFAULT_MISSION_CHANNEL,
+        on_notify: Callable[[MissionNotification], None] | None = None,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._store = store
+        self._evaluator = evaluator
+        self._delivery = delivery
+        self._audit = audit_log
+        self._debounce_seconds = max(0.0, float(debounce_seconds))
+        self._default_profile = default_profile
+        self._default_channel = default_channel
+        self._on_notify = on_notify
+        self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+
+        self._debounce_lock = threading.Lock()
+        self._timers: dict[tuple[str, str], threading.Timer] = {}
+        self._buffers: dict[tuple[str, str], list[str]] = {}
+        self._stopped = False
+
+    @property
+    def store(self) -> MissionStore:
+        return self._store
+
+    @property
+    def delivery(self) -> MissionDeliveryClient | None:
+        return self._delivery
+
+    @property
+    def audit_log(self) -> MissionAuditLog | None:
+        return self._audit
+
+    def stop(self) -> None:
+        """Cancel all pending debounce timers cleanly."""
+        with self._debounce_lock:
+            self._stopped = True
+            timers = list(self._timers.values())
+            self._timers.clear()
+            self._buffers.clear()
+        for timer in timers:
+            timer.cancel()
+
+    def audit(
+        self,
+        profile: str,
+        *,
+        mission_id: str,
+        event: str,
+        decision: str = "",
+        reason: str = "",
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        if self._audit is None:
+            return
+        try:
+            self._audit.record(
+                profile,
+                mission_id=mission_id,
+                event=event,
+                decision=decision,
+                reason=reason,
+                details=details,
+            )
+        except Exception as exc:  # noqa: BLE001 - audit failure must not break state
+            logger.warning(
+                "mission_audit_write_failed mission_id=%s error_type=%s",
+                mission_id,
+                type(exc).__name__,
+            )
+
+    def handle_inbound(self, payload: Any) -> dict[str, Any]:
+        """Process one inbound webhook payload through deterministic gates."""
+        msg = parse_inbound_webhook(
+            payload,
+            default_profile=self._default_profile,
+            default_channel=self._default_channel,
+        )
+        if msg is None:
+            return {"status": "ignored", "reason": "unsupported_event"}
+        if msg.from_me:
+            return {"status": "ignored", "reason": "from_me"}
+        if msg.is_group:
+            return {"status": "ignored", "reason": "group_chat"}
+        if not msg.chat_id:
+            return {"status": "ignored", "reason": "missing_chat_id"}
+        if not msg.text:
+            return {"status": "ignored", "reason": "empty_text"}
+
+        mission = self._store.find_active_by_chat(msg.profile, msg.chat_id)
+        if mission is None:
+            return {"status": "ignored", "reason": "no_active_mission"}
+
+        duplicate = False
+        entry_ts = msg.timestamp or utc_now_iso(self._now_fn())
+        entry = MissionHistoryEntry(
+            role="contact",
+            text=msg.text,
+            ts=entry_ts,
+            message_id=msg.message_id or None,
+        )
+
+        def _record_inbound(current: Mission) -> Mission:
+            nonlocal duplicate
+            if msg.message_id and msg.message_id in current.processed_message_ids:
+                duplicate = True
+                return current
+            next_ids = current.processed_message_ids
+            if msg.message_id:
+                next_ids = (*next_ids, msg.message_id)[-MAX_PROCESSED_MESSAGE_IDS:]
+            next_history = (*current.history, entry)[-MAX_HISTORY_ENTRIES:]
+            return replace(
+                current,
+                processed_message_ids=next_ids,
+                history=next_history,
+                last_contact_at=entry_ts,
+            )
+
+        mission = self._store.update_mission(msg.profile, mission.mission_id, _record_inbound)
+        if duplicate:
+            self.audit(
+                msg.profile,
+                mission_id=mission.mission_id,
+                event="ingress_ignored",
+                reason="duplicate_message",
+            )
+            return {
+                "status": "ignored",
+                "reason": "duplicate_message",
+                "mission_id": mission.mission_id,
+            }
+
+        self.audit(
+            msg.profile,
+            mission_id=mission.mission_id,
+            event="ingress_received",
+            decision=mission.status,
+            details={"message_id": msg.message_id} if msg.message_id else None,
+        )
+
+        if mission.status != "active":
+            return {
+                "status": "recorded",
+                "reason": f"mission_{mission.status}",
+                "mission_id": mission.mission_id,
+            }
+
+        closed_reason = self.check_deterministic_limits(mission)
+        if closed_reason is not None:
+            self.close_for_limit(mission, closed_reason)
+            return {
+                "status": "closed",
+                "reason": closed_reason,
+                "mission_id": mission.mission_id,
+            }
+
+        self._schedule_evaluation(msg.profile, mission.mission_id, msg.text)
+        return {"status": "accepted", "mission_id": mission.mission_id}
+
+    def check_deterministic_limits(self, mission: Mission) -> str | None:
+        if mission.deadline_at is not None:
+            try:
+                deadline = parse_iso_utc(mission.deadline_at)
+            except ValueError:
+                deadline = None
+            if deadline is not None and self._now_fn() >= deadline:
+                return "deadline_reached"
+        if mission.outbound_count >= mission.max_outbound_messages:
+            return "max_outbound_reached"
+        return None
+
+    def close_for_limit(self, mission: Mission, reason: str) -> Mission:
+        summary = (
+            "Mission closed automatically because the deadline was reached."
+            if reason == "deadline_reached"
+            else "Mission closed automatically because the maximum outbound message limit was reached."
+        )
+
+        def _close(current: Mission) -> Mission:
+            return replace(
+                current,
+                status="closed",
+                close_reason=reason,
+                close_summary=summary,
+                pending_reply=None,
+                pending_question=None,
+            )
+
+        closed = self._store.update_mission(mission.profile, mission.mission_id, _close)
+        logger.info(
+            "mission_auto_closed mission_id=%s reason=%s",
+            closed.mission_id,
+            reason,
+        )
+        self.audit(
+            closed.profile,
+            mission_id=closed.mission_id,
+            event="mission_closed",
+            decision="auto_close",
+            reason=reason,
+        )
+        self.emit_notification(MissionNotification(event="closed", mission=closed))
+        return closed
+
+    def deliver_outbound_reply(
+        self,
+        mission: Mission,
+        text: str,
+        *,
+        source: str,
+        mark_followup: bool = False,
+    ) -> Mission:
+        """Send ``text`` via the configured delivery client and update mission state."""
+        if self._delivery is None or not self._delivery.is_configured:
+            raise MissionDeliveryError("outbound delivery URL is not configured")
+        self._delivery.send_message(
+            channel=mission.channel,
+            chat_id=mission.target_chat_id,
+            text=text,
+            mission_id=mission.mission_id,
+        )
+        sent_ts = utc_now_iso(self._now_fn())
+        entry = MissionHistoryEntry(role="outbound", text=text, ts=sent_ts)
+
+        def _record_sent(current: Mission) -> Mission:
+            updates: dict[str, Any] = {
+                "status": "active",
+                "outbound_count": current.outbound_count + 1,
+                "last_outbound_at": sent_ts,
+                "pending_reply": None,
+                "pending_question": None,
+                "history": (*current.history, entry)[-MAX_HISTORY_ENTRIES:],
+            }
+            if mark_followup:
+                updates["followup_count"] = current.followup_count + 1
+                updates["last_followup_at"] = sent_ts
+            return replace(current, **updates)
+
+        updated = self._store.update_mission(mission.profile, mission.mission_id, _record_sent)
+        self.audit(
+            updated.profile,
+            mission_id=updated.mission_id,
+            event="outbound_sent",
+            decision=source,
+            details={"outbound_count": updated.outbound_count},
+        )
+        return updated
+
+    def evaluate_now(
+        self, profile: str, mission_id: str, messages: list[str]
+    ) -> None:
+        """Run an isolated evaluation turn synchronously (used after owner answers)."""
+        self._evaluate_mission(profile, mission_id, messages)
+
+    def _schedule_evaluation(
+        self, profile: str, mission_id: str, message_text: str
+    ) -> None:
+        if self._debounce_seconds <= 0.0:
+            self._evaluate_mission(profile, mission_id, [message_text])
+            return
+
+        key = (profile, mission_id)
+        with self._debounce_lock:
+            if self._stopped:
+                return
+            self._buffers.setdefault(key, []).append(message_text)
+            existing = self._timers.pop(key, None)
+            if existing is not None:
+                existing.cancel()
+            timer = threading.Timer(
+                self._debounce_seconds,
+                self._flush_debounced,
+                args=(profile, mission_id),
+            )
+            timer.daemon = True
+            self._timers[key] = timer
+            timer.start()
+
+    def _flush_debounced(self, profile: str, mission_id: str) -> None:
+        key = (profile, mission_id)
+        with self._debounce_lock:
+            if self._stopped:
+                return
+            self._timers.pop(key, None)
+            messages = self._buffers.pop(key, [])
+        if not messages:
+            return
+        try:
+            self._evaluate_mission(profile, mission_id, messages)
+        except Exception as exc:  # noqa: BLE001 - timer thread must not crash silently
+            logger.warning(
+                "mission_debounce_eval_failed mission_id=%s error_type=%s",
+                mission_id,
+                type(exc).__name__,
+            )
+
+    def _evaluate_mission(
+        self, profile: str, mission_id: str, new_messages: list[str]
+    ) -> None:
+        mission = self._store.get_mission(profile, mission_id)
+        if mission is None or mission.status != "active":
+            return
+
+        closed_reason = self.check_deterministic_limits(mission)
+        if closed_reason is not None:
+            self.close_for_limit(mission, closed_reason)
+            return
+
+        decision = self._evaluator.evaluate(mission, new_messages)
+        self._apply_decision(mission, decision)
+
+    def _apply_decision(self, mission: Mission, decision: EvaluationDecision) -> None:
+        if decision.action == "wait":
+            logger.info("mission_eval_decision mission_id=%s action=wait", mission.mission_id)
+            self.audit(
+                mission.profile,
+                mission_id=mission.mission_id,
+                event="evaluation",
+                decision="wait",
+            )
+            return
+
+        if decision.action == "ask_owner":
+            updated = self._store.update_mission(
+                mission.profile,
+                mission.mission_id,
+                lambda m: replace(
+                    m,
+                    status="waiting_owner",
+                    pending_question=decision.question,
+                    pending_reply=None,
+                ),
+            )
+            logger.info(
+                "mission_eval_decision mission_id=%s action=ask_owner fallback=%s",
+                updated.mission_id,
+                decision.fallback_reason or "none",
+            )
+            self.audit(
+                updated.profile,
+                mission_id=updated.mission_id,
+                event="evaluation",
+                decision="ask_owner",
+                reason=decision.fallback_reason or "owner_input_needed",
+            )
+            self.emit_notification(MissionNotification(event="ask_owner", mission=updated))
+            return
+
+        if decision.action == "close":
+            updated = self._store.update_mission(
+                mission.profile,
+                mission.mission_id,
+                lambda m: replace(
+                    m,
+                    status="closed",
+                    close_reason=decision.close_reason,
+                    close_summary=decision.summary,
+                    pending_reply=None,
+                    pending_question=None,
+                ),
+            )
+            logger.info(
+                "mission_eval_decision mission_id=%s action=close reason=%s",
+                updated.mission_id,
+                decision.close_reason,
+            )
+            self.audit(
+                updated.profile,
+                mission_id=updated.mission_id,
+                event="mission_closed",
+                decision="close",
+                reason=decision.close_reason or "closed",
+            )
+            self.emit_notification(MissionNotification(event="closed", mission=updated))
+            return
+
+        if decision.action == "reply" and decision.reply_text:
+            dlp = inspect_reply(decision.reply_text, mission.allowed_facts)
+            if not dlp.ok:
+                updated = self._store.update_mission(
+                    mission.profile,
+                    mission.mission_id,
+                    lambda m: replace(
+                        m,
+                        status="pending_approval",
+                        pending_reply=decision.reply_text,
+                        pending_question=None,
+                    ),
+                )
+                logger.info(
+                    "mission_eval_decision mission_id=%s action=reply dlp_ok=False violations=%s",
+                    updated.mission_id,
+                    ",".join(dlp.violations),
+                )
+                self.audit(
+                    updated.profile,
+                    mission_id=updated.mission_id,
+                    event="dlp_blocked",
+                    decision="pending_approval",
+                    reason="dlp_violation",
+                    details={"violations": list(dlp.violations)},
+                )
+                self.emit_notification(
+                    MissionNotification(
+                        event="dlp_blocked",
+                        mission=updated,
+                        violations=dlp.violations,
+                    )
+                )
+                return
+
+            if (
+                mission.mode == "auto"
+                and self._delivery is not None
+                and self._delivery.is_configured
+            ):
+                closed_reason = self.check_deterministic_limits(mission)
+                if closed_reason is not None:
+                    self.close_for_limit(mission, closed_reason)
+                    return
+                if is_within_quiet_hours(mission.quiet_hours, self._now_fn()):
+                    self._store.update_mission(
+                        mission.profile,
+                        mission.mission_id,
+                        lambda m: replace(m, pending_reply=decision.reply_text),
+                    )
+                    logger.info(
+                        "mission_reply_deferred_quiet_hours mission_id=%s",
+                        mission.mission_id,
+                    )
+                    self.audit(
+                        mission.profile,
+                        mission_id=mission.mission_id,
+                        event="quiet_hours_deferred",
+                        decision="defer",
+                        reason="within_quiet_hours",
+                    )
+                    return
+                try:
+                    self.deliver_outbound_reply(
+                        mission, decision.reply_text, source="auto"
+                    )
+                    return
+                except MissionDeliveryError as exc:
+                    logger.warning(
+                        "mission_auto_delivery_failed mission_id=%s status_code=%s",
+                        mission.mission_id,
+                        exc.status_code,
+                    )
+                    self.audit(
+                        mission.profile,
+                        mission_id=mission.mission_id,
+                        event="delivery_failed",
+                        decision="pending_approval",
+                        reason="auto_delivery_error",
+                        details={"status_code": exc.status_code},
+                    )
+
+            updated = self._store.update_mission(
+                mission.profile,
+                mission.mission_id,
+                lambda m: replace(
+                    m,
+                    status="pending_approval",
+                    pending_reply=decision.reply_text,
+                    pending_question=None,
+                ),
+            )
+            logger.info(
+                "mission_eval_decision mission_id=%s action=reply dlp_ok=True mode=%s",
+                updated.mission_id,
+                updated.mode,
+            )
+            self.audit(
+                updated.profile,
+                mission_id=updated.mission_id,
+                event="evaluation",
+                decision="pending_approval",
+                reason="approval_required",
+            )
+            self.emit_notification(
+                MissionNotification(event="pending_approval", mission=updated)
+            )
+
+    def emit_notification(self, notification: MissionNotification) -> None:
+        if self._on_notify is None:
+            return
+        try:
+            self._on_notify(notification)
+        except Exception as exc:  # noqa: BLE001 - notification failure never breaks state
+            logger.warning(
+                "mission_notify_failed mission_id=%s event=%s error_type=%s",
+                notification.mission.mission_id,
+                notification.event,
+                type(exc).__name__,
+            )

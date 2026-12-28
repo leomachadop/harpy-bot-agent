@@ -272,6 +272,16 @@ services:
       # writes shutdown-request.json / cancel-request.json for the host
       # power_watcher; hermes never mounts it.
       HARPY_POWER_DIR: /run/harpy-power
+      # Optional provider-agnostic conversation missions engine (disabled when
+      # HARPY_MISSIONS_WEBHOOK_SECRET is empty).
+      HARPY_MISSIONS_WEBHOOK_SECRET: ${HARPY_MISSIONS_WEBHOOK_SECRET:-}
+      HARPY_MISSIONS_OUTBOUND_URL: ${HARPY_MISSIONS_OUTBOUND_URL:-}
+      HARPY_MISSIONS_OUTBOUND_AUTH_HEADER: ${HARPY_MISSIONS_OUTBOUND_AUTH_HEADER:-}
+      HARPY_MISSIONS_OUTBOUND_AUTH_VALUE: ${HARPY_MISSIONS_OUTBOUND_AUTH_VALUE:-}
+      HARPY_MISSIONS_OUTBOUND_TIMEOUT_SECONDS: ${HARPY_MISSIONS_OUTBOUND_TIMEOUT_SECONDS:-15}
+      HARPY_MISSIONS_DEBOUNCE_SECONDS: ${HARPY_MISSIONS_DEBOUNCE_SECONDS:-45}
+      HARPY_MISSIONS_DEFAULT_PROFILE: ${HARPY_MISSIONS_DEFAULT_PROFILE:-admin}
+      HARPY_MISSIONS_SCHEDULER_INTERVAL_SECONDS: ${HARPY_MISSIONS_SCHEDULER_INTERVAL_SECONDS:-60}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - ./state:/state
@@ -283,6 +293,12 @@ services:
       # Read-only: Hermes home / generated media (image_gen, downloads, caches)
       # so MEDIA:/opt/data/... directives can be uploaded to Telegram.
       - hermes_data:/opt/data:ro
+    networks:
+      # default: talks to hermes:8642 and serves MCP on worker:8787.
+      # harpy_addons: allows messaging add-ons to POST /webhooks/missions and
+      # lets the worker deliver outbound mission messages to add-on endpoints.
+      - default
+      - harpy_addons
     healthcheck:
       test: ["CMD", "python", "-m", "worker.healthcheck"]
       interval: 30s

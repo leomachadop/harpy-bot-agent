@@ -28,12 +28,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from worker.channels import TOOL_NAMES, ChannelToolError, tool_schemas
+from worker.mission_tools import MISSION_TOOL_NAMES, mission_tool_schemas
 
 logger = logging.getLogger("worker.mcp")
 
 MCP_SERVER_NAME = "harpy-channels"
 MCP_SERVER_VERSION = "1.0.0"
 MCP_PATH = "/mcp"
+MISSIONS_WEBHOOK_PATH = "/webhooks/missions"
+MISSION_WEBHOOK_SECRET_HEADER = "X-Mission-Webhook-Secret"
 HANDSHAKE_PROTOCOL_VERSIONS: tuple[str, ...] = (
     "2025-11-25",
     "2025-06-18",
@@ -59,6 +62,9 @@ class ChannelToolsMcpServer:
         port: int,
         tools: Any,
         profile_tokens: Mapping[str, str],
+        mission_engine: Any | None = None,
+        mission_webhook_secret: str = "",
+        mission_tools: Any | None = None,
     ) -> None:
         self._host = host
         self._port = int(port)
@@ -68,6 +74,9 @@ class ChannelToolsMcpServer:
             for profile, token in profile_tokens.items()
             if token
         ]
+        self._mission_engine = mission_engine
+        self._mission_webhook_secret = str(mission_webhook_secret or "").strip()
+        self._mission_tools = mission_tools
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -95,6 +104,9 @@ class ChannelToolsMcpServer:
             httpd.server_close()
         if thread is not None:
             thread.join(timeout=5.0)
+        stop_missions = getattr(self._mission_engine, "stop", None)
+        if callable(stop_missions):
+            stop_missions()
 
     def profile_for_token(self, token: str) -> str | None:
         if not token:
@@ -106,8 +118,36 @@ class ChannelToolsMcpServer:
                 matched = profile
         return matched
 
+    def advertised_tool_schemas(self) -> list[dict[str, Any]]:
+        schemas = list(tool_schemas())
+        if self._mission_tools is not None:
+            schemas.extend(mission_tool_schemas())
+        return schemas
+
+    def is_known_tool(self, name: str) -> bool:
+        if name in TOOL_NAMES:
+            return True
+        return self._mission_tools is not None and name in MISSION_TOOL_NAMES
+
     def call_tool(self, name: str, arguments: Mapping[str, Any], *, profile: str) -> str:
+        if self._mission_tools is not None and name in MISSION_TOOL_NAMES:
+            return self._mission_tools.call(name, arguments, profile=profile)
         return self._tools.call(name, arguments, profile=profile)
+
+    @property
+    def mission_webhook_enabled(self) -> bool:
+        return self._mission_engine is not None and bool(self._mission_webhook_secret)
+
+    def verify_mission_webhook_secret(self, provided: str) -> bool:
+        if not self._mission_webhook_secret or not provided:
+            return False
+        return hmac.compare_digest(
+            provided.encode("utf-8"),
+            self._mission_webhook_secret.encode("utf-8"),
+        )
+
+    def handle_mission_webhook(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._mission_engine.handle_inbound(payload)
 
 
 class _McpHttpServer(ThreadingHTTPServer):
@@ -177,7 +217,11 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
         self._send_empty(405, {"Allow": "POST"})
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib naming
-        if self.path.split("?", 1)[0] != MCP_PATH:
+        path = self.path.split("?", 1)[0]
+        if path == MISSIONS_WEBHOOK_PATH:
+            self._handle_mission_webhook()
+            return
+        if path != MCP_PATH:
             self._send_empty(404)
             return
         profile = self._authorized_profile()
@@ -233,7 +277,11 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
         elif method == "tools/list":
             self._send_json(
                 200,
-                {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tool_schemas()}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {"tools": self.server.mcp.advertised_tool_schemas()},
+                },
             )
         elif method == "tools/call":
             self._handle_tools_call(request_id, params, profile)
@@ -250,7 +298,7 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
         if not isinstance(name, str) or not isinstance(arguments, dict):
             self._jsonrpc_error(200, request_id, JSONRPC_INVALID_PARAMS, "Invalid params")
             return
-        if name not in TOOL_NAMES:
+        if not self.server.mcp.is_known_tool(name):
             self._jsonrpc_error(200, request_id, JSONRPC_INVALID_PARAMS, "Unknown tool")
             return
         try:
@@ -281,6 +329,45 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
             logger.info("mcp_tool_call tool=%s profile=%s outcome=ok", name, profile)
             result = {"content": [{"type": "text", "text": text}], "isError": False}
         self._send_json(200, {"jsonrpc": "2.0", "id": request_id, "result": result})
+
+
+    def _handle_mission_webhook(self) -> None:
+        if not self.server.mcp.mission_webhook_enabled:
+            self._send_json(503, {"error": "missions_webhook_disabled"})
+            return
+        provided = (self.headers.get(MISSION_WEBHOOK_SECRET_HEADER) or "").strip()
+        if not self.server.mcp.verify_mission_webhook_secret(provided):
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._send_json(400, {"error": "invalid_request"})
+            return
+        if length > MAX_REQUEST_BYTES:
+            self._send_empty(413)
+            return
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self._send_json(400, {"error": "invalid_json"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"error": "invalid_payload"})
+            return
+        try:
+            result = self.server.mcp.handle_mission_webhook(payload)
+        except Exception as exc:  # noqa: BLE001 - never leak internals to webhook caller
+            logger.warning(
+                "mission_webhook_failed error_type=%s",
+                type(exc).__name__,
+            )
+            self._send_json(500, {"error": "internal_error"})
+            return
+        self._send_json(200, result)
 
 
 def _initialize_result(params: Mapping[str, Any]) -> dict[str, Any]:
