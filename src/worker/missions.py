@@ -37,7 +37,14 @@ MISSIONS_FILE_MODE = 0o600
 
 MISSION_MODES: frozenset[str] = frozenset({"approve", "auto"})
 MISSION_STATUSES: frozenset[str] = frozenset(
-    {"active", "pending_approval", "waiting_owner", "paused", "closed"}
+    {
+        "active",
+        "pending_approval",
+        "waiting_owner",
+        "paused",
+        "scheduled",
+        "closed",
+    }
 )
 HISTORY_ROLES: frozenset[str] = frozenset({"contact", "outbound", "owner"})
 
@@ -127,6 +134,14 @@ class Mission:
     followup_count: int = 0
     followup_template: str | None = None
     last_followup_at: str | None = None
+    # Scheduled start (optional). ``start_at`` is stored normalized to UTC (``Z``).
+    start_at: str | None = None
+    scheduled_initial_message: str | None = None
+    # True while an automatic activation send is in flight; a restart that finds
+    # it set fails closed to ``pending_approval`` instead of sending again.
+    activation_dispatch_claimed: bool = False
+    # True once a scheduled mission has been activated (or closed before start).
+    schedule_activated: bool = False
 
 
 def utc_now_iso(now: datetime | None = None) -> str:
@@ -149,6 +164,29 @@ def parse_iso_utc(raw: str) -> datetime:
     dt = datetime.fromisoformat(normalized)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+
+
+def parse_iso_with_offset(raw: str) -> datetime:
+    """Parse an ISO-8601 timestamp that carries an explicit UTC offset.
+
+    Unlike :func:`parse_iso_utc`, naive timestamps (no ``Z`` or ``+HH:MM``) are
+    rejected so a scheduled start is never silently interpreted in the wrong
+    timezone. Returns a timezone-aware UTC ``datetime``.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("empty timestamp")
+    normalized = raw.strip()
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        raise ValueError("invalid timestamp") from None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError("timestamp missing timezone offset")
     return dt.astimezone(timezone.utc)
 
 
@@ -204,6 +242,10 @@ def mission_to_dict(mission: Mission) -> dict[str, Any]:
         "followup_count": mission.followup_count,
         "followup_template": mission.followup_template,
         "last_followup_at": mission.last_followup_at,
+        "start_at": mission.start_at,
+        "scheduled_initial_message": mission.scheduled_initial_message,
+        "activation_dispatch_claimed": mission.activation_dispatch_claimed,
+        "schedule_activated": mission.schedule_activated,
     }
 
 
@@ -359,6 +401,21 @@ def parse_mission(raw: Any) -> Mission:
     followup_template = _optional_str(raw, "followup_template")
     last_followup_at = _optional_str(raw, "last_followup_at")
 
+    # Optional scheduled-start fields; absent in files written before this feature.
+    start_at = _optional_str(raw, "start_at")
+    if start_at is not None:
+        try:
+            parse_iso_utc(start_at)
+        except ValueError:
+            raise MissionStoreError("invalid_start_at") from None
+    scheduled_initial_message = _optional_str(raw, "scheduled_initial_message")
+    claimed_raw = raw.get("activation_dispatch_claimed", False)
+    if not isinstance(claimed_raw, bool):
+        raise MissionStoreError("invalid_activation_dispatch_claimed")
+    activated_raw = raw.get("schedule_activated", False)
+    if not isinstance(activated_raw, bool):
+        raise MissionStoreError("invalid_schedule_activated")
+
     return Mission(
         mission_id=mission_id,
         profile=profile,
@@ -391,6 +448,10 @@ def parse_mission(raw: Any) -> Mission:
         followup_count=followup_count,
         followup_template=followup_template,
         last_followup_at=last_followup_at,
+        start_at=start_at,
+        scheduled_initial_message=scheduled_initial_message,
+        activation_dispatch_claimed=claimed_raw,
+        schedule_activated=activated_raw,
     )
 
 
@@ -499,8 +560,13 @@ class MissionStore:
         max_followups: int = 0,
         followup_template: str | None = None,
         mission_id: str | None = None,
+        start_at: str | None = None,
+        scheduled_initial_message: str | None = None,
+        status: str = "active",
     ) -> Mission:
         """Create and persist a new mission atomically."""
+        if status not in ("active", "scheduled"):
+            raise MissionStoreError("invalid_status")
         path = self.path_for(profile)
         now_iso = utc_now_iso(self._now_fn())
         candidate_id = (mission_id or f"m-{secrets.token_hex(4)}").strip()
@@ -526,7 +592,7 @@ class MissionStore:
                     "allowed_facts": list(allowed_facts),
                     "done_criteria": done_criteria,
                     "mode": mode,
-                    "status": "active",
+                    "status": status,
                     "origin_chat_id": origin_chat_id,
                     "origin_thread_id": origin_thread_id,
                     "deadline_at": deadline_at,
@@ -548,6 +614,10 @@ class MissionStore:
                     "followup_count": 0,
                     "followup_template": followup_template,
                     "last_followup_at": None,
+                    "start_at": start_at,
+                    "scheduled_initial_message": scheduled_initial_message,
+                    "activation_dispatch_claimed": False,
+                    "schedule_activated": False,
                 }
             )
             return [*missions, new_mission], new_mission
