@@ -854,6 +854,79 @@ class TelegramClient:
         form_data = {key: str(value) for key, value in payload.items()}
         self._post_file(method, form_data, field_name, path)
 
+
+    def send_formatted_message(
+        self,
+        chat_id: int,
+        html_text: str,
+        *,
+        plain_fallback: str,
+        message_thread_id: int | None = None,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> int | None:
+        """Send an HTML-formatted mission notification, falling back to plain text on error.
+
+        Scoped strictly to mission notifications so regular bot replies stay plain text.
+        Returns the Telegram message_id of the sent message when available.
+        """
+        html_body = _truncate_for_telegram(html_text)
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": html_body,
+            "parse_mode": "HTML",
+            "link_preview_options": {"is_disabled": True},
+        }
+        _attach_thread(payload, message_thread_id)
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        try:
+            result = self._post("sendMessage", payload)
+            return _extract_message_id(result)
+        except TelegramError:
+            logger.warning("telegram_html_send_failed fallback=plain_text")
+
+        plain_body = _truncate_for_telegram(plain_fallback)
+        fallback_payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": plain_body,
+            "link_preview_options": {"is_disabled": True},
+        }
+        _attach_thread(fallback_payload, message_thread_id)
+        if reply_markup is not None:
+            fallback_payload["reply_markup"] = reply_markup
+        result = self._post("sendMessage", fallback_payload)
+        return _extract_message_id(result)
+
+    def answer_callback_query(
+        self,
+        callback_query_id: str,
+        text: str | None = None,
+        *,
+        show_alert: bool = False,
+    ) -> None:
+        """Acknowledge an inline-button callback query."""
+        payload: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text[:200]
+        if show_alert:
+            payload["show_alert"] = True
+        self._post("answerCallbackQuery", payload)
+
+    def edit_message_reply_markup(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> None:
+        """Update or remove inline buttons on a previously sent Telegram message."""
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reply_markup": reply_markup if reply_markup is not None else {"inline_keyboard": []},
+        }
+        self._post("editMessageReplyMarkup", payload)
+
     def create_forum_topic(self, chat_id: int, name: str) -> int:
         """Create a forum topic with ``createForumTopic`` and return its thread id."""
         if (
@@ -975,3 +1048,19 @@ def _retry_after_seconds(response: httpx.Response) -> float:
     if isinstance(retry_after, bool) or not isinstance(retry_after, (int, float)):
         return 1.0
     return float(min(max(retry_after, 0.0), 120.0))
+
+
+def _extract_message_id(response: dict[str, Any]) -> int | None:
+    result = response.get("result")
+    if isinstance(result, dict):
+        mid = result.get("message_id")
+        if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0:
+            return mid
+    return None
+
+
+def _truncate_for_telegram(text: str, limit: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> str:
+    if utf16_length(text) <= limit:
+        return text
+    chunks = split_message(text, limit=limit - 3)
+    return (chunks[0] + "...") if chunks else text[: limit - 3] + "..."

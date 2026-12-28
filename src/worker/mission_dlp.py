@@ -171,3 +171,72 @@ def _overlaps(span: tuple[int, int], others: Sequence[tuple[int, int]]) -> bool:
         if start < other_end and other_start < end:
             return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Deterministic commitment guard (used by hybrid mode)
+# ---------------------------------------------------------------------------
+
+import unicodedata
+
+
+@dataclass(frozen=True)
+class CommitmentGuardResult:
+    """Result of the deterministic commitment/high-risk reply guard."""
+
+    triggered: bool
+    reasons: tuple[str, ...] = ()
+
+
+def _normalize_for_guard(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", stripped).strip()
+
+
+_COMMITMENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "appointment_commitment",
+        re.compile(
+            r"\b(?:agendad[oa]s?|agendamento|agendar\s+para|confirmo|confirmad[oa]s?|confirmacao|"
+            r"pode\s+confirmar|pode\s+marcar|marcad[oa]|pode\s+reservar|reservo|reservad[oa]|"
+            r"confirmed|i\s+confirm|booked|scheduled\s+for)\b"
+        ),
+    ),
+    (
+        "acceptance_commitment",
+        re.compile(
+            r"\b(?:aceito|fechado|combinado|fechar\s+contrato|vou\s+contratar|"
+            r"i\s+accept|agreed|deal)\b"
+        ),
+    ),
+    (
+        "payment_commitment",
+        re.compile(
+            r"\b(?:pix|pagamento|pagar|pago|transferencia|boleto|cartao|"
+            r"conta\s+bancaria|dados\s+bancarios|payment|wire\s+transfer|"
+            r"bank\s+transfer|credit\s+card|debit\s+card)\b"
+        ),
+    ),
+    (
+        "personal_data_mention",
+        re.compile(r"\b(?:cpf|rg|cnpj|endereco|cep|ssn|address|zip\s+code)\b"),
+    ),
+)
+
+
+def inspect_commitment_guard(text: str) -> CommitmentGuardResult:
+    """Deterministically flag replies that imply a commitment, payment, or personal data.
+
+    Accent-insensitive and case-insensitive across pt-BR and English. When
+    triggered in hybrid mode, the worker forces pending_approval
+    regardless of the evaluator risk_level classification.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return CommitmentGuardResult(triggered=False, reasons=())
+    normalized = _normalize_for_guard(text)
+    reasons: list[str] = []
+    for label, pattern in _COMMITMENT_PATTERNS:
+        if pattern.search(normalized) is not None:
+            reasons.append(label)
+    return CommitmentGuardResult(triggered=bool(reasons), reasons=tuple(reasons))

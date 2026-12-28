@@ -48,6 +48,15 @@ class Attachment:
 
 
 @dataclass(frozen=True)
+class CallbackQueryContext:
+    """Validated inline-button callback query forwarded from Telegram."""
+
+    callback_query_id: str
+    data: str
+    message_id: int | None = None
+
+
+@dataclass(frozen=True)
 class ReplyContext:
     """One-level context of the message the sender directly replied to."""
 
@@ -80,6 +89,7 @@ class IncomingMessage:
     message_thread_id: int | None = None
     attachments: tuple[Attachment, ...] = ()
     reply_to: ReplyContext | None = None
+    callback_query: CallbackQueryContext | None = None
 
     def __post_init__(self) -> None:
         if not self.telegram_user_id:
@@ -116,7 +126,12 @@ def parse_payload(body: str | bytes | None) -> IncomingMessage:
 
     chat_id = _require_int(data.get("chat_id"), "invalid_chat_id")
     from_id = _require_int(data.get("from_id"), "invalid_from_id")
-    message_id = _require_int(data.get("message_id"), "invalid_message_id")
+    callback_query = _parse_callback_query(data.get("callback_query"), data.get("raw_update"))
+    raw_msg_id = data.get("message_id")
+    if callback_query is not None and raw_msg_id is None:
+        message_id = callback_query.message_id or 0
+    else:
+        message_id = _require_int(raw_msg_id, "invalid_message_id")
     message_thread_id = _parse_optional_thread_id(data.get("message_thread_id"))
 
     raw_telegram_user_id = data.get("telegram_user_id")
@@ -135,7 +150,7 @@ def parse_payload(body: str | bytes | None) -> IncomingMessage:
     else:
         raise PayloadError("invalid_text")
     attachments = _parse_attachments(data.get("attachments"))
-    if not text.strip() and not attachments:
+    if not text.strip() and not attachments and callback_query is None:
         raise PayloadError("invalid_text")
 
     raw_update = data.get("raw_update")
@@ -156,6 +171,7 @@ def parse_payload(body: str | bytes | None) -> IncomingMessage:
         message_thread_id=message_thread_id,
         attachments=attachments,
         reply_to=reply_to,
+        callback_query=callback_query,
     )
 
 
@@ -283,4 +299,31 @@ def _parse_reply_to(raw: Any) -> ReplyContext | None:
         source=source,
         text=text,
         media=media,
+    )
+
+
+def _parse_callback_query(raw: Any, raw_update: Any) -> CallbackQueryContext | None:
+    """Parse an optional inline-button callback_query object from the v=1 payload."""
+    source = raw if isinstance(raw, dict) else None
+    if source is None and isinstance(raw_update, dict):
+        maybe = raw_update.get("callback_query")
+        if isinstance(maybe, dict):
+            source = maybe
+    if source is None:
+        return None
+    cb_id = source.get("callback_query_id") or source.get("id")
+    cb_data = source.get("data")
+    if not isinstance(cb_id, str) or not cb_id.strip():
+        raise PayloadError("invalid_callback_query")
+    if not isinstance(cb_data, str) or not cb_data.strip():
+        raise PayloadError("invalid_callback_query")
+    msg_id = source.get("message_id")
+    if msg_id is None and isinstance(source.get("message"), dict):
+        msg_id = source["message"].get("message_id")
+    if msg_id is not None and (isinstance(msg_id, bool) or not isinstance(msg_id, int) or msg_id <= 0):
+        msg_id = None
+    return CallbackQueryContext(
+        callback_query_id=cb_id.strip(),
+        data=cb_data.strip(),
+        message_id=msg_id,
     )

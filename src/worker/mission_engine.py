@@ -26,10 +26,11 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
-from worker.config import PROFILE_NAMES
+from worker.config import DEFAULT_MISSIONS_DISPLAY_TIMEZONE, PROFILE_NAMES
 from worker.mission_delivery import MissionDeliveryClient, MissionDeliveryError
-from worker.mission_dlp import inspect_reply
+from worker.mission_dlp import inspect_commitment_guard, inspect_reply
 from worker.mission_evaluator import EvaluationDecision, MissionEvaluator
+from worker.mission_suggestions import sanitize_follow_up_suggestions, suggestion_timezone
 from worker.missions import (
     DEFAULT_MISSION_CHANNEL,
     MAX_HISTORY_ENTRIES,
@@ -38,6 +39,7 @@ from worker.missions import (
     MissionAuditLog,
     MissionHistoryEntry,
     MissionStore,
+    hash_opening_message,
     is_within_quiet_hours,
     parse_iso_utc,
     utc_now_iso,
@@ -71,6 +73,8 @@ class MissionNotification:
     event: str
     mission: Mission
     violations: tuple[str, ...] = ()
+    guard_reasons: tuple[str, ...] = ()
+    group_members: tuple[Mission, ...] = ()
 
 
 def _first_str(mapping: Mapping[str, Any], *keys: str) -> str:
@@ -159,6 +163,9 @@ class MissionEngine:
         default_channel: str = DEFAULT_MISSION_CHANNEL,
         on_notify: Callable[[MissionNotification], None] | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        telegram_state: Any | None = None,
+        owner_takeover_on_from_me: bool = False,
+        display_timezone: str = DEFAULT_MISSIONS_DISPLAY_TIMEZONE,
     ) -> None:
         self._store = store
         self._evaluator = evaluator
@@ -169,6 +176,11 @@ class MissionEngine:
         self._default_channel = default_channel
         self._on_notify = on_notify
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self._telegram_state = telegram_state
+        self._owner_takeover_on_from_me = bool(owner_takeover_on_from_me)
+        self.display_timezone = display_timezone
+        self._notified_groups_mem: set[str] = set()
+        self._group_lock = threading.Lock()
 
         self._debounce_lock = threading.Lock()
         self._timers: dict[tuple[str, str], threading.Timer] = {}
@@ -190,6 +202,10 @@ class MissionEngine:
     @property
     def audit_log(self) -> MissionAuditLog | None:
         return self._audit
+
+    @property
+    def telegram_state(self) -> Any | None:
+        return self._telegram_state
 
     def stop(self) -> None:
         """Cancel all pending debounce timers cleanly."""
@@ -239,6 +255,10 @@ class MissionEngine:
         if msg is None:
             return {"status": "ignored", "reason": "unsupported_event"}
         if msg.from_me:
+            if self._owner_takeover_on_from_me and not msg.is_group and msg.chat_id and msg.text:
+                takeover = self._handle_owner_takeover(msg)
+                if takeover is not None:
+                    return takeover
             return {"status": "ignored", "reason": "from_me"}
         if msg.is_group:
             return {"status": "ignored", "reason": "group_chat"}
@@ -382,7 +402,7 @@ class MissionEngine:
             decision="auto_close",
             reason=reason,
         )
-        self.emit_notification(MissionNotification(event="closed", mission=closed))
+        self.notify_mission_closed(closed)
         return closed
 
     def deliver_outbound_reply(
@@ -405,7 +425,11 @@ class MissionEngine:
         sent_ts = utc_now_iso(self._now_fn())
         entry = MissionHistoryEntry(role="outbound", text=text, ts=sent_ts)
 
+        closed_by_intent = False
+
         def _record_sent(current: Mission) -> Mission:
+            nonlocal closed_by_intent
+            closed_by_intent = False
             updates: dict[str, Any] = {
                 "status": "active",
                 "outbound_count": current.outbound_count + 1,
@@ -417,6 +441,13 @@ class MissionEngine:
             if mark_followup:
                 updates["followup_count"] = current.followup_count + 1
                 updates["last_followup_at"] = sent_ts
+            if current.pending_close_reason:
+                closed_by_intent = True
+                updates["status"] = "closed"
+                updates["close_reason"] = current.pending_close_reason
+                updates["close_summary"] = current.pending_close_summary or "Missão encerrada."
+                updates["pending_close_reason"] = None
+                updates["pending_close_summary"] = None
             return replace(current, **updates)
 
         updated = self._store.update_mission(mission.profile, mission.mission_id, _record_sent)
@@ -427,10 +458,21 @@ class MissionEngine:
             decision=source,
             details={"outbound_count": updated.outbound_count},
         )
+        if closed_by_intent:
+            self.audit(
+                updated.profile,
+                mission_id=updated.mission_id,
+                event="mission_closed",
+                decision="reply_and_close",
+                reason=updated.close_reason or "closed",
+            )
+            self.notify_mission_closed(
+                updated, auto_sent=(source in ("hybrid_auto", "auto_deferred") and updated.mode == "hybrid")
+            )
         return updated
 
     def dispatch_initial_message(
-        self, mission: Mission, text: str
+        self, mission: Mission, text: str, *, check_commitments: bool = False
     ) -> tuple[Mission, str, tuple[str, ...]]:
         """Send an owner-requested opening message for a freshly created mission.
 
@@ -461,6 +503,27 @@ class MissionEngine:
                 )
             )
             return updated, "dlp_blocked", dlp.violations
+
+        if check_commitments:
+            guard = inspect_commitment_guard(text)
+            if guard.triggered:
+                updated = self._hold_initial_message(mission, text)
+                self.audit(
+                    updated.profile,
+                    mission_id=updated.mission_id,
+                    event="initial_message_commitment_held",
+                    decision="pending_approval",
+                    reason="commitment_guard",
+                    details={"guard_reasons": list(guard.reasons)},
+                )
+                self.emit_notification(
+                    MissionNotification(
+                        event="pending_approval",
+                        mission=updated,
+                        guard_reasons=guard.reasons,
+                    )
+                )
+                return updated, "commitment_held", ()
 
         failure_reason = ""
         status_code: int | None = None
@@ -601,10 +664,111 @@ class MissionEngine:
             self.close_for_limit(mission, closed_reason)
             return
 
-        decision = self._evaluator.evaluate(mission, new_messages)
+        if isinstance(self._evaluator, MissionEvaluator):
+            decision = self._evaluator.evaluate(mission, new_messages, now=self.now())
+        else:
+            decision = self._evaluator.evaluate(mission, new_messages)
         self._apply_decision(mission, decision)
 
+    def _handle_owner_takeover(self, msg: InboundMissionMessage) -> dict[str, Any] | None:
+        mission = self._store.find_active_by_chat(msg.profile, msg.chat_id)
+        if mission is None or mission.status not in ("active", "pending_approval", "waiting_owner"):
+            return None
+        for entry in reversed(mission.history):
+            if entry.role == "outbound":
+                if entry.text.strip() == msg.text.strip():
+                    return {"status": "ignored", "reason": "from_me_echo", "mission_id": mission.mission_id}
+                break
+        entry_ts = msg.timestamp or utc_now_iso(self._now_fn())
+        entry = MissionHistoryEntry(
+            role="owner",
+            text=msg.text,
+            ts=entry_ts,
+            message_id=msg.message_id or None,
+        )
+
+        def _pause(current: Mission) -> Mission:
+            return replace(
+                current,
+                status="paused",
+                pending_reply=None,
+                pending_question=None,
+                pending_close_reason=None,
+                pending_close_summary=None,
+                history=(*current.history, entry)[-MAX_HISTORY_ENTRIES:],
+            )
+
+        updated = self._store.update_mission(msg.profile, mission.mission_id, _pause)
+        self.audit(
+            updated.profile,
+            mission_id=updated.mission_id,
+            event="owner_takeover",
+            decision="paused",
+            reason="from_me_outbound",
+        )
+        self.emit_notification(MissionNotification(event="owner_takeover", mission=updated))
+        return {"status": "paused", "reason": "owner_takeover", "mission_id": updated.mission_id}
+
+    def notify_mission_closed(self, closed: Mission, *, auto_sent: bool = False) -> None:
+        """Emit close notification and, when all members of a group are closed, a consolidated summary."""
+        if closed.group:
+            members = [
+                m for m in self._store.list_missions(closed.profile, include_closed=True)
+                if m.group == closed.group
+            ]
+            if len(members) > 1:
+                all_closed = all(m.status == "closed" for m in members)
+                has_pending_suggestions = any(s.status == "pending" for s in closed.suggestions)
+                if not all_closed:
+                    # Suppress routine per-mission close notices while sibling missions are still
+                    # running, unless there are actionable suggestions or a hybrid auto-send to show.
+                    if has_pending_suggestions or auto_sent:
+                        event = "hybrid_auto_sent_and_closed" if auto_sent else "closed"
+                        self.emit_notification(MissionNotification(event=event, mission=closed))
+                    return
+                if self._claim_group_summary(closed.profile, closed.group, [m.mission_id for m in members]):
+                    self.audit(
+                        closed.profile,
+                        mission_id=closed.mission_id,
+                        event="group_completed",
+                        decision="summary_sent",
+                        details={"group": closed.group, "member_count": len(members)},
+                    )
+                    self.emit_notification(
+                        MissionNotification(
+                            event="group_completed",
+                            mission=closed,
+                            group_members=tuple(members),
+                        )
+                    )
+                return
+        event = "hybrid_auto_sent_and_closed" if auto_sent else "closed"
+        self.emit_notification(MissionNotification(event=event, mission=closed))
+
+    def _claim_group_summary(self, profile: str, group: str, member_ids: list[str]) -> bool:
+        if self._telegram_state is not None:
+            return bool(
+                self._telegram_state.claim_group_summary(
+                    profile, group=group, member_ids=member_ids
+                )
+            )
+        sig = f"{profile}:{group}::" + ",".join(sorted(member_ids))
+        with self._group_lock:
+            if sig in self._notified_groups_mem:
+                return False
+            self._notified_groups_mem.add(sig)
+            return True
+
     def _apply_decision(self, mission: Mission, decision: EvaluationDecision) -> None:
+        if decision.suggestions:
+            decision = replace(
+                decision,
+                suggestions=sanitize_follow_up_suggestions(
+                    decision.suggestions,
+                    now=self.now(),
+                    tz_name=suggestion_timezone(mission, self.display_timezone),
+                ),
+            )
         if decision.action == "wait":
             logger.info("mission_eval_decision mission_id=%s action=wait", mission.mission_id)
             self.audit(
@@ -652,6 +816,9 @@ class MissionEngine:
                     close_summary=decision.summary,
                     pending_reply=None,
                     pending_question=None,
+                    pending_close_reason=None,
+                    pending_close_summary=None,
+                    suggestions=decision.suggestions or m.suggestions,
                 ),
             )
             logger.info(
@@ -665,11 +832,17 @@ class MissionEngine:
                 event="mission_closed",
                 decision="close",
                 reason=decision.close_reason or "closed",
+                details={"suggestion_count": len(updated.suggestions)} if updated.suggestions else None,
             )
-            self.emit_notification(MissionNotification(event="closed", mission=updated))
+            self.notify_mission_closed(updated)
             return
 
-        if decision.action == "reply" and decision.reply_text:
+        if decision.action in ("reply", "reply_and_close") and decision.reply_text:
+            is_close = decision.action == "reply_and_close"
+            pending_close_reason = decision.close_reason if is_close else None
+            pending_close_summary = decision.summary if is_close else None
+            suggestions = decision.suggestions if is_close else ()
+
             dlp = inspect_reply(decision.reply_text, mission.allowed_facts)
             if not dlp.ok:
                 updated = self._store.update_mission(
@@ -680,11 +853,15 @@ class MissionEngine:
                         status="pending_approval",
                         pending_reply=decision.reply_text,
                         pending_question=None,
+                        pending_close_reason=pending_close_reason,
+                        pending_close_summary=pending_close_summary,
+                        suggestions=suggestions or m.suggestions,
                     ),
                 )
                 logger.info(
-                    "mission_eval_decision mission_id=%s action=reply dlp_ok=False violations=%s",
+                    "mission_eval_decision mission_id=%s action=%s dlp_ok=False violations=%s",
                     updated.mission_id,
+                    decision.action,
                     ",".join(dlp.violations),
                 )
                 self.audit(
@@ -704,11 +881,25 @@ class MissionEngine:
                 )
                 return
 
-            if (
-                mission.mode == "auto"
-                and self._delivery is not None
-                and self._delivery.is_configured
-            ):
+            guard_reasons: tuple[str, ...] = ()
+            hold_reason = "approval_required"
+            auto_eligible = False
+
+            if mission.mode == "auto":
+                auto_eligible = self._delivery is not None and self._delivery.is_configured
+            elif mission.mode == "hybrid":
+                guard = inspect_commitment_guard(decision.reply_text)
+                if guard.triggered:
+                    guard_reasons = guard.reasons
+                    hold_reason = "hybrid_commitment_guard"
+                elif decision.risk_level != "low":
+                    hold_reason = "hybrid_high_risk"
+                elif self._delivery is not None and self._delivery.is_configured:
+                    auto_eligible = True
+                else:
+                    hold_reason = "delivery_not_configured"
+
+            if auto_eligible:
                 closed_reason = self.check_deterministic_limits(mission)
                 if closed_reason is not None:
                     self.close_for_limit(mission, closed_reason)
@@ -717,7 +908,13 @@ class MissionEngine:
                     self._store.update_mission(
                         mission.profile,
                         mission.mission_id,
-                        lambda m: replace(m, pending_reply=decision.reply_text),
+                        lambda m: replace(
+                            m,
+                            pending_reply=decision.reply_text,
+                            pending_close_reason=pending_close_reason,
+                            pending_close_summary=pending_close_summary,
+                            suggestions=suggestions or m.suggestions,
+                        ),
                     )
                     logger.info(
                         "mission_reply_deferred_quiet_hours mission_id=%s",
@@ -729,12 +926,31 @@ class MissionEngine:
                         event="quiet_hours_deferred",
                         decision="defer",
                         reason="within_quiet_hours",
+                        details={"reply_and_close": is_close} if is_close else None,
                     )
                     return
                 try:
-                    self.deliver_outbound_reply(
-                        mission, decision.reply_text, source="auto"
+                    if is_close:
+                        # Stage close intent atomically right before send so deliver_outbound_reply
+                        # closes the mission in the same write after delivery succeeds.
+                        mission = self._store.update_mission(
+                            mission.profile,
+                            mission.mission_id,
+                            lambda m: replace(
+                                m,
+                                pending_close_reason=pending_close_reason,
+                                pending_close_summary=pending_close_summary,
+                                suggestions=suggestions or m.suggestions,
+                            ),
+                        )
+                    source = "hybrid_auto" if mission.mode == "hybrid" else "auto"
+                    updated = self.deliver_outbound_reply(
+                        mission, decision.reply_text, source=source
                     )
+                    if mission.mode == "hybrid" and not is_close:
+                        self.emit_notification(
+                            MissionNotification(event="hybrid_auto_sent", mission=updated)
+                        )
                     return
                 except MissionDeliveryError as exc:
                     logger.warning(
@@ -750,6 +966,7 @@ class MissionEngine:
                         reason="auto_delivery_error",
                         details={"status_code": exc.status_code},
                     )
+                    hold_reason = "auto_delivery_error"
 
             updated = self._store.update_mission(
                 mission.profile,
@@ -759,22 +976,32 @@ class MissionEngine:
                     status="pending_approval",
                     pending_reply=decision.reply_text,
                     pending_question=None,
+                    pending_close_reason=pending_close_reason,
+                    pending_close_summary=pending_close_summary,
+                    suggestions=suggestions or m.suggestions,
                 ),
             )
             logger.info(
-                "mission_eval_decision mission_id=%s action=reply dlp_ok=True mode=%s",
+                "mission_eval_decision mission_id=%s action=%s dlp_ok=True mode=%s reason=%s",
                 updated.mission_id,
+                decision.action,
                 updated.mode,
+                hold_reason,
             )
             self.audit(
                 updated.profile,
                 mission_id=updated.mission_id,
                 event="evaluation",
                 decision="pending_approval",
-                reason="approval_required",
+                reason=hold_reason,
+                details={"guard_reasons": list(guard_reasons)} if guard_reasons else None,
             )
             self.emit_notification(
-                MissionNotification(event="pending_approval", mission=updated)
+                MissionNotification(
+                    event="pending_approval",
+                    mission=updated,
+                    guard_reasons=guard_reasons,
+                )
             )
 
     # ------------------------------------------------------------------
@@ -838,7 +1065,11 @@ class MissionEngine:
                     scheduled_initial_message=None,
                     activation_dispatch_claimed=False,
                 )
-            if current.mode == "approve":
+            is_preapproved = (
+                current.scheduled_initial_message_approved_hash is not None
+                and current.scheduled_initial_message_approved_hash == hash_opening_message(text)
+            )
+            if current.mode in ("approve", "hybrid") and not is_preapproved:
                 outcome = "staged"
                 return replace(
                     current,
@@ -896,7 +1127,7 @@ class MissionEngine:
                 reason=outcome,
                 details={"trigger": trigger, "was_scheduled": True},
             )
-            self.emit_notification(MissionNotification(event="closed", mission=updated))
+            self.notify_mission_closed(updated)
             return updated
 
         self.audit(
@@ -1054,6 +1285,7 @@ class MissionEngine:
                 pending_reply=None,
                 pending_question=None,
                 scheduled_initial_message=None,
+                scheduled_initial_message_approved_hash=None,
                 activation_dispatch_claimed=False,
                 history=(*current.history, entry)[-MAX_HISTORY_ENTRIES:],
             )

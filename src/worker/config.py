@@ -40,6 +40,8 @@ DEFAULT_MISSIONS_DEBOUNCE_SECONDS = 45.0
 DEFAULT_MISSIONS_OUTBOUND_TIMEOUT_SECONDS = 15.0
 DEFAULT_MISSIONS_DEFAULT_PROFILE = "admin"
 DEFAULT_MISSIONS_SCHEDULER_INTERVAL_SECONDS = 60.0
+DEFAULT_MISSIONS_NOTIFICATION_LANGUAGE = "pt-BR"
+DEFAULT_MISSIONS_DISPLAY_TIMEZONE = "America/Sao_Paulo"
 
 
 class ConfigError(Exception):
@@ -103,6 +105,9 @@ class Settings:
     missions_debounce_seconds: float = DEFAULT_MISSIONS_DEBOUNCE_SECONDS
     missions_default_profile: str = DEFAULT_MISSIONS_DEFAULT_PROFILE
     missions_scheduler_interval_seconds: float = DEFAULT_MISSIONS_SCHEDULER_INTERVAL_SECONDS
+    missions_notification_language: str = DEFAULT_MISSIONS_NOTIFICATION_LANGUAGE
+    missions_display_timezone: str = DEFAULT_MISSIONS_DISPLAY_TIMEZONE
+    missions_owner_takeover_on_from_me: bool = False
     log_level: str = "INFO"
 
     @classmethod
@@ -255,6 +260,20 @@ class Settings:
                 "HARPY_MISSIONS_SCHEDULER_INTERVAL_SECONDS",
                 DEFAULT_MISSIONS_SCHEDULER_INTERVAL_SECONDS,
                 minimum=1.0,
+            ),
+            missions_notification_language=_optional(
+                source,
+                "HARPY_MISSIONS_NOTIFICATION_LANGUAGE",
+                DEFAULT_MISSIONS_NOTIFICATION_LANGUAGE,
+            ),
+            missions_display_timezone=_optional(
+                source,
+                "HARPY_MISSIONS_DISPLAY_TIMEZONE",
+                DEFAULT_MISSIONS_DISPLAY_TIMEZONE,
+            ),
+            missions_owner_takeover_on_from_me=(
+                _optional(source, "HARPY_MISSIONS_OWNER_TAKEOVER_ON_FROM_ME", "false").lower()
+                in ("1", "true", "yes", "on")
             ),
             log_level=_optional(source, "LOG_LEVEL", "INFO").upper(),
         )

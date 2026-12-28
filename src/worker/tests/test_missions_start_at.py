@@ -265,7 +265,7 @@ def test_approve_mode_activation_stages_opening_for_approval(tmp_path):
     assert env.sent_out == []
     note = env.telegram.sent[-1]
     assert note["chat_id"] == -100777 and note["thread_id"] == 9
-    assert "awaiting your approval" in note["text"] and OPENING in note["text"]
+    assert "aguardando sua aprovação" in note["text"] and OPENING in note["text"]
     assert "scheduled_initial_message_staged" in env.events(mid)
 
     env.tools.call(APPROVE_MISSION_REPLY, {"mission_id": mid}, profile="admin")
@@ -302,7 +302,7 @@ def test_auto_mode_activation_sends_opening_once(tmp_path):
     assert m.outbound_count == 1
     assert len(env.sent_out) == 1 and env.sent_out[0]["text"] == OPENING
     assert "scheduled_initial_message_sent" in env.events(mid)
-    assert any("opening message was sent" in n["text"] for n in env.telegram.sent)
+    assert any("mensagem inicial enviada" in n["text"] for n in env.telegram.sent)
 
 
 def test_auto_mode_activation_dlp_recheck_fails_closed(tmp_path):
@@ -314,7 +314,7 @@ def test_auto_mode_activation_dlp_recheck_fails_closed(tmp_path):
     assert m.status == "pending_approval"
     assert m.pending_reply == CPF_OPENING
     assert env.sent_out == []
-    assert "sensitive-data filter" in env.telegram.sent[-1]["text"]
+    assert "filtro de dados sensíveis" in env.telegram.sent[-1]["text"]
 
 
 def test_approve_mode_activation_dlp_recheck_notifies_block(tmp_path):
@@ -324,7 +324,7 @@ def test_approve_mode_activation_dlp_recheck_notifies_block(tmp_path):
     env.scheduler.run_once()
     assert _get(env, mid).status == "pending_approval"
     assert env.sent_out == []
-    assert "sensitive-data filter" in env.telegram.sent[-1]["text"]
+    assert "filtro de dados sensíveis" in env.telegram.sent[-1]["text"]
 
 
 @pytest.mark.parametrize("delivery_status", [500, None])
@@ -337,7 +337,7 @@ def test_auto_mode_activation_delivery_failure_fails_closed(tmp_path, delivery_s
     assert m.status == "pending_approval"
     assert m.pending_reply == OPENING
     assert m.activation_dispatch_claimed is False
-    assert "could not be delivered" in env.telegram.sent[-1]["text"]
+    assert "não foi possível entregar" in env.telegram.sent[-1]["text"]
 
 
 def test_activation_without_opening_message_starts_and_notifies(tmp_path):
@@ -347,7 +347,7 @@ def test_activation_without_opening_message_starts_and_notifies(tmp_path):
     env.scheduler.run_once()
     assert _get(env, mid).status == "active"
     assert env.sent_out == []
-    assert "Scheduled mission started." in env.telegram.sent[-1]["text"]
+    assert "missão agendada iniciada" in env.telegram.sent[-1]["text"]
 
 
 # --- quiet hours --------------------------------------------------------------
@@ -371,7 +371,7 @@ def test_auto_activation_during_quiet_hours_defers_until_window_ends(tmp_path):
     assert m.status == "active"
     assert m.pending_reply == OPENING
     assert env.sent_out == []
-    assert "quiet hours" in env.telegram.sent[-1]["text"]
+    assert "horário silencioso" in env.telegram.sent[-1]["text"]
     env.scheduler.run_once()
     assert env.sent_out == []
 
@@ -454,7 +454,7 @@ def test_restart_after_deadline_closes_without_sending(tmp_path):
     assert m.status == "closed" and m.close_reason == "deadline_reached"
     assert restarted.sent_out == []
     assert len(restarted.telegram.sent) == 1
-    assert "deadline_reached" in restarted.telegram.sent[0]["text"]
+    assert "prazo encerrado" in restarted.telegram.sent[0]["text"]
     assert "mission_activated" not in restarted.events(mid)
 
 
@@ -643,7 +643,7 @@ def test_inbound_while_scheduled_records_and_notifies_without_evaluation(tmp_pat
     assert len(env.telegram.sent) == 1
     note = env.telegram.sent[0]
     assert note["thread_id"] == 9
-    assert "before the scheduled start" in note["text"] and "Hi, who is this?" in note["text"]
+    assert "antes do início agendado" in note["text"] and "Hi, who is this?" in note["text"]
     assert "inbound_while_scheduled" in env.events(mid)
 
     # Activation still happens at start_at and does not evaluate the earlier message.

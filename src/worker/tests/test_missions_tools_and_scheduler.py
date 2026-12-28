@@ -180,7 +180,7 @@ def test_mcp_mission_tools_full_approve_edit_reject_and_profile_isolation(tmp_pa
         assert len(telegram.sent) == 1
         assert telegram.sent[0]["chat_id"] == -100999
         assert telegram.sent[0]["thread_id"] == 42
-        assert "awaiting your approval" in telegram.sent[0]["text"]
+        assert "aguardando sua aprovação" in telegram.sent[0]["text"]
 
         # 5. approve_mission_reply with edited_text sends via delivery client and increments count.
         approved_res = _mcp_call(
@@ -224,7 +224,7 @@ def test_mcp_mission_tools_full_approve_edit_reject_and_profile_isolation(tmp_pa
             },
         )
         assert closed_res["result"]["isError"] is False
-        assert "Mission closed (owner_closed)" in telegram.sent[-1]["text"]
+        assert "missão encerrada (encerrada por você)" in telegram.sent[-1]["text"]
 
         # 8. Audit log recorded full lifecycle.
         entries = audit.read_entries("admin", mission_id=mission_id)
@@ -268,7 +268,7 @@ def test_answer_mission_escalation_adds_allowed_fact_and_reevaluates(tmp_path):
         )
         engine.handle_inbound({"chat_id": "contact-esc", "text": "Only blue in stock", "message_id": "e1"})
         assert store.get_mission("admin", mission.mission_id).status == "waiting_owner"
-        assert "Needs your input" in telegram.sent[-1]["text"]
+        assert "precisa da sua orientação" in telegram.sent[-1]["text"]
 
         # Next evaluator turn proposes reply using owner's new guidance.
         evaluator.decision = EvaluationDecision(action="reply", reply_text="Blue in size 41 works for me.")
@@ -367,7 +367,7 @@ def test_auto_mode_sends_when_dlp_passes_and_blocks_on_dlp_violation(tmp_path):
         blocked = store.get_mission("admin", mission.mission_id)
         assert blocked.status == "pending_approval"
         assert len(telegram.sent) == 1
-        assert "sensitive-data filter (cpf)" in telegram.sent[0]["text"]
+        assert "filtro de dados sensíveis (CPF)" in telegram.sent[0]["text"]
     finally:
         delivery.close()
 
@@ -502,7 +502,7 @@ def test_scheduler_followup_nudge_cap_and_deadline_autoclose(tmp_path):
         assert s3["closed_deadline"] == 1
         assert store.get_mission("admin", auto_m.mission_id).status == "closed"
         assert store.get_mission("admin", auto_m.mission_id).close_reason == "deadline_reached"
-        assert any("deadline_reached" in m["text"] for m in telegram.sent)
+        assert any("prazo encerrado" in m["text"] for m in telegram.sent)
         assert evaluator.calls == []
     finally:
         delivery.close()
@@ -666,7 +666,7 @@ def test_create_mission_initial_message_blocked_by_dlp_fails_closed(tmp_path):
         assert len(telegram.sent) == 1
         assert telegram.sent[0]["chat_id"] == -100555
         assert telegram.sent[0]["thread_id"] == 7
-        assert "blocked by sensitive-data filter" in telegram.sent[0]["text"]
+        assert "filtro de dados sensíveis" in telegram.sent[0]["text"]
 
         # The owner can approve the held opening message later via the existing flow.
         approved = json.loads(
@@ -735,7 +735,7 @@ def test_create_mission_initial_message_delivery_failure_fails_closed(tmp_path, 
         assert len(telegram.sent) == 1
         assert telegram.sent[0]["chat_id"] == -100555
         assert telegram.sent[0]["thread_id"] == 7
-        assert "could not be delivered" in telegram.sent[0]["text"]
+        assert "não foi possível entregar" in telegram.sent[0]["text"]
     finally:
         if delivery is not None:
             delivery.close()

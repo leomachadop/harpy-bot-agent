@@ -115,7 +115,9 @@ def _attachment_suffix(attachment: Attachment, file_path: Any) -> str:
     return _ATTACHMENT_SUFFIX_BY_MIME.get((attachment.mime_type or "").lower(), ".bin")
 
 
-def format_reply_context(reply: ReplyContext) -> str:
+def format_reply_context(
+    reply: ReplyContext, *, mission_id: str | None = None
+) -> str:
     """Render the replied-message reference block prepended before the user message."""
     author = "bot" if reply.from_is_bot else "user"
     lines = [
@@ -124,6 +126,8 @@ def format_reply_context(reply: ReplyContext) -> str:
         f"replied_message_id: {reply.message_id}",
         f"replied_source: {reply.source}",
     ]
+    if mission_id:
+        lines.append(f"replied_mission_id: {mission_id}")
     if reply.media:
         lines.append(f"replied_media: {reply.media}")
     text = truncate_reply_text(reply.text.strip())
@@ -335,6 +339,8 @@ class MessageProcessor:
         tool_contexts: Any | None = None,
         active_turns: ActiveTurnRegistry | None = None,
         stop_all_barrier: StopAllBarrier | None = None,
+        mission_telegram_state: Any | None = None,
+        mission_callbacks: Any | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
@@ -350,6 +356,8 @@ class MessageProcessor:
         self._tool_contexts = tool_contexts
         self._active_turns = active_turns
         self._stop_all_barrier = stop_all_barrier
+        self._mission_telegram_state = mission_telegram_state
+        self._mission_callbacks = mission_callbacks
         self._failures: dict[str, int] = {}
         self._activity_warned = False
 
@@ -384,6 +392,29 @@ class MessageProcessor:
             logger.info("message_discarded reason=stop_all profile=%s", profile)
             return "discarded_stop_all"
         self._touch_activity()
+
+        if incoming.callback_query is not None:
+            if self._mission_callbacks is not None:
+                try:
+                    self._mission_callbacks.handle_callback(incoming)
+                except Exception as exc:  # noqa: BLE001 - never crash poll loop
+                    logger.warning(
+                        "mission_callback_failed error_type=%s", type(exc).__name__
+                    )
+            self._delete(receipt_handle, context="callback_query")
+            self._failures.pop(sqs_message_id, None)
+            return "callback_handled"
+
+        if self._mission_callbacks is not None and not is_newtopic_command(incoming.text):
+            try:
+                if self._mission_callbacks.try_handle_pending_edit(incoming):
+                    self._delete(receipt_handle, context="mission_edit")
+                    self._failures.pop(sqs_message_id, None)
+                    return "mission_edit_handled"
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "mission_edit_intercept_failed error_type=%s", type(exc).__name__
+                )
 
         if is_newtopic_command(incoming.text):
             try:
@@ -454,8 +485,20 @@ class MessageProcessor:
                         topic,
                         extra_lines=extra_lines + attachment_lines,
                     )
+                    replied_mission_id: str | None = None
+                    if (
+                        incoming.reply_to is not None
+                        and self._mission_telegram_state is not None
+                    ):
+                        replied_mission_id = self._mission_telegram_state.lookup_message(
+                            profile,
+                            chat_id=incoming.chat_id,
+                            message_id=incoming.reply_to.message_id,
+                        )
                     reference_block = (
-                        format_reply_context(incoming.reply_to)
+                        format_reply_context(
+                            incoming.reply_to, mission_id=replied_mission_id
+                        )
                         if incoming.reply_to is not None
                         else ""
                     )

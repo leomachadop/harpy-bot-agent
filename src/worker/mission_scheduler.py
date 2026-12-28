@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 
 from worker.config import PROFILE_NAMES
 from worker.mission_delivery import MissionDeliveryError
-from worker.mission_dlp import inspect_reply
+from worker.mission_dlp import inspect_commitment_guard, inspect_reply
 from worker.mission_engine import MissionEngine, MissionNotification
 from worker.missions import (
     Mission,
@@ -160,10 +160,9 @@ class MissionScheduler:
             self._engine.close_for_limit(mission, "max_outbound_reached")
             return
 
-        # 2. Flush deferred quiet-hours auto-mode reply if queued.
+        # 2. Flush deferred quiet-hours reply if queued (auto, hybrid low-risk, or pre-approved opening).
         if (
-            mission.mode == "auto"
-            and mission.pending_reply
+            mission.pending_reply
             and self._engine.delivery is not None
             and self._engine.delivery.is_configured
         ):
@@ -188,11 +187,40 @@ class MissionScheduler:
                     )
                 )
                 return
+            if mission.mode == "hybrid":
+                guard = inspect_commitment_guard(mission.pending_reply)
+                if guard.triggered:
+                    staged = self._store.update_mission(
+                        mission.profile,
+                        mission.mission_id,
+                        lambda m: replace(m, status="pending_approval"),
+                    )
+                    self._engine.audit(
+                        staged.profile,
+                        mission_id=staged.mission_id,
+                        event="evaluation",
+                        decision="pending_approval",
+                        reason="deferred_hybrid_commitment_guard",
+                        details={"guard_reasons": list(guard.reasons)},
+                    )
+                    self._engine.emit_notification(
+                        MissionNotification(
+                            event="pending_approval",
+                            mission=staged,
+                            guard_reasons=guard.reasons,
+                        )
+                    )
+                    return
             try:
-                self._engine.deliver_outbound_reply(
+                was_closing = bool(mission.pending_close_reason)
+                updated = self._engine.deliver_outbound_reply(
                     mission, mission.pending_reply, source="auto_deferred"
                 )
                 stats["deferred_sent"] += 1
+                if mission.mode == "hybrid" and not was_closing:
+                    self._engine.emit_notification(
+                        MissionNotification(event="hybrid_auto_sent", mission=updated)
+                    )
             except MissionDeliveryError:
                 staged = self._store.update_mission(
                     mission.profile,
