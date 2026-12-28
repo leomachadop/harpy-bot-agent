@@ -7,6 +7,10 @@ Runs inside the worker process on a configurable interval:
 - Sends or stages deterministic follow-up nudges when an active mission has been
   silent longer than ``followup_after_hours`` (capped by ``max_followups`` and
   ``max_outbound_messages``, respecting ``quiet_hours``).
+- Activates ``scheduled`` missions whose persisted ``start_at`` is due, exactly
+  once. The loop ticks immediately on startup, so a start that passed while the
+  host was powered off is caught up as soon as the worker comes back. If the
+  deadline also passed, the mission is closed for deadline without sending.
 """
 
 from __future__ import annotations
@@ -87,6 +91,8 @@ class MissionScheduler:
             "deferred_sent": 0,
             "followups_sent": 0,
             "followups_staged": 0,
+            "scheduled_activated": 0,
+            "activations_recovered": 0,
         }
         now = self._now_fn()
         for profile in PROFILE_NAMES:
@@ -116,6 +122,32 @@ class MissionScheduler:
                 self._engine.close_for_limit(mission, "deadline_reached")
                 stats["closed_deadline"] += 1
                 return
+
+        # Scheduled start: activate once start_at is due. Missions whose start
+        # passed while the worker/host was off are caught up on the first tick
+        # after startup (the loop runs a tick immediately when started). A
+        # deadline that also passed was already handled above, without sending.
+        if mission.activation_dispatch_claimed:
+            if self._engine.recover_interrupted_activation(mission) is not None:
+                stats["activations_recovered"] += 1
+            return
+
+        if mission.status == "scheduled":
+            if mission.start_at is not None:
+                try:
+                    start = parse_iso_utc(mission.start_at)
+                except ValueError:
+                    start = None
+                if start is not None and now < start:
+                    return
+            if (
+                self._engine.activate_scheduled_mission(
+                    mission.profile, mission.mission_id, trigger="scheduler"
+                )
+                is not None
+            ):
+                stats["scheduled_activated"] += 1
+            return
 
         if mission.status != "active":
             return

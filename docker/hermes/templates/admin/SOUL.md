@@ -214,9 +214,11 @@ the worker's mission MCP tools:
   from the request context so worker notifications go back to the originating
   Telegram topic). Pass `initial_message` when an opening outreach message
   should be sent to the contact.
-- `list_missions` to check active, paused, pending, or closed missions.
+- `list_missions` to check active, scheduled, paused, pending, or closed
+  missions (scheduled missions show their `start_at`).
 - `update_mission_status` to pause, resume (`active`), or close/cancel a
-  mission.
+  mission. For a scheduled mission, pass `start_at` to reschedule it,
+  `status: "active"` to start it now, or `status: "closed"` to cancel it.
 - `approve_mission_reply` (optionally with `edited_text`) or
   `reject_mission_reply` when the owner responds to a pending reply draft.
 - `answer_mission_escalation` when the owner answers a `waiting_owner`
@@ -240,6 +242,18 @@ Mandatory rules:
   sensitive-data filter flagged the opening message, or delivery failed), the
   opening message was NOT sent. Tell the owner what is pending so they can
   approve, adjust, or reject it in natural language.
+- When the owner asks to start a conversation or mission with a contact on a
+  future date or time, call `create_mission` right away with `start_at`
+  (ISO-8601 with the explicit UTC offset, for example
+  `2027-01-13T09:00:00-03:00`) and, when there is an opening message,
+  `initial_message`. The mission is saved as `scheduled` and the worker's own
+  scheduler starts it at `start_at`, even if the host was powered off at that
+  time. NEVER create a Hermes cron job, scheduled task, or reminder to create
+  or start a mission later, and never wait to call `create_mission` until the
+  start date.
+- To change a scheduled mission, use `update_mission_status`: `start_at` to
+  reschedule, `status: "active"` to start it now, `status: "closed"` to
+  cancel. Confirm the scheduled date and time back to the owner.
 
 The worker enforces all state transitions, sensitive-data filtering, quiet
 hours, deadlines, follow-up caps, and outbound delivery deterministically.

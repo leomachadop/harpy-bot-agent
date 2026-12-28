@@ -12,6 +12,7 @@ import json
 import logging
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any
 
 from worker.channels import ChannelToolError, ToolContextRegistry
@@ -27,6 +28,9 @@ from worker.missions import (
     Mission,
     MissionStoreError,
     QuietHours,
+    parse_iso_utc,
+    parse_iso_with_offset,
+    utc_now_iso,
 )
 from worker.topics import TopicRegistry
 
@@ -86,6 +90,16 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
                     "channel": {"type": "string", "description": "Logical channel name (default: messaging)."},
                     "mode": {"type": "string", "enum": ["approve", "auto"], "description": "approve (default) or auto."},
                     "deadline_at": {"type": "string", "description": "Optional ISO-8601 UTC deadline."},
+                    "start_at": {
+                        "type": "string",
+                        "description": (
+                            "Optional scheduled start as ISO-8601 with an explicit timezone offset "
+                            "(e.g. 2027-01-13T09:00:00-03:00). Must be in the future and before "
+                            "deadline_at. The mission is stored as scheduled and the worker "
+                            "scheduler activates it at start_at (or on the next startup if the "
+                            "host was off), sending or staging initial_message then."
+                        ),
+                    },
                     "max_outbound_messages": {"type": "integer", "minimum": 1, "description": "Max outbound replies allowed."},
                     "quiet_hours": {
                         "type": "object",
@@ -108,7 +122,9 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
                             "creation. The worker runs the sensitive-data filter and delivers it. "
                             "If the filter flags it or delivery fails, the mission is kept in "
                             "pending_approval with this text as the pending reply for owner approval. "
-                            "Omit it to only start tracking replies."
+                            "Omit it to only start tracking replies. When start_at is in the future, the "
+                            "opening message is stored (and checked by the sensitive-data filter) "
+                            "and only sent or staged for approval when the mission starts."
                         ),
                     },
                     "origin_chat_id": {"type": "integer", "description": "Fallback Telegram chat_id when no tool_context_token is present."},
@@ -121,7 +137,7 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
         },
         {
             "name": LIST_MISSIONS,
-            "description": "List conversation missions for the current profile.",
+            "description": "List conversation missions for the current profile, including scheduled missions and their start_at.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -133,15 +149,26 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
         },
         {
             "name": UPDATE_MISSION_STATUS,
-            "description": "Pause, resume (active), or close/cancel an existing conversation mission.",
+            "description": (
+                "Pause, resume (active), or close/cancel an existing conversation mission. "
+                "For a scheduled mission: pass start_at to reschedule it, status active to "
+                "start it now, or status closed to cancel it."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "mission_id": {"type": "string"},
                     "status": {"type": "string", "enum": ["active", "paused", "closed"]},
                     "summary": {"type": "string", "description": "Optional summary when closing."},
+                    "start_at": {
+                        "type": "string",
+                        "description": (
+                            "New scheduled start for a scheduled mission, ISO-8601 with an "
+                            "explicit timezone offset. Must be in the future and before deadline_at."
+                        ),
+                    },
                 },
-                "required": ["mission_id", "status"],
+                "required": ["mission_id"],
                 "additionalProperties": False,
             },
         },
@@ -192,6 +219,43 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
             },
         },
     ]
+
+
+def _parse_start_at(
+    raw: Any, *, now: datetime, deadline_at: str | None
+) -> tuple[datetime, str]:
+    """Validate a start_at argument and return ``(utc_datetime, normalized_iso)``.
+
+    Requires an explicit timezone offset, a value strictly in the future, and a
+    value strictly before ``deadline_at`` when a deadline is set.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        raise ChannelToolError(
+            "invalid_start_at",
+            "start_at must be an ISO-8601 string with a timezone offset.",
+        )
+    try:
+        start = parse_iso_with_offset(raw)
+    except ValueError:
+        raise ChannelToolError(
+            "invalid_start_at",
+            "start_at must be a valid ISO-8601 timestamp with an explicit timezone offset "
+            "(for example 2027-01-13T09:00:00-03:00).",
+        ) from None
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if start <= now:
+        raise ChannelToolError("start_at_in_past", "start_at must be in the future.")
+    if deadline_at is not None:
+        try:
+            deadline = parse_iso_utc(deadline_at)
+        except ValueError:
+            deadline = None
+        if deadline is not None and start >= deadline:
+            raise ChannelToolError(
+                "start_at_after_deadline", "start_at must be before deadline_at."
+            )
+    return start, utc_now_iso(start)
 
 
 class MissionTelegramNotifier:
@@ -282,6 +346,53 @@ def format_mission_notification(notification: MissionNotification) -> str:
             f"Contact said: {_latest_contact_text(m)}\n"
             f"Question: {_excerpt(m.pending_question)}\n"
             "Reply here with your answer."
+        )
+    if notification.event == "scheduled_started":
+        return (
+            f"{header} Scheduled mission started.\n"
+            "No opening message was set; replies from the contact are now tracked."
+        )
+    if notification.event == "scheduled_initial_message_pending_approval":
+        return (
+            f"{header} Scheduled mission started. Opening message awaiting your approval; nothing was sent.\n"
+            f"Draft opening message: {_excerpt(m.pending_reply)}\n"
+            "Reply here to approve, edit, or reject."
+        )
+    if notification.event == "scheduled_initial_message_dlp_blocked":
+        flags = ", ".join(notification.violations) if notification.violations else "sensitive_data"
+        return (
+            f"{header} Scheduled mission started, but the opening message was blocked by "
+            f"sensitive-data filter ({flags}); nothing was sent.\n"
+            f"Draft opening message: {_excerpt(m.pending_reply)}\n"
+            "Reply here to approve, edit, or reject."
+        )
+    if notification.event == "scheduled_initial_message_delivery_failed":
+        return (
+            f"{header} Scheduled mission started, but the opening message could not be delivered; nothing was sent.\n"
+            f"Draft opening message: {_excerpt(m.pending_reply)}\n"
+            "Reply here to approve (retry), edit, or reject."
+        )
+    if notification.event == "scheduled_initial_message_deferred":
+        return (
+            f"{header} Scheduled mission started. Opening message held until quiet hours end.\n"
+            f"Opening message: {_excerpt(m.pending_reply)}"
+        )
+    if notification.event == "scheduled_initial_message_sent":
+        sent_text = "(none)"
+        for entry in reversed(m.history):
+            if entry.role == "outbound":
+                sent_text = _excerpt(entry.text)
+                break
+        return (
+            f"{header} Scheduled mission started and the opening message was sent.\n"
+            f"Opening message: {sent_text}"
+        )
+    if notification.event == "inbound_while_scheduled":
+        return (
+            f"{header} Contact wrote before the scheduled start ({m.start_at or 'not set'}).\n"
+            f"Contact said: {_latest_contact_text(m)}\n"
+            "The message was saved; nothing was evaluated or sent. "
+            "Reply here to start the mission now, reschedule, or cancel it."
         )
     if notification.event == "closed":
         reason = m.close_reason or "closed"
@@ -400,6 +511,18 @@ class MissionTools:
                     f"initial_message must be at most {MAX_INITIAL_MESSAGE_CHARS} characters.",
                 )
 
+        start_at_norm: str | None = None
+        scheduled = False
+        start_raw = arguments.get("start_at")
+        if start_raw is not None:
+            start_dt, start_at_norm = _parse_start_at(
+                start_raw,
+                now=self._engine.now(),
+                deadline_at=deadline_at,
+            )
+            scheduled = True
+            del start_dt
+
         origin_chat_id, origin_thread_id = self._resolve_origin(arguments, profile=profile)
         mission = self._store.create_mission(
             profile,
@@ -418,6 +541,9 @@ class MissionTools:
             followup_after_hours=float(followup_after) if followup_after is not None else None,
             max_followups=max_followups,
             followup_template=followup_template,
+            start_at=start_at_norm,
+            scheduled_initial_message=(initial_message or None) if scheduled else None,
+            status="scheduled" if scheduled else "active",
         )
         self._engine.audit(
             profile,
@@ -426,6 +552,59 @@ class MissionTools:
             decision=mission.mode,
             details={"target_label": mission.target_label},
         )
+        if scheduled:
+            dlp_violations: tuple[str, ...] = ()
+            if initial_message:
+                dlp_violations = inspect_reply(initial_message, mission.allowed_facts).violations
+            self._engine.audit(
+                profile,
+                mission_id=mission.mission_id,
+                event="mission_scheduled",
+                decision=mission.mode,
+                details={
+                    "start_at": start_at_norm,
+                    "has_initial_message": bool(initial_message),
+                    "initial_message_dlp_ok": not dlp_violations,
+                },
+            )
+            result = {
+                "mission_id": mission.mission_id,
+                "status": mission.status,
+                "mode": mission.mode,
+                "target_label": mission.target_label,
+                "origin_chat_id": mission.origin_chat_id,
+                "origin_thread_id": mission.origin_thread_id,
+                "start_at": mission.start_at,
+                "sent": False,
+            }
+            if initial_message:
+                result["initial_message"] = (
+                    "scheduled_dlp_warning" if dlp_violations else "scheduled"
+                )
+                result["scheduled_initial_message"] = mission.scheduled_initial_message
+            if dlp_violations:
+                result["dlp_violations"] = list(dlp_violations)
+                result["note"] = (
+                    "Mission scheduled, but the opening message is flagged by the sensitive-data "
+                    "filter (" + ", ".join(dlp_violations) + "). Nothing was sent. Unless the "
+                    "message or allowed_facts change, at start it will be held in pending_approval "
+                    "for the owner; tell the owner now so they can adjust it."
+                )
+            elif initial_message:
+                result["note"] = (
+                    "Mission scheduled. The opening message is stored and will be "
+                    + (
+                        "staged for owner approval"
+                        if mission.mode == "approve"
+                        else "sent by the worker"
+                    )
+                    + " when the mission starts at start_at. Nothing was sent now."
+                )
+            else:
+                result["note"] = (
+                    "Mission scheduled. The worker starts it at start_at and notifies the owner."
+                )
+            return json.dumps(result, ensure_ascii=False)
         result: dict[str, Any] = {
             "mission_id": mission.mission_id,
             "status": mission.status,
@@ -482,6 +661,9 @@ class MissionTools:
                 "pending_question": m.pending_question,
                 "close_reason": m.close_reason,
                 "close_summary": m.close_summary,
+                "start_at": m.start_at,
+                "deadline_at": m.deadline_at,
+                "scheduled_initial_message": m.scheduled_initial_message,
             }
             for m in missions
         ]
@@ -489,37 +671,162 @@ class MissionTools:
 
     def _update_mission_status(self, arguments: Mapping[str, Any], *, profile: str) -> str:
         mission_id = _req_str(arguments, "mission_id")
-        new_status = _req_str(arguments, "status")
-        if new_status not in ("active", "paused", "closed"):
-            raise ChannelToolError("invalid_status", "status must be active, paused, or closed.")
+        status_raw = arguments.get("status")
+        start_raw = arguments.get("start_at")
+        if status_raw is None and start_raw is None:
+            raise ChannelToolError("invalid_status", "Provide status, start_at, or both.")
+        new_status: str | None = None
+        if status_raw is not None:
+            new_status = _req_str(arguments, "status")
+            if new_status not in ("active", "paused", "closed"):
+                raise ChannelToolError("invalid_status", "status must be active, paused, or closed.")
         summary = arguments.get("summary")
         if summary is not None and not isinstance(summary, str):
             raise ChannelToolError("invalid_summary", "summary must be a string.")
+
+        mission = self._store.get_mission(profile, mission_id)
+        if mission is None:
+            raise ChannelToolError("mission_not_found", "Mission not found.")
+
+        if start_raw is not None:
+            if new_status not in (None,):
+                raise ChannelToolError(
+                    "invalid_arguments",
+                    "Pass start_at alone to reschedule; use status active to start now or closed to cancel.",
+                )
+            if mission.status not in ("scheduled", "paused") or (
+                mission.status == "paused" and mission.start_at is None
+            ):
+                raise ChannelToolError(
+                    "invalid_state", "Only a scheduled mission can be rescheduled."
+                )
+            if mission.status == "paused" and not _paused_before_start(mission):
+                raise ChannelToolError(
+                    "invalid_state", "Only a scheduled mission can be rescheduled."
+                )
+            _, start_norm = _parse_start_at(
+                start_raw, now=self._engine.now(), deadline_at=mission.deadline_at
+            )
+            previous = mission.start_at
+
+            def _reschedule(m: Mission) -> Mission:
+                if m.status not in ("scheduled", "paused"):
+                    raise MissionStoreError("invalid_state")
+                return replace(m, start_at=start_norm)
+
+            updated = self._store.update_mission(profile, mission_id, _reschedule)
+            self._engine.audit(
+                profile,
+                mission_id=updated.mission_id,
+                event="mission_rescheduled",
+                decision=updated.status,
+                reason="owner_request",
+                details={"previous_start_at": previous, "start_at": start_norm},
+            )
+            return json.dumps(
+                {
+                    "mission_id": updated.mission_id,
+                    "status": updated.status,
+                    "start_at": updated.start_at,
+                    "previous_start_at": previous,
+                },
+                ensure_ascii=False,
+            )
+
+        was_scheduled = mission.status == "scheduled" or (
+            mission.status == "paused" and _paused_before_start(mission)
+        )
+
+        resume_to_scheduled = False
+        if mission.status == "paused" and _paused_before_start(mission) and new_status == "active":
+            try:
+                resume_to_scheduled = (
+                    mission.start_at is not None
+                    and parse_iso_utc(mission.start_at) > self._engine.now()
+                )
+            except ValueError:
+                resume_to_scheduled = False
+
+        if was_scheduled and new_status == "active" and not resume_to_scheduled:
+            if mission.status == "paused":
+                self._store.update_mission(
+                    profile,
+                    mission_id,
+                    lambda m: replace(m, status="scheduled") if m.status == "paused" else m,
+                )
+            activated = self._engine.activate_scheduled_mission(
+                profile, mission_id, trigger="owner_start_now"
+            )
+            updated = self._store.get_mission(profile, mission_id) or mission
+            self._engine.audit(
+                profile,
+                mission_id=mission_id,
+                event="status_updated",
+                decision=updated.status,
+                reason="owner_start_now",
+            )
+            del activated
+            return json.dumps(
+                {
+                    "mission_id": updated.mission_id,
+                    "status": updated.status,
+                    "start_at": updated.start_at,
+                    "pending_reply": updated.pending_reply,
+                    "outbound_count": updated.outbound_count,
+                },
+                ensure_ascii=False,
+            )
 
         def _mutate(m: Mission) -> Mission:
             if new_status == "closed":
                 return replace(
                     m,
                     status="closed",
-                    close_reason="owner_closed",
-                    close_summary=(summary or "Closed by owner.").strip(),
+                    close_reason=(
+                        "owner_cancelled"
+                        if m.status == "scheduled" or _paused_before_start(m)
+                        else "owner_closed"
+                    ),
+                    close_summary=(
+                        summary
+                        or (
+                            "Cancelled by owner."
+                            if m.status == "scheduled" or _paused_before_start(m)
+                            else "Closed by owner."
+                        )
+                    ).strip(),
                     pending_reply=None,
                     pending_question=None,
+                    scheduled_initial_message=None,
+                    activation_dispatch_claimed=False,
                 )
-            return replace(m, status=new_status)
+            if new_status == "active" and _paused_before_start(m):
+                # Resumed before its scheduled start: go back to scheduled.
+                try:
+                    still_future = (
+                        m.start_at is not None
+                        and parse_iso_utc(m.start_at) > self._engine.now()
+                    )
+                except ValueError:
+                    still_future = False
+                if still_future:
+                    return replace(m, status="scheduled")
+            if new_status == "paused" and m.status == "scheduled":
+                return replace(m, status="paused")
+            return replace(m, status=new_status)  # type: ignore[arg-type]
 
         updated = self._store.update_mission(profile, mission_id, _mutate)
         self._engine.audit(
             profile,
             mission_id=updated.mission_id,
-            event="status_updated",
-            decision=new_status,
+            event="mission_cancelled" if (was_scheduled and new_status == "closed") else "status_updated",
+            decision=new_status or "",
             reason="owner_request",
         )
         if new_status == "closed":
             self._engine.emit_notification(MissionNotification(event="closed", mission=updated))
         return json.dumps(
-            {"mission_id": updated.mission_id, "status": updated.status},
+            {"mission_id": updated.mission_id, "status": updated.status, "start_at": updated.start_at},
             ensure_ascii=False,
         )
 
@@ -652,6 +959,15 @@ class MissionTools:
             {"mission_id": updated.mission_id, "status": updated.status},
             ensure_ascii=False,
         )
+
+
+def _paused_before_start(mission: Mission) -> bool:
+    """True when a paused mission was paused while still scheduled (never started)."""
+    return (
+        mission.status == "paused"
+        and mission.start_at is not None
+        and not mission.schedule_activated
+    )
 
 
 def _req_str(arguments: Mapping[str, Any], key: str) -> str:

@@ -179,6 +179,10 @@ class MissionEngine:
     def store(self) -> MissionStore:
         return self._store
 
+    def now(self) -> datetime:
+        """Return the engine clock (injectable for tests)."""
+        return self._now_fn()
+
     @property
     def delivery(self) -> MissionDeliveryClient | None:
         return self._delivery
@@ -294,6 +298,25 @@ class MissionEngine:
             details={"message_id": msg.message_id} if msg.message_id else None,
         )
 
+        if mission.status == "scheduled":
+            # Scheduled missions have not started: keep the inbound message in
+            # history, tell the owner, and never evaluate, reply, or start early.
+            self.audit(
+                mission.profile,
+                mission_id=mission.mission_id,
+                event="inbound_while_scheduled",
+                decision="recorded",
+                reason="mission_not_started",
+            )
+            self.emit_notification(
+                MissionNotification(event="inbound_while_scheduled", mission=mission)
+            )
+            return {
+                "status": "recorded",
+                "reason": "mission_scheduled",
+                "mission_id": mission.mission_id,
+            }
+
         if mission.status != "active":
             return {
                 "status": "recorded",
@@ -340,6 +363,10 @@ class MissionEngine:
                 close_summary=summary,
                 pending_reply=None,
                 pending_question=None,
+                scheduled_initial_message=None,
+                schedule_activated=(
+                    True if current.status == "scheduled" else current.schedule_activated
+                ),
             )
 
         closed = self._store.update_mission(mission.profile, mission.mission_id, _close)
@@ -749,6 +776,343 @@ class MissionEngine:
             self.emit_notification(
                 MissionNotification(event="pending_approval", mission=updated)
             )
+
+    # ------------------------------------------------------------------
+    # Scheduled start (start_at) activation. Deterministic, no LLM.
+    # ------------------------------------------------------------------
+
+    def activate_scheduled_mission(
+        self, profile: str, mission_id: str, *, trigger: str = "scheduler"
+    ) -> Mission | None:
+        """Activate a ``scheduled`` mission exactly once.
+
+        The transition out of ``scheduled`` happens inside one locked
+        read-modify-write, so concurrent ticks, an owner "start now", or a
+        restart can never activate (or send for) the same mission twice.
+
+        - Deadline already passed: close for ``deadline_reached`` without sending.
+        - No stored opening message: become ``active`` and notify the owner.
+        - ``approve`` mode: stage the opening message as ``pending_reply`` in
+          ``pending_approval`` and notify the originating topic. Never sends.
+        - ``auto`` mode: send through the normal dispatch path unless quiet
+          hours apply (then defer as an active mission with ``pending_reply``,
+          flushed by the scheduler after quiet hours). DLP is re-checked, and
+          any DLP violation, outbound cap, missing delivery, or delivery error
+          fails closed to ``pending_approval``.
+        """
+        outcome = ""
+
+        def _claim(current: Mission) -> Mission:
+            nonlocal outcome
+            outcome = ""
+            if current.status != "scheduled":
+                return current
+            now = self._now_fn()
+            if current.deadline_at is not None:
+                try:
+                    deadline = parse_iso_utc(current.deadline_at)
+                except ValueError:
+                    deadline = None
+                if deadline is not None and now >= deadline:
+                    outcome = "deadline_reached"
+                    return replace(
+                        current,
+                        schedule_activated=True,
+                        status="closed",
+                        close_reason="deadline_reached",
+                        close_summary=(
+                            "Mission closed automatically because the deadline was reached "
+                            "before the scheduled start."
+                        ),
+                        scheduled_initial_message=None,
+                        pending_reply=None,
+                        pending_question=None,
+                    )
+            text = (current.scheduled_initial_message or "").strip()
+            if not text:
+                outcome = "started"
+                return replace(
+                    current,
+                    schedule_activated=True,
+                    status="active",
+                    scheduled_initial_message=None,
+                    activation_dispatch_claimed=False,
+                )
+            if current.mode == "approve":
+                outcome = "staged"
+                return replace(
+                    current,
+                    schedule_activated=True,
+                    status="pending_approval",
+                    pending_reply=text,
+                    pending_question=None,
+                    scheduled_initial_message=None,
+                )
+            if current.outbound_count >= current.max_outbound_messages:
+                outcome = "max_outbound_reached"
+                return replace(
+                    current,
+                    schedule_activated=True,
+                    status="closed",
+                    close_reason="max_outbound_reached",
+                    close_summary=(
+                        "Mission closed automatically because the maximum outbound "
+                        "message limit was reached."
+                    ),
+                    scheduled_initial_message=None,
+                )
+            if is_within_quiet_hours(current.quiet_hours, now):
+                outcome = "deferred"
+                return replace(
+                    current,
+                    schedule_activated=True,
+                    status="active",
+                    pending_reply=text,
+                    scheduled_initial_message=None,
+                )
+            outcome = "dispatch"
+            return replace(
+                current,
+                schedule_activated=True,
+                status="active",
+                activation_dispatch_claimed=True,
+            )
+
+        updated = self._store.update_mission(profile, mission_id, _claim)
+        if not outcome:
+            return None
+
+        if outcome in ("deadline_reached", "max_outbound_reached"):
+            logger.info(
+                "mission_auto_closed mission_id=%s reason=%s",
+                updated.mission_id,
+                outcome,
+            )
+            self.audit(
+                updated.profile,
+                mission_id=updated.mission_id,
+                event="mission_closed",
+                decision="auto_close",
+                reason=outcome,
+                details={"trigger": trigger, "was_scheduled": True},
+            )
+            self.emit_notification(MissionNotification(event="closed", mission=updated))
+            return updated
+
+        self.audit(
+            updated.profile,
+            mission_id=updated.mission_id,
+            event="mission_activated",
+            decision=outcome,
+            reason=trigger,
+            details={"start_at": updated.start_at, "mode": updated.mode},
+        )
+
+        if outcome == "started":
+            self.emit_notification(
+                MissionNotification(event="scheduled_started", mission=updated)
+            )
+            return updated
+
+        if outcome == "staged":
+            return self._stage_scheduled_opening(updated, updated.pending_reply or "")
+
+        if outcome == "deferred":
+            text = updated.pending_reply or ""
+            dlp = inspect_reply(text, updated.allowed_facts)
+            if not dlp.ok:
+                return self._fail_scheduled_opening(
+                    updated, text, "dlp_blocked", dlp.violations
+                )
+            self.audit(
+                updated.profile,
+                mission_id=updated.mission_id,
+                event="scheduled_initial_message_deferred",
+                decision="defer",
+                reason="within_quiet_hours",
+            )
+            self.emit_notification(
+                MissionNotification(
+                    event="scheduled_initial_message_deferred", mission=updated
+                )
+            )
+            return updated
+
+        # outcome == "dispatch": auto mode, outside quiet hours.
+        return self._dispatch_scheduled_opening(updated)
+
+    def _stage_scheduled_opening(self, mission: Mission, text: str) -> Mission:
+        dlp = inspect_reply(text, mission.allowed_facts)
+        if not dlp.ok:
+            self.audit(
+                mission.profile,
+                mission_id=mission.mission_id,
+                event="scheduled_initial_message_dlp_blocked",
+                decision="pending_approval",
+                reason="dlp_violation",
+                details={"violations": list(dlp.violations)},
+            )
+            self.emit_notification(
+                MissionNotification(
+                    event="scheduled_initial_message_dlp_blocked",
+                    mission=mission,
+                    violations=dlp.violations,
+                )
+            )
+            return mission
+        self.audit(
+            mission.profile,
+            mission_id=mission.mission_id,
+            event="scheduled_initial_message_staged",
+            decision="pending_approval",
+            reason="approval_required",
+        )
+        self.emit_notification(
+            MissionNotification(
+                event="scheduled_initial_message_pending_approval", mission=mission
+            )
+        )
+        return mission
+
+    def _fail_scheduled_opening(
+        self,
+        mission: Mission,
+        text: str,
+        kind: str,
+        violations: tuple[str, ...] = (),
+        details: Mapping[str, Any] | None = None,
+    ) -> Mission:
+        held = self._store.update_mission(
+            mission.profile,
+            mission.mission_id,
+            lambda m: replace(
+                m,
+                status="pending_approval",
+                pending_reply=text,
+                pending_question=None,
+                scheduled_initial_message=None,
+                activation_dispatch_claimed=False,
+            ),
+        )
+        event = (
+            "scheduled_initial_message_dlp_blocked"
+            if kind == "dlp_blocked"
+            else "scheduled_initial_message_delivery_failed"
+        )
+        self.audit(
+            held.profile,
+            mission_id=held.mission_id,
+            event=event,
+            decision="pending_approval",
+            reason=kind,
+            details=details if details is not None else (
+                {"violations": list(violations)} if violations else None
+            ),
+        )
+        self.emit_notification(
+            MissionNotification(event=event, mission=held, violations=violations)
+        )
+        return held
+
+    def _dispatch_scheduled_opening(self, mission: Mission) -> Mission:
+        text = (mission.scheduled_initial_message or "").strip()
+        dlp = inspect_reply(text, mission.allowed_facts)
+        if not dlp.ok:
+            return self._fail_scheduled_opening(mission, text, "dlp_blocked", dlp.violations)
+        if self._delivery is None or not self._delivery.is_configured:
+            return self._fail_scheduled_opening(
+                mission, text, "delivery_not_configured"
+            )
+        try:
+            self._delivery.send_message(
+                channel=mission.channel,
+                chat_id=mission.target_chat_id,
+                text=text,
+                mission_id=mission.mission_id,
+            )
+        except MissionDeliveryError as exc:
+            logger.warning(
+                "mission_scheduled_initial_delivery_failed mission_id=%s status_code=%s",
+                mission.mission_id,
+                exc.status_code,
+            )
+            return self._fail_scheduled_opening(
+                mission,
+                text,
+                "delivery_error",
+                details={"reason": "delivery_error", "status_code": exc.status_code},
+            )
+        sent_ts = utc_now_iso(self._now_fn())
+        entry = MissionHistoryEntry(role="outbound", text=text, ts=sent_ts)
+
+        def _record_sent(current: Mission) -> Mission:
+            return replace(
+                current,
+                status="active",
+                outbound_count=current.outbound_count + 1,
+                last_outbound_at=sent_ts,
+                pending_reply=None,
+                pending_question=None,
+                scheduled_initial_message=None,
+                activation_dispatch_claimed=False,
+                history=(*current.history, entry)[-MAX_HISTORY_ENTRIES:],
+            )
+
+        updated = self._store.update_mission(
+            mission.profile, mission.mission_id, _record_sent
+        )
+        self.audit(
+            updated.profile,
+            mission_id=updated.mission_id,
+            event="scheduled_initial_message_sent",
+            decision="sent",
+            details={"outbound_count": updated.outbound_count},
+        )
+        self.emit_notification(
+            MissionNotification(event="scheduled_initial_message_sent", mission=updated)
+        )
+        return updated
+
+    def recover_interrupted_activation(self, mission: Mission) -> Mission | None:
+        """Fail closed when a restart interrupted an automatic activation send.
+
+        The opening message may or may not have reached the contact, so it is
+        never resent automatically: it is staged for owner approval instead.
+        """
+        recovered = False
+
+        def _recover(current: Mission) -> Mission:
+            nonlocal recovered
+            recovered = False
+            if not current.activation_dispatch_claimed or current.status != "active":
+                return current
+            recovered = True
+            return replace(
+                current,
+                status="pending_approval",
+                pending_reply=current.scheduled_initial_message or current.pending_reply,
+                scheduled_initial_message=None,
+                activation_dispatch_claimed=False,
+            )
+
+        updated = self._store.update_mission(
+            mission.profile, mission.mission_id, _recover
+        )
+        if not recovered:
+            return None
+        self.audit(
+            updated.profile,
+            mission_id=updated.mission_id,
+            event="scheduled_activation_interrupted",
+            decision="pending_approval",
+            reason="restart_during_dispatch",
+        )
+        self.emit_notification(
+            MissionNotification(
+                event="scheduled_initial_message_delivery_failed", mission=updated
+            )
+        )
+        return updated
 
     def emit_notification(self, notification: MissionNotification) -> None:
         if self._on_notify is None:

@@ -696,6 +696,57 @@ long Hermes turns, so a stale file means the worker is stuck.
 - `ConfigError`, `PayloadError`, `HermesError`, `TelegramError` and `SeedError` messages are built
   from variable names, reason codes and status codes only.
 
+## Conversation missions (`src/worker/missions.py`, `mission_engine.py`, `mission_scheduler.py`, `mission_tools.py`)
+
+Optional, provider-agnostic engine for tracking conversations with external contacts
+(enabled when `HARPY_MISSIONS_WEBHOOK_SECRET` is set). State lives per profile in
+`/workspaces/<profile>/missions.json` (locked atomic writes) with an append-only
+`missions_audit.jsonl`. Owners manage missions in natural language in Telegram (no slash
+commands); Hermes calls the narrow worker MCP tools `create_mission`, `list_missions`,
+`update_mission_status`, `approve_mission_reply`, `reject_mission_reply`, and
+`answer_mission_escalation`. The worker owns every state transition, the sensitive-data
+(DLP) filter, quiet hours, deadlines, follow-up caps, and outbound delivery.
+
+- Statuses: `active`, `pending_approval`, `waiting_owner`, `paused`, `scheduled`, `closed`.
+  At most one non-closed mission (including `scheduled`) exists per channel + target chat.
+- `create_mission` accepts an optional `initial_message`. It is DLP-checked and delivered
+  by the worker; on a DLP violation or delivery failure the mission is kept in
+  `pending_approval` with the text as `pending_reply`.
+- **Scheduled start (`start_at`):** optional ISO-8601 timestamp with an explicit timezone
+  offset on `create_mission`, normalized to UTC. Naive or invalid timestamps, values in the
+  past, and values not strictly before `deadline_at` are rejected. A future `start_at`
+  stores the mission as `scheduled` and keeps `initial_message` in
+  `scheduled_initial_message` without sending it; the opening message is DLP-checked at
+  creation (violations are reported in the tool result) and checked again at activation.
+- **Activation:** the worker's deterministic mission scheduler (never a Hermes cron job)
+  activates due `scheduled` missions. The transition out of `scheduled` is a single locked
+  compare-and-set, so ticks, restarts, and an owner "start now" cannot activate or send
+  twice. The scheduler loop runs a tick immediately when the worker starts, so a mission
+  whose `start_at` passed while the host was powered off is activated on startup
+  (catch-up). If `deadline_at` also passed while off, the mission is closed with
+  `deadline_reached` and the owner is notified; nothing is sent.
+  - `approve` mode: the stored opening message becomes `pending_reply` in
+    `pending_approval` and the originating Telegram topic is notified. Nothing is sent
+    until the owner approves.
+  - `auto` mode: the opening message is sent through the normal dispatch path, unless
+    quiet hours apply, in which case it is held as `pending_reply` on the now `active`
+    mission and flushed by the scheduler when quiet hours end. DLP violations, the
+    outbound cap, missing delivery, and delivery errors fail closed to `pending_approval`.
+    Before sending, the mission is marked `activation_dispatch_claimed`; if a restart
+    interrupts the send, the next tick moves it to `pending_approval` instead of resending.
+  - Without an opening message, the mission becomes `active` and the owner is notified
+    that it started.
+- **While scheduled:** no follow-ups and no evaluation. Inbound messages from the contact
+  are recorded in history (deduplicated) and the owner is notified in the originating
+  topic; the mission is not started early and nothing is replied.
+- **Managing scheduled missions:** `list_missions` includes `scheduled` missions with
+  `start_at`. `update_mission_status` with `start_at` reschedules a scheduled mission,
+  with `status: "active"` starts it now (same activation path), and with
+  `status: "closed"` cancels it. Pausing keeps it scheduled-but-paused; resuming before
+  `start_at` returns it to `scheduled`.
+- Files written before this feature (without `start_at`, `scheduled_initial_message`,
+  `activation_dispatch_claimed`, `schedule_activated`) load unchanged.
+
 ## Hermes Agent inside Docker
 
 **Installation.** `docker/hermes/Dockerfile` is a thin layer over the official image
