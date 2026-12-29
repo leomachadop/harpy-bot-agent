@@ -23,10 +23,13 @@ from worker.payload import CallbackQueryContext, IncomingMessage, ReplyContext
 from worker.processor import MessageProcessor, format_reply_context
 from worker.reply_drafts import (
     MAX_COPY_TEXT_CHARS,
+    MAX_DRAFT_TEXT_CHARS,
+    MAX_NOTICE_TEXT_CHARS,
     PROPOSE_REPLY_DRAFT,
     REPLY_DRAFT_CALLBACK_PREFIX,
     ReplyDraftsService,
     ReplyDraftsStore,
+    render_reply_draft_bubble,
 )
 from worker.topics import TopicRegistry
 
@@ -927,3 +930,145 @@ def test_send_delivery_failure_keeps_draft_pending(tmp_path: Path) -> None:
     svc._delivery = _make_delivery(sent_log, status_code=200)
     assert svc.handle_callback(_cb_incoming(data=send_tok, message_id=bubble["message_id"])) == "sent"
     assert sent_log[-1]["text"] == "Retry me"
+
+
+def _register_token(topics: TopicRegistry, tool_contexts: ToolContextRegistry) -> str:
+    topic = topics.resolve("admin", -1001234, 42)
+    assert topic is not None
+    return tool_contexts.register(
+        profile="admin",
+        chat_id=-1001234,
+        message_thread_id=42,
+        owner_user_id="1001",
+        topic=topic,
+    )
+
+
+def _utf16(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+PT_FOOTER = (
+    "Use os botões abaixo ou responda esta mensagem dizendo o que mudar "
+    "para receber um novo rascunho."
+)
+EN_FOOTER = (
+    "Use the buttons below or reply to this message with what to change to get a new draft."
+)
+
+
+def test_bubble_renders_full_draft_and_shortens_only_received_excerpt() -> None:
+    assert MAX_DRAFT_TEXT_CHARS == 2500
+    draft = "d" * MAX_DRAFT_TEXT_CHARS
+    received = "r" * MAX_NOTICE_TEXT_CHARS
+    for language in ("pt-BR", "en"):
+        html_text, plain_text = render_reply_draft_bubble(
+            contact_label="Alice Contact",
+            received_text=received,
+            draft_text=draft,
+            language=language,
+        )
+        assert f"<blockquote>{draft}</blockquote>" in html_text
+        assert draft in plain_text
+        assert _utf16(html_text) <= 4096
+        assert _utf16(plain_text) <= 4096
+        # Received excerpt was shortened (ellipsis) but the draft was not.
+        assert "…" in html_text
+
+    # Drafts above 1500 chars (the old excerpt limit) are shown in full.
+    long_draft = "x" * 2000
+    html_text, plain_text = render_reply_draft_bubble(
+        contact_label="Alice Contact",
+        received_text="short",
+        draft_text=long_draft,
+    )
+    assert f"<blockquote>{long_draft}</blockquote>" in html_text
+    assert long_draft in plain_text
+    assert "<blockquote>short</blockquote>" in html_text
+
+
+def test_bubble_footer_points_to_buttons_or_revision_reply() -> None:
+    html_pt, plain_pt = render_reply_draft_bubble(
+        contact_label="Alice Contact", received_text="oi", draft_text="olá", language="pt-BR"
+    )
+    html_en, plain_en = render_reply_draft_bubble(
+        contact_label="Alice Contact", received_text="hi", draft_text="hello", language="en"
+    )
+    assert html_pt.endswith(PT_FOOTER) and plain_pt.endswith(PT_FOOTER)
+    assert html_en.endswith(EN_FOOTER) and plain_en.endswith(EN_FOOTER)
+    for text in (html_pt, plain_pt, html_en, plain_en):
+        assert "para enviar, editar ou cancelar" not in text
+        assert "to send, edit, or cancel" not in text
+
+
+def test_propose_rejects_draft_over_limit_or_not_fully_displayable(tmp_path: Path) -> None:
+    _, topics, tg, _, _, tool_contexts, store, svc = _build_env(tmp_path)
+    notice = _submit_sample_notice(svc)
+    tok = _register_token(topics, tool_contexts)
+    before = len(tg.formatted)
+
+    with pytest.raises(ChannelToolError) as exc:
+        svc.call_tool(
+            PROPOSE_REPLY_DRAFT,
+            {
+                "tool_context_token": tok,
+                "notice_id": notice["notice_id"],
+                "draft_text": "a" * (MAX_DRAFT_TEXT_CHARS + 1),
+            },
+            profile="admin",
+        )
+    assert exc.value.reason == "draft_too_long"
+
+    # Within the char cap, but HTML escaping makes the full draft exceed 4096 units.
+    with pytest.raises(ChannelToolError) as exc2:
+        svc.call_tool(
+            PROPOSE_REPLY_DRAFT,
+            {
+                "tool_context_token": tok,
+                "notice_id": notice["notice_id"],
+                "draft_text": "&" * MAX_DRAFT_TEXT_CHARS,
+            },
+            profile="admin",
+        )
+    assert exc2.value.reason == "draft_too_long"
+    assert len(tg.formatted) == before
+
+    # A 2500-char plain draft is accepted and shown in full.
+    full = "b" * MAX_DRAFT_TEXT_CHARS
+    res = json.loads(
+        svc.call_tool(
+            PROPOSE_REPLY_DRAFT,
+            {"tool_context_token": tok, "notice_id": notice["notice_id"], "draft_text": full},
+            profile="admin",
+        )
+    )
+    assert res["status"] == "pending_approval"
+    assert f"<blockquote>{full}</blockquote>" in tg.formatted[-1]["html_text"]
+
+
+def test_propose_bubble_post_failure_marks_draft_failed(tmp_path: Path) -> None:
+    _, topics, tg, _, _, tool_contexts, store, svc = _build_env(tmp_path)
+    notice = _submit_sample_notice(svc)
+    tok = _register_token(topics, tool_contexts)
+
+    def failing_send(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    tg.send_formatted_message = failing_send  # type: ignore[method-assign]
+    with pytest.raises(ChannelToolError) as exc:
+        svc.call_tool(
+            PROPOSE_REPLY_DRAFT,
+            {
+                "tool_context_token": tok,
+                "notice_id": notice["notice_id"],
+                "draft_text": "Oi, tudo bem?",
+            },
+            profile="admin",
+        )
+    assert exc.value.reason == "draft_bubble_delivery_failed"
+
+    doc = json.loads(store.path_for("admin").read_text(encoding="utf-8"))
+    drafts = [d for d in doc["drafts"].values() if d["notice_id"] == notice["notice_id"]]
+    assert len(drafts) == 1
+    assert drafts[0]["status"] == "failed"
+    assert drafts[0]["draft_message_id"] is None

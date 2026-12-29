@@ -66,10 +66,12 @@ MAX_CONTACT_LABEL_CHARS = 200
 MAX_CHANNEL_CHARS = 64
 MAX_TARGET_CHAT_ID_CHARS = 256
 MAX_NOTICE_TEXT_CHARS = 4000
-MAX_DRAFT_TEXT_CHARS = 4000
+MAX_DRAFT_TEXT_CHARS = 2500
 MAX_EXCERPT_CHARS = 1500
 MAX_IDEMPOTENCY_KEY_CHARS = 256
 MAX_COPY_TEXT_CHARS = 256
+# Telegram sendMessage limit, counted in UTF-16 code units.
+TELEGRAM_MESSAGE_LIMIT_UTF16 = 4096
 
 _CANCEL_WORDS: frozenset[str] = frozenset({"cancelar", "cancela", "cancel"})
 
@@ -85,6 +87,10 @@ def _is_pt(language: str) -> bool:
 
 def _esc(text: str) -> str:
     return html.escape(text, quote=False)
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
 
 
 def _excerpt(text: str, limit: int = MAX_EXCERPT_CHARS) -> str:
@@ -404,6 +410,19 @@ class ReplyDraftsStore:
 
         self._modify(profile, _apply)
 
+    def mark_draft_failed(self, profile: str, draft_id: str) -> None:
+        """Mark a draft whose approval bubble could not be posted as failed."""
+        now = self._clock()
+
+        def _apply(doc: dict[str, Any]) -> None:
+            draft = doc["drafts"].get(draft_id)
+            if isinstance(draft, dict) and draft.get("status") == "pending":
+                draft["status"] = "failed"
+                draft["updated_at"] = now
+                self._drop_pending_edits_for(doc, {draft_id})
+
+        self._modify(profile, _apply)
+
     def cancel_draft(
         self,
         profile: str,
@@ -528,6 +547,58 @@ class ReplyDraftsStore:
                 doc["pending_edits"].pop(ek, None)
 
 
+def _compose_reply_draft_bubble(
+    *,
+    contact_label: str,
+    received: str,
+    draft: str,
+    language: str,
+) -> tuple[str, str]:
+    if _is_pt(language):
+        footer = (
+            "Use os botões abaixo ou responda esta mensagem dizendo o que mudar "
+            "para receber um novo rascunho."
+        )
+        html_lines = [
+            f"<b>{_esc(contact_label)}</b> — rascunho aguardando sua aprovação",
+            f"Mensagem recebida:\n<blockquote>{_esc(received)}</blockquote>",
+            f"Rascunho de resposta:\n<blockquote>{_esc(draft)}</blockquote>",
+            footer,
+        ]
+        plain_lines = [
+            f"{contact_label} — rascunho aguardando sua aprovação",
+            f"Mensagem recebida:\n{received}",
+            f"Rascunho de resposta:\n{draft}",
+            footer,
+        ]
+    else:
+        footer = (
+            "Use the buttons below or reply to this message with what to change "
+            "to get a new draft."
+        )
+        html_lines = [
+            f"<b>{_esc(contact_label)}</b> — reply draft awaiting your approval",
+            f"Received message:\n<blockquote>{_esc(received)}</blockquote>",
+            f"Reply draft:\n<blockquote>{_esc(draft)}</blockquote>",
+            footer,
+        ]
+        plain_lines = [
+            f"{contact_label} — reply draft awaiting your approval",
+            f"Received message:\n{received}",
+            f"Reply draft:\n{draft}",
+            footer,
+        ]
+    return "\n\n".join(html_lines), "\n\n".join(plain_lines)
+
+
+def reply_draft_bubble_fits(html_text: str, plain_text: str) -> bool:
+    """True when both bubble variants fit Telegram's message limit without truncation."""
+    return (
+        _utf16_len(html_text) <= TELEGRAM_MESSAGE_LIMIT_UTF16
+        and _utf16_len(plain_text) <= TELEGRAM_MESSAGE_LIMIT_UTF16
+    )
+
+
 def render_reply_draft_bubble(
     *,
     contact_label: str,
@@ -535,36 +606,45 @@ def render_reply_draft_bubble(
     draft_text: str,
     language: str = DEFAULT_NOTIFICATION_LANGUAGE,
 ) -> tuple[str, str]:
-    """Render the approval bubble (HTML, plain fallback) without any internal IDs."""
+    """Render the approval bubble (HTML, plain fallback) without any internal IDs.
+
+    The draft is always rendered in full (it is capped at ``MAX_DRAFT_TEXT_CHARS``
+    so it fits). Only the received-message excerpt is shortened so both the HTML
+    and plain variants stay within Telegram's 4096 UTF-16 unit limit.
+    """
+    draft = draft_text.strip()
     received = _excerpt(received_text)
-    draft = _excerpt(draft_text)
-    if _is_pt(language):
-        html_lines = [
-            f"<b>{_esc(contact_label)}</b> — rascunho aguardando sua aprovação",
-            f"Mensagem recebida:\n<blockquote>{_esc(received)}</blockquote>",
-            f"Rascunho de resposta:\n<blockquote>{_esc(draft)}</blockquote>",
-            "Use os botões abaixo ou responda aqui para enviar, editar ou cancelar.",
-        ]
-        plain_lines = [
-            f"{contact_label} — rascunho aguardando sua aprovação",
-            f"Mensagem recebida:\n{received}",
-            f"Rascunho de resposta:\n{draft}",
-            "Responda aqui para enviar, editar ou cancelar.",
-        ]
-    else:
-        html_lines = [
-            f"<b>{_esc(contact_label)}</b> — reply draft awaiting your approval",
-            f"Received message:\n<blockquote>{_esc(received)}</blockquote>",
-            f"Reply draft:\n<blockquote>{_esc(draft)}</blockquote>",
-            "Use the buttons below or reply here to send, edit, or cancel.",
-        ]
-        plain_lines = [
-            f"{contact_label} — reply draft awaiting your approval",
-            f"Received message:\n{received}",
-            f"Reply draft:\n{draft}",
-            "Reply here to send, edit, or cancel.",
-        ]
-    return "\n\n".join(html_lines), "\n\n".join(plain_lines)
+
+    def compose(excerpt: str) -> tuple[str, str]:
+        return _compose_reply_draft_bubble(
+            contact_label=contact_label,
+            received=excerpt,
+            draft=draft,
+            language=language,
+        )
+
+    html_text, plain_text = compose(received)
+    if reply_draft_bubble_fits(html_text, plain_text):
+        return html_text, plain_text
+
+    # Shorten only the received excerpt: binary search the largest prefix that fits.
+    lo, hi = 0, len(received)
+    best = compose("")
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if mid >= len(received):
+            candidate = received
+        elif mid == 0:
+            candidate = ""
+        else:
+            candidate = received[: max(0, mid - 1)].rstrip() + "…"
+        rendered = compose(candidate)
+        if reply_draft_bubble_fits(*rendered):
+            best = rendered
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 def build_reply_draft_keyboard(
@@ -809,6 +889,20 @@ class ReplyDraftsService:
         if topic.owner_user_id and ctx.owner_user_id != topic.owner_user_id:
             raise ChannelToolError("not_owner", "Only the topic owner can propose a reply draft.")
 
+        # The owner must see the whole draft they approve: refuse drafts whose full
+        # text cannot fit in the approval bubble even without the received excerpt.
+        bare_html, bare_plain = render_reply_draft_bubble(
+            contact_label=str(notice["contact_label"]),
+            received_text="",
+            draft_text=draft_text,
+            language=self._language,
+        )
+        if not reply_draft_bubble_fits(bare_html, bare_plain):
+            raise ChannelToolError(
+                "draft_too_long",
+                "draft_text is too long to show in full in the approval bubble.",
+            )
+
         now = self._clock()
         draft_id = f"rd_{secrets.token_hex(6)}"
         draft_hash = hash_reply_draft(draft_text)
@@ -879,14 +973,20 @@ class ReplyDraftsService:
             plain_text=plain_text,
             reply_markup=reply_markup,
         )
-        if sent_id is not None:
-            self._store.attach_draft_message_id(
-                profile,
-                draft_id=draft_id,
-                chat_id=ctx.chat_id,
-                message_id=sent_id,
-                callback_tokens=[send_tok, edit_tok, cancel_tok],
+        if sent_id is None:
+            self._store.mark_draft_failed(profile, draft_id)
+            raise ChannelToolError(
+                "draft_bubble_delivery_failed",
+                "The reply draft approval bubble could not be posted to Telegram. "
+                "Nothing is pending approval and nothing was sent.",
             )
+        self._store.attach_draft_message_id(
+            profile,
+            draft_id=draft_id,
+            chat_id=ctx.chat_id,
+            message_id=sent_id,
+            callback_tokens=[send_tok, edit_tok, cancel_tok],
+        )
 
         return json.dumps(
             {

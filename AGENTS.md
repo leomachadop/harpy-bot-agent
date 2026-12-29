@@ -784,6 +784,14 @@ when `HARPY_CONTACT_NOTICES_WEBHOOK_SECRET` is empty). State lives per profile i
   bubble (styled like mission `pending_approval`, with no internal IDs) carrying
   `Send`/`Edit`/`Cancel` inline buttons (`hrd:` callback prefix) plus a Telegram
   `CopyTextButton` (`copy_text`) when the draft is 1-256 characters.
+  `draft_text` is limited to `MAX_DRAFT_TEXT_CHARS` (2500) and is rejected with
+  `draft_too_long` when the full draft cannot fit in the bubble. The bubble always
+  shows the full draft; only the received-message excerpt is shortened so the HTML
+  and plain variants stay within Telegram's 4096 UTF-16 unit limit. The footer tells
+  the owner to use the buttons, or to reply to the bubble saying what to change to
+  get a new draft (a text reply never sends or cancels). If posting the bubble to
+  Telegram fails, the draft is marked `failed` (not left pending) and the tool
+  raises `draft_bubble_delivery_failed` instead of reporting `pending_approval`.
 - **Deterministic buttons and edit flow:** `MessageProcessor` routes `hrd:` callbacks and
   pending `Edit` replies directly in the worker with zero LLM calls, enforcing owner, chat,
   topic, draft-hash freshness, TTL, and idempotency. Approved or edited replies are delivered
