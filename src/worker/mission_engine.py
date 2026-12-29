@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -130,7 +131,10 @@ def _group_summary_members(members: list[Mission]) -> list[Mission]:
     return relevant
 
 
-DEFAULT_DEBOUNCE_SECONDS = 45.0
+DEFAULT_DEBOUNCE_SECONDS = 12.0
+# Upper bound on how long the first message of a burst waits, even if later
+# messages keep resetting the debounce timer.
+DEFAULT_DEBOUNCE_MAX_WAIT_SECONDS = 30.0
 _GROUP_CHAT_SUFFIXES: tuple[str, ...] = ("@g.us", "@broadcast")
 _SUPPORTED_ENVELOPE_EVENTS: frozenset[str] = frozenset({"message"})
 
@@ -242,6 +246,7 @@ class MissionEngine:
         delivery: MissionDeliveryClient | None = None,
         audit_log: MissionAuditLog | None = None,
         debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
+        debounce_max_wait_seconds: float = DEFAULT_DEBOUNCE_MAX_WAIT_SECONDS,
         default_profile: str = "admin",
         default_channel: str = DEFAULT_MISSION_CHANNEL,
         on_notify: Callable[[MissionNotification], None] | None = None,
@@ -255,6 +260,9 @@ class MissionEngine:
         self._delivery = delivery
         self._audit = audit_log
         self._debounce_seconds = max(0.0, float(debounce_seconds))
+        self._debounce_max_wait_seconds = max(
+            self._debounce_seconds, float(debounce_max_wait_seconds)
+        )
         self._default_profile = default_profile
         self._default_channel = default_channel
         self._on_notify = on_notify
@@ -268,6 +276,8 @@ class MissionEngine:
         self._debounce_lock = threading.Lock()
         self._timers: dict[tuple[str, str], threading.Timer] = {}
         self._buffers: dict[tuple[str, str], list[str]] = {}
+        self._buffer_started: dict[tuple[str, str], float] = {}
+        self._buffer_received: dict[tuple[str, str], float] = {}
         self._stopped = False
 
     @property
@@ -297,6 +307,8 @@ class MissionEngine:
             timers = list(self._timers.values())
             self._timers.clear()
             self._buffers.clear()
+            self._buffer_started.clear()
+            self._buffer_received.clear()
         for timer in timers:
             timer.cancel()
 
@@ -399,6 +411,11 @@ class MissionEngine:
             event="ingress_received",
             decision=mission.status,
             details={"message_id": msg.message_id} if msg.message_id else None,
+        )
+        logger.info(
+            "mission_ingress_received mission_id=%s status=%s",
+            mission.mission_id,
+            mission.status,
         )
 
         if mission.status == "scheduled":
@@ -704,12 +721,19 @@ class MissionEngine:
         with self._debounce_lock:
             if self._stopped:
                 return
+            now = time.monotonic()
             self._buffers.setdefault(key, []).append(message_text)
+            started = self._buffer_started.setdefault(key, now)
+            self._buffer_received[key] = now
             existing = self._timers.pop(key, None)
             if existing is not None:
                 existing.cancel()
+            # Each new message restarts the quiet period, but never beyond the
+            # maximum wait measured from the first message of the burst.
+            remaining_cap = self._debounce_max_wait_seconds - (now - started)
+            delay = max(0.0, min(self._debounce_seconds, remaining_cap))
             timer = threading.Timer(
-                self._debounce_seconds,
+                delay,
                 self._flush_debounced,
                 args=(profile, mission_id),
             )
@@ -724,8 +748,19 @@ class MissionEngine:
                 return
             self._timers.pop(key, None)
             messages = self._buffers.pop(key, [])
+            self._buffer_started.pop(key, None)
+            received = self._buffer_received.pop(key, None)
         if not messages:
             return
+        waited_ms = (
+            int((time.monotonic() - received) * 1000) if received is not None else -1
+        )
+        logger.info(
+            "mission_debounce_elapsed mission_id=%s messages=%d since_last_ingress_ms=%d",
+            mission_id,
+            len(messages),
+            waited_ms,
+        )
         try:
             self._evaluate_mission(profile, mission_id, messages)
         except Exception as exc:  # noqa: BLE001 - timer thread must not crash silently
@@ -747,10 +782,26 @@ class MissionEngine:
             self.close_for_limit(mission, closed_reason)
             return
 
-        if isinstance(self._evaluator, MissionEvaluator):
-            decision = self._evaluator.evaluate(mission, new_messages, now=self.now())
-        else:
-            decision = self._evaluator.evaluate(mission, new_messages)
+        started = time.monotonic()
+        logger.info(
+            "mission_evaluation_started mission_id=%s messages=%d",
+            mission_id,
+            len(new_messages),
+        )
+        outcome = "error"
+        try:
+            if isinstance(self._evaluator, MissionEvaluator):
+                decision = self._evaluator.evaluate(mission, new_messages, now=self.now())
+            else:
+                decision = self._evaluator.evaluate(mission, new_messages)
+            outcome = str(getattr(decision, "action", "unknown"))
+        finally:
+            logger.info(
+                "mission_evaluation_finished mission_id=%s outcome=%s duration_ms=%d",
+                mission_id,
+                outcome,
+                int((time.monotonic() - started) * 1000),
+            )
         self._apply_decision(mission, decision)
 
     def _handle_owner_takeover(self, msg: InboundMissionMessage) -> dict[str, Any] | None:
