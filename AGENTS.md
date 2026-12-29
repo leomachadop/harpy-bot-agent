@@ -824,8 +824,10 @@ the values live in the generated `.env` files (Hermes loads `$HERMES_HOME/.env` 
   (`- provider: "xai"`, `model`, `base_url`) when the xAI key is set, or removed entirely when it
   is empty/placeholder; `__MCP_BLOCK__` (named profiles only) replaced by the native
   `mcp_servers.harpy_channels` entry (`url: "http://worker:8787/mcp"`, `protocol: "legacy"`,
-  `trust: "full"`, `timeout: 300`, `headers.Authorization: "Bearer <HERMES_<PROFILE>_API_KEY>"`);
-  the default profile template has no MCP placeholder and renders no `mcp_servers`;
+  `trust: "full"`, `timeout: 300`, `headers.Authorization: "Bearer <HERMES_<PROFILE>_API_KEY>"`),
+  plus any enabled extra servers from `/addons/mcp-servers.json` whose `profiles` list includes
+  that profile (default: none); the default profile template has no MCP placeholder and renders
+  no `mcp_servers`;
   `platforms.api_server.enabled: true`, `platform_toolsets`, optional
   `terminal` (admin: `backend: local`, `cwd: /opt/data`), optional `agent.disabled_toolsets` (safe
   profiles). Every template carries the required `__COMPRESSION_BLOCK__` placeholder, rendered as
@@ -908,6 +910,17 @@ configs for all five profiles pass `validate_config_structure` with no issues an
     `mem_limit` (e.g. `512m`–`1g` for lightweight services) and attachment to `harpy_addons` with
     no host ports exposed by default (`127.0.0.1:<port>` only when the owner explicitly needs
     local browser access, never `0.0.0.0`).
+  - **Declarative extra MCP servers (`/addons/mcp-servers.json`):** `seed.py` reads optional
+    per-profile HTTP MCP servers from `/addons/mcp-servers.json` (overridable via
+    `HARPY_MCP_CONFIG` or `--mcp-config`; missing file means no extra MCPs). Schema:
+    `{"servers": {"<name>": {"enabled": true, "profiles": ["admin"], "url": "http://...",
+    "protocol": "auto"|"legacy"|"handshake"|"stateless"|"modern", "trust": "full"|"untrusted",
+    "timeout": 120, "headers": {...}, "tools": {"include": [...], "exclude": [...]}}}}`.
+    Validation is strict: `profiles` must explicitly list named profiles (`admin`, `partner`,
+    `guest`, `casa`) with no wildcards or implicit enablement, `harpy_channels` cannot be
+    overridden, `default` gets no MCP servers, and header values never appear in error messages.
+    Hermes automatically merges each profile's `mcp_servers` into its active toolset and tolerates
+    offline add-on servers at startup (logging a warning without blocking gateway boot).
   - **Plan before acting:** before creating or starting a new add-on, present a short summary in
     plain Brazilian Portuguese (tool/image chosen, prebuilt vs. custom build, approximate RAM and
     disk footprint, data path) and wait for explicit owner approval; talk to the owner in

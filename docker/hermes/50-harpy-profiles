@@ -26,4 +26,5 @@ fi
 
 exec /opt/hermes/.venv/bin/python /opt/harpy/seed.py \
     --seed-dir /opt/harpy/profiles \
-    --hermes-home "${HERMES_HOME:-/opt/data}"
+    --hermes-home "${HERMES_HOME:-/opt/data}" \
+    --mcp-config "${HARPY_MCP_CONFIG:-/addons/mcp-servers.json}"
