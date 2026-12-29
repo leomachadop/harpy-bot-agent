@@ -42,6 +42,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from worker.approvals import ApprovalBroker, ApprovalCallbackPoller, ApprovalRequest
 from worker.control import (
     STOPPED_CONFIRMATION_TEXT,
     ActiveTurnRegistry,
@@ -343,6 +344,7 @@ class MessageProcessor:
         mission_telegram_state: Any | None = None,
         mission_callbacks: Any | None = None,
         mission_store: Any | None = None,
+        approval_broker: ApprovalBroker | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
@@ -361,6 +363,7 @@ class MessageProcessor:
         self._mission_telegram_state = mission_telegram_state
         self._mission_callbacks = mission_callbacks
         self._mission_store = mission_store
+        self._approvals = approval_broker or ApprovalBroker()
         self._failures: dict[str, int] = {}
         self._activity_warned = False
 
@@ -397,7 +400,21 @@ class MessageProcessor:
         self._touch_activity()
 
         if incoming.callback_query is not None:
-            if self._mission_callbacks is not None:
+            cb_data = incoming.callback_query.data
+            if self._approvals.is_approval_callback(cb_data):
+                try:
+                    self._approvals.handle_callback(
+                        incoming,
+                        telegram=self.telegram,
+                        language=getattr(
+                            self.settings, "missions_notification_language", "pt-BR"
+                        ),
+                    )
+                except Exception as exc:  # noqa: BLE001 - never crash poll loop
+                    logger.warning(
+                        "approval_callback_failed error_type=%s", type(exc).__name__
+                    )
+            elif self._mission_callbacks is not None:
                 try:
                     self._mission_callbacks.handle_callback(incoming)
                 except Exception as exc:  # noqa: BLE001 - never crash poll loop
@@ -511,6 +528,37 @@ class MessageProcessor:
                         reference_block=reference_block,
                     )
                 on_run_started = self._run_started_callback(active_turn)
+                approval_language = getattr(
+                    self.settings, "missions_notification_language", "pt-BR"
+                )
+                approval_poller = ApprovalCallbackPoller(
+                    sqs=self.sqs,
+                    queue_url=self.settings.sqs_queue_url,
+                    broker=self._approvals,
+                    telegram=self.telegram,
+                    language=approval_language,
+                )
+                seen_approval_runs: set[str] = set()
+
+                def _on_approval(req: ApprovalRequest) -> None:
+                    seen_approval_runs.add(req.run_id)
+                    self._approvals.notify(
+                        req,
+                        client=client,
+                        profile=profile,
+                        chat_id=incoming.chat_id,
+                        message_thread_id=message_thread_id,
+                        owner_user_id=incoming.telegram_user_id,
+                        telegram=self.telegram,
+                        language=approval_language,
+                    )
+                    approval_poller.ensure_started()
+
+                def _on_approval_expired(req: ApprovalRequest) -> None:
+                    self._approvals.expire(
+                        req.run_id, req.prompt_id, telegram=self.telegram
+                    )
+
                 try:
                     if active_turn is not None and active_turn.cancel_event.is_set():
                         raise HermesRunCancelled("turn stopped before start")
@@ -539,6 +587,8 @@ class MessageProcessor:
                                 session_key=session_key,
                                 log=logger,
                                 on_run_started=on_run_started,
+                                on_approval=_on_approval,
+                                on_approval_expired=_on_approval_expired,
                             )
                         self._touch_activity()
                         reply_text = redact_profile_reply(
@@ -551,6 +601,11 @@ class MessageProcessor:
                             topic_label=_topic_document_label(topic),
                         )
                 finally:
+                    approval_poller.stop()
+                    for approved_run_id in seen_approval_runs:
+                        self._approvals.clear_run(
+                            approved_run_id, telegram=self.telegram
+                        )
                     if tool_context_token is not None and self._tool_contexts is not None:
                         self._tool_contexts.revoke(tool_context_token)
             except HermesRunCancelled:

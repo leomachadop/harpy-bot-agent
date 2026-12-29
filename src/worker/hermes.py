@@ -20,15 +20,19 @@ from urllib.parse import quote
 
 import httpx
 
+from worker.approvals import ApprovalRequest, extract_approval_requests
+
 logger = logging.getLogger("worker.hermes")
 
 DEFAULT_MODEL_ALIAS = "hermes-agent"
 DEFAULT_RUN_POLL_INTERVAL_SECONDS = 0.25
 DEFAULT_STOP_TIMEOUT_SECONDS = 5.0
+DEFAULT_QUEUED_PAUSE_TIMEOUT_SECONDS = 15.0
 
 _ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _SLASH_COMMAND_RE = re.compile(r"^/[^\s/]+(?:\s|$)")
 _TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
+_ACTIVE_RUN_STATUSES = frozenset({"running", "waiting_for_approval", "queued"})
 
 
 class HermesError(Exception):
@@ -87,6 +91,7 @@ class HermesClient:
         connect_timeout_seconds: float = 10.0,
         poll_interval_seconds: float = DEFAULT_RUN_POLL_INTERVAL_SECONDS,
         stop_timeout_seconds: float = DEFAULT_STOP_TIMEOUT_SECONDS,
+        queued_pause_timeout_seconds: float = DEFAULT_QUEUED_PAUSE_TIMEOUT_SECONDS,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
@@ -95,6 +100,7 @@ class HermesClient:
         self._timeout_seconds = timeout_seconds
         self._poll_interval_seconds = max(0.0, poll_interval_seconds)
         self._stop_timeout_seconds = max(0.001, stop_timeout_seconds)
+        self._queued_pause_timeout_seconds = max(0.0, queued_pause_timeout_seconds)
         self._client = httpx.Client(
             timeout=httpx.Timeout(
                 timeout_seconds, connect=min(connect_timeout_seconds, timeout_seconds)
@@ -117,6 +123,9 @@ class HermesClient:
         session_key: str,
         context: str | None = None,
         on_run_started: Callable[[HermesRunHandle], None] | None = None,
+        previous_run_id: str | None = None,
+        on_approval: Callable[[ApprovalRequest], None] | None = None,
+        on_approval_expired: Callable[[ApprovalRequest], None] | None = None,
     ) -> str:
         """Start one Hermes run, wait for its terminal status and return the reply.
 
@@ -132,7 +141,65 @@ class HermesClient:
         handle = HermesRunHandle(self, run_id)
         if on_run_started is not None:
             on_run_started(handle)
-        return self._wait_for_run(run_id)
+        return self._wait_for_run(
+            run_id,
+            previous_run_id=previous_run_id,
+            on_approval=on_approval,
+            on_approval_expired=on_approval_expired,
+        )
+
+    def get_run_status(self, run_id: str) -> dict[str, Any] | None:
+        """Poll ``GET /v1/runs/{run_id}`` once; returns ``None`` on 404 or transport error."""
+        encoded = quote(run_id, safe="")
+        endpoint = f"{self._runs_url}/{encoded}"
+        try:
+            response = self._client.get(
+                endpoint,
+                timeout=min(self._stop_timeout_seconds, self._timeout_seconds),
+            )
+        except httpx.HTTPError:
+            return None
+        if response.status_code != 200:
+            return None
+        try:
+            data = response.json()
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def respond_approval(
+        self,
+        *,
+        run_id: str,
+        request_id: str,
+        execution_generation: int | None,
+        choice: str,
+    ) -> bool:
+        """Resolve a pending Hermes command approval via ``POST /v1/runs/{id}/approval``."""
+        encoded = quote(run_id, safe="")
+        endpoint = f"{self._runs_url}/{encoded}/approval"
+        body: dict[str, Any] = {"request_id": request_id, "choice": choice}
+        if execution_generation is not None:
+            body["execution_generation"] = execution_generation
+        try:
+            response = self._client.post(
+                endpoint,
+                json=body,
+                timeout=min(self._stop_timeout_seconds, self._timeout_seconds),
+            )
+        except httpx.TimeoutException:
+            raise HermesError("hermes request timed out") from None
+        except httpx.HTTPError as exc:
+            raise HermesError(f"hermes request failed: {type(exc).__name__}") from None
+        if response.status_code in (200, 202):
+            return True
+        if response.status_code in (404, 409):
+            return False
+        raise HermesError(
+            f"hermes returned HTTP {response.status_code}",
+            status_code=response.status_code,
+            error_code=extract_error_code(response),
+        )
 
     def stop_run(self, run_id: str) -> None:
         """Ask Hermes to hard-interrupt a run (idempotent for finished runs)."""
@@ -184,10 +251,26 @@ class HermesClient:
             )
         return run_id
 
-    def _wait_for_run(self, run_id: str) -> str:
+    def _wait_for_run(
+        self,
+        run_id: str,
+        *,
+        previous_run_id: str | None = None,
+        on_approval: Callable[[ApprovalRequest], None] | None = None,
+        on_approval_expired: Callable[[ApprovalRequest], None] | None = None,
+    ) -> str:
         encoded = quote(run_id, safe="")
         endpoint = f"{self._runs_url}/{encoded}"
-        deadline = time.monotonic() + self._timeout_seconds
+        now = time.monotonic()
+        deadline = now + self._timeout_seconds
+        last_poll_at = now
+        queued_since: float | None = None
+        prev_run_checked = False
+        prev_run_active = False
+        last_prev_check = 0.0
+        notified_approvals: dict[str, ApprovalRequest] = {}
+        expired_approvals: set[str] = set()
+
         while True:
             try:
                 response = self._client.get(endpoint)
@@ -206,6 +289,11 @@ class HermesClient:
             status = data.get("status")
             if not isinstance(status, str):
                 raise HermesError("hermes returned an invalid run response")
+
+            now = time.monotonic()
+            elapsed_since_last = max(0.0, now - last_poll_at)
+            last_poll_at = now
+
             if status in ("cancelled", "interrupted"):
                 raise HermesRunCancelled("hermes run stopped")
             if status == "failed":
@@ -213,16 +301,107 @@ class HermesClient:
                     "hermes run failed",
                     error_code=_failed_run_error_code(data),
                 )
+            if status == "unknown":
+                raise HermesError(
+                    "hermes run in unknown execution state",
+                    error_code="unknown_execution",
+                )
             if status == "completed":
                 output = data.get("output")
                 if not isinstance(output, str) or not output.strip():
                     raise HermesError("hermes returned an empty response")
                 return output.strip()
-            if status not in _TERMINAL_RUN_STATUSES and time.monotonic() >= deadline:
+
+            if status == "waiting_for_approval":
+                queued_since = None
+                # Do not count human approval wait time against the run timeout.
+                deadline += elapsed_since_last
+                prompts = extract_approval_requests(run_id, data, now_monotonic=now)
+                for req in prompts:
+                    if req.prompt_id not in notified_approvals:
+                        notified_approvals[req.prompt_id] = req
+                        if on_approval is not None:
+                            on_approval(req)
+                        else:
+                            self._deny_approval_best_effort(req)
+                            expired_approvals.add(req.prompt_id)
+                    tracked = notified_approvals[req.prompt_id]
+                    if (
+                        req.prompt_id not in expired_approvals
+                        and now >= tracked.deadline_monotonic
+                    ):
+                        expired_approvals.add(req.prompt_id)
+                        self._deny_approval_best_effort(tracked)
+                        if on_approval_expired is not None:
+                            on_approval_expired(tracked)
+            elif status == "queued":
+                if queued_since is None:
+                    queued_since = now
+                if (
+                    previous_run_id
+                    and previous_run_id != run_id
+                    and (
+                        not prev_run_checked
+                        or (
+                            prev_run_active
+                            and self._queued_pause_timeout_seconds > 0
+                            and (now - last_prev_check) >= self._queued_pause_timeout_seconds
+                        )
+                    )
+                ):
+                    prev_run_checked = True
+                    last_prev_check = now
+                    prev_data = self.get_run_status(previous_run_id)
+                    prev_status = prev_data.get("status") if isinstance(prev_data, dict) else None
+                    if prev_status == "unknown":
+                        self._stop_best_effort(run_id)
+                        raise HermesError(
+                            "hermes session paused behind unknown run",
+                            error_code="unknown_execution",
+                        )
+                    prev_run_active = prev_status in _ACTIVE_RUN_STATUSES
+                if (
+                    not prev_run_active
+                    and self._queued_pause_timeout_seconds > 0
+                    and (now - queued_since) >= self._queued_pause_timeout_seconds
+                ):
+                    self._stop_best_effort(run_id)
+                    raise HermesError(
+                        "hermes session paused while queued",
+                        error_code="unknown_execution",
+                    )
+            else:
+                queued_since = None
+
+            if (
+                status not in _TERMINAL_RUN_STATUSES
+                and status != "waiting_for_approval"
+                and now >= deadline
+            ):
                 self._stop_best_effort(run_id)
+                if status == "queued" and not prev_run_active:
+                    raise HermesError(
+                        "hermes run timed out while queued",
+                        error_code="unknown_execution",
+                    )
                 raise HermesError("hermes request timed out")
             if self._poll_interval_seconds > 0:
                 time.sleep(self._poll_interval_seconds)
+
+    def _deny_approval_best_effort(self, req: ApprovalRequest) -> None:
+        try:
+            self.respond_approval(
+                run_id=req.run_id,
+                request_id=req.prompt_id,
+                execution_generation=req.execution_generation,
+                choice="deny",
+            )
+        except HermesError as exc:
+            logger.warning(
+                "hermes_approval_auto_deny_failed status_code=%s error_type=%s",
+                exc.status_code,
+                type(exc).__name__,
+            )
 
     def _stop_best_effort(self, run_id: str) -> None:
         try:
