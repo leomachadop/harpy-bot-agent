@@ -48,6 +48,10 @@ Then open <http://harpy.localhost>, send a message to `@harpy_leo_bot` and check
 | `harpy stop` | Stops the containers, keeping all data |
 | `harpy status` | Shows container status and the dashboard URL |
 | `harpy logs [service]` | Follows logs, e.g. `harpy logs worker` |
+| `harpy pause [--keep names] [--dry-run]` | Stops non-essential containers (Android emulator, add-ons such as VPN or browser) and keeps the core stack running; `--keep whatsapp` keeps extra services running |
+| `harpy pause status` | Shows whether Harpy is paused and which containers were stopped |
+| `harpy resume` | Starts the containers stopped by `harpy pause` |
+| `harpy reset <service> [--backup]` | Recreates the named Docker volumes of one service (`android`, `hermes`, `hermes-dashboard`, `caddy`) after you confirm by typing the service name; `--backup` saves them to `backups/volumes/` first |
 | `harpy help` | Lists commands |
 
 ## What It Can Do
