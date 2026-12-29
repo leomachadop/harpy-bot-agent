@@ -154,6 +154,43 @@ networks:
     external: true
 ```
 
+### Registering extra MCP servers
+
+Never edit a profile's `config.yaml` directly to add MCP servers — `seed.py`
+rewrites every profile's `config.yaml` on boot. Instead, declare extra HTTP
+MCP servers in `/addons/mcp-servers.json` so they survive restarts and
+updates:
+
+```json
+{
+  "servers": {
+    "example": {
+      "enabled": true,
+      "profiles": ["admin"],
+      "url": "http://harpy-addon-example:8080/mcp",
+      "trust": "full",
+      "timeout": 120,
+      "tools": {
+        "exclude": ["destructive_*"]
+      }
+    }
+  }
+}
+```
+
+- `profiles` is required and must list explicit named profiles (`admin`,
+  `partner`, `guest`, `casa`). Never expose an add-on MCP to `guest`,
+  `casa` or `partner` unless the owner explicitly asks for it.
+- Never use the reserved server name `harpy_channels`.
+- Optional fields: `enabled` (default `true`), `protocol` (`auto`,
+  `legacy`, `handshake`, `stateless`, `modern`), `trust` (`full`
+  or `untrusted`), `timeout` (1–600 seconds), `headers` (key-value map),
+  and `tools` (`include` and/or `exclude` exact names or `fnmatch`
+  globs).
+- An offline add-on MCP logs a warning on Hermes startup without breaking the
+  gateway. After updating `/addons/mcp-servers.json`, tell the owner to run
+  `harpy restart hermes` so the seeder re-renders `config.yaml`.
+
 ### Plan before acting
 
 - Before creating or starting a new add-on, present a short summary in plain

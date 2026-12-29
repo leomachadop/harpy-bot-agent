@@ -14,8 +14,10 @@ never touched, so memory and sessions survive restarts and image upgrades.
 Cross-channel tools: every named profile (admin, guest, casa, partner) gets a
 native ``mcp_servers.harpy_channels`` entry pointing at the worker's internal
 MCP endpoint (``http://worker:8787/mcp``) with the profile's own API key as
-bearer token, so the worker can authenticate the calling profile. The host
-``default`` profile gets no MCP entry.
+bearer token, so the worker can authenticate the calling profile. Optional
+extra MCP servers can be declared per profile in ``/addons/mcp-servers.json``
+(or ``HARPY_MCP_CONFIG`` / ``--mcp-config``); by default none are registered.
+The host ``default`` profile gets no MCP entries.
 
 Model routing: DeepSeek is the primary provider (``deepseek-flash`` by
 default) and xAI Grok (``grok-4.7`` by default) is the automatic fallback via
@@ -40,6 +42,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 DEFAULT_HERMES_HOME = "/opt/data"
 DEFAULT_SEED_DIR = "/opt/harpy/profiles"
@@ -60,6 +63,25 @@ MCP_SERVER_URL = "http://worker:8787/mcp"
 MCP_PROTOCOL = "legacy"
 MCP_TRUST = "full"
 MCP_TIMEOUT_SECONDS = 300
+DEFAULT_MCP_CONFIG = "/addons/mcp-servers.json"
+MCP_CONFIG_ENV = "HARPY_MCP_CONFIG"
+MCP_VALID_PROTOCOLS: tuple[str, ...] = (
+    "auto",
+    "legacy",
+    "handshake",
+    "stateless",
+    "modern",
+    "2026-07-28",
+)
+MCP_VALID_TRUST: tuple[str, ...] = ("full", "untrusted")
+MCP_MIN_TIMEOUT_SECONDS = 1
+MCP_MAX_TIMEOUT_SECONDS = 600
+_MCP_ALLOWED_ENTRY_KEYS: frozenset[str] = frozenset(
+    {"enabled", "profiles", "url", "protocol", "trust", "timeout", "headers", "tools"}
+)
+_MCP_ALLOWED_TOOLS_KEYS: frozenset[str] = frozenset({"include", "exclude"})
+_MCP_SERVER_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_MCP_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
 # Hermes parses HERMES_WRITE_SAFE_ROOT as an os.pathsep-separated list of
 # directory prefixes (":" on Linux). Container paths only; the rest of the
 # filesystem stays protected by Hermes' file safety checks.
@@ -327,8 +349,194 @@ def _replace_placeholder_line(rendered: str, placeholder: str, block: str) -> st
     return rendered.replace(placeholder, block.rstrip("\n"))
 
 
-def _render_mcp_block(values: Mapping[str, Any], profile: str) -> str:
-    """Render the native ``mcp_servers`` entry for a named profile (empty for default)."""
+def _validate_single_line_str(value: Any, label: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise SeedError(f"{label} must be a string")
+    if any(ch in value for ch in ("\n", "\r", "\x00")):
+        raise SeedError(f"{label} must be a single line")
+    if not allow_empty and not value.strip():
+        raise SeedError(f"{label} must not be empty")
+    return value
+
+
+def _validate_mcp_url(value: Any, label: str) -> str:
+    url = _validate_single_line_str(value, label).strip()
+    if any(ch.isspace() for ch in url):
+        raise SeedError(f"{label} must not contain whitespace")
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise SeedError(f"{label} must be a valid http:// or https:// URL")
+    return url
+
+
+def _validate_tool_patterns(value: Any, label: str) -> list[str]:
+    if not isinstance(value, list):
+        raise SeedError(f"{label} must be a list of tool name patterns")
+    patterns: list[str] = []
+    for idx, item in enumerate(value):
+        pattern = _validate_single_line_str(item, f"{label}[{idx}]").strip()
+        patterns.append(pattern)
+    return patterns
+
+
+def load_extra_mcp_servers(
+    mcp_config: str | os.PathLike[str] | None,
+) -> dict[str, dict[str, Any]]:
+    """Load and strictly validate optional extra MCP servers from JSON.
+
+    Returns an empty mapping when ``mcp_config`` is unset or does not exist.
+    Error messages name config paths and field names only, never header values.
+    """
+    if not mcp_config:
+        return {}
+    path = Path(mcp_config)
+    if not path.exists():
+        return {}
+    if not path.is_file():
+        raise SeedError(f"MCP config path is not a regular file: {path}")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        raw = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise SeedError(f"invalid JSON in MCP config {path}: line {exc.lineno}") from exc
+
+    if not isinstance(raw, dict):
+        raise SeedError(f"MCP config {path} must be a JSON object")
+    unknown_top = sorted(set(raw.keys()) - {"servers"})
+    if unknown_top:
+        raise SeedError(
+            f"MCP config {path} contains unknown top-level key(s): {', '.join(unknown_top)}"
+        )
+    raw_servers = raw.get("servers", {})
+    if not isinstance(raw_servers, dict):
+        raise SeedError(f"MCP config {path}: 'servers' must be a JSON object")
+
+    validated: dict[str, dict[str, Any]] = {}
+    for name, entry in raw_servers.items():
+        if not isinstance(name, str) or not _MCP_SERVER_NAME_RE.match(name):
+            raise SeedError(
+                "MCP config server name must match ^[a-z][a-z0-9_-]{0,63}$"
+            )
+        if name == MCP_SERVER_NAME:
+            raise SeedError(
+                f"MCP config cannot override built-in server '{MCP_SERVER_NAME}'"
+            )
+        prefix = f"MCP server '{name}'"
+        if not isinstance(entry, dict):
+            raise SeedError(f"{prefix} must be a JSON object")
+        unknown_keys = sorted(set(entry.keys()) - _MCP_ALLOWED_ENTRY_KEYS)
+        if unknown_keys:
+            raise SeedError(
+                f"{prefix} contains unknown key(s): {', '.join(unknown_keys)}"
+            )
+
+        enabled = entry.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise SeedError(f"{prefix}.enabled must be a boolean")
+
+        raw_profiles = entry.get("profiles")
+        if not isinstance(raw_profiles, list) or not raw_profiles:
+            raise SeedError(
+                f"{prefix}.profiles must be a non-empty list of named profiles"
+            )
+        profiles: list[str] = []
+        seen_profiles: set[str] = set()
+        for item in raw_profiles:
+            if not isinstance(item, str) or item not in NAMED_PROFILES:
+                raise SeedError(
+                    f"{prefix}.profiles entries must be one of: "
+                    f"{', '.join(NAMED_PROFILES)}"
+                )
+            if item in seen_profiles:
+                raise SeedError(f"{prefix}.profiles contains duplicate profile '{item}'")
+            seen_profiles.add(item)
+            profiles.append(item)
+
+        if "url" not in entry:
+            raise SeedError(f"{prefix}.url is required")
+        url = _validate_mcp_url(entry["url"], f"{prefix}.url")
+
+        server: dict[str, Any] = {
+            "enabled": enabled,
+            "profiles": tuple(profiles),
+            "url": url,
+        }
+
+        if "protocol" in entry:
+            protocol = entry["protocol"]
+            if not isinstance(protocol, str) or protocol not in MCP_VALID_PROTOCOLS:
+                raise SeedError(
+                    f"{prefix}.protocol must be one of: {', '.join(MCP_VALID_PROTOCOLS)}"
+                )
+            server["protocol"] = protocol
+
+        if "trust" in entry:
+            trust = entry["trust"]
+            if not isinstance(trust, str) or trust not in MCP_VALID_TRUST:
+                raise SeedError(
+                    f"{prefix}.trust must be one of: {', '.join(MCP_VALID_TRUST)}"
+                )
+            server["trust"] = trust
+
+        if "timeout" in entry:
+            timeout = entry["timeout"]
+            if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, int)
+                or not (MCP_MIN_TIMEOUT_SECONDS <= timeout <= MCP_MAX_TIMEOUT_SECONDS)
+            ):
+                raise SeedError(
+                    f"{prefix}.timeout must be an integer between "
+                    f"{MCP_MIN_TIMEOUT_SECONDS} and {MCP_MAX_TIMEOUT_SECONDS}"
+                )
+            server["timeout"] = timeout
+
+        if "headers" in entry:
+            raw_headers = entry["headers"]
+            if not isinstance(raw_headers, dict):
+                raise SeedError(f"{prefix}.headers must be a JSON object")
+            headers: dict[str, str] = {}
+            for h_name, h_val in raw_headers.items():
+                if not isinstance(h_name, str) or not _MCP_HEADER_NAME_RE.match(h_name):
+                    raise SeedError(f"{prefix}.headers contains an invalid header name")
+                headers[h_name] = _validate_single_line_str(
+                    h_val, f"{prefix}.headers.{h_name}"
+                )
+            if headers:
+                server["headers"] = headers
+
+        if "tools" in entry:
+            raw_tools = entry["tools"]
+            if not isinstance(raw_tools, dict):
+                raise SeedError(f"{prefix}.tools must be a JSON object")
+            unknown_tools = sorted(set(raw_tools.keys()) - _MCP_ALLOWED_TOOLS_KEYS)
+            if unknown_tools:
+                raise SeedError(
+                    f"{prefix}.tools contains unknown key(s): {', '.join(unknown_tools)}"
+                )
+            tools_filter: dict[str, list[str]] = {}
+            if "include" in raw_tools:
+                tools_filter["include"] = _validate_tool_patterns(
+                    raw_tools["include"], f"{prefix}.tools.include"
+                )
+            if "exclude" in raw_tools:
+                tools_filter["exclude"] = _validate_tool_patterns(
+                    raw_tools["exclude"], f"{prefix}.tools.exclude"
+                )
+            if tools_filter:
+                server["tools"] = tools_filter
+
+        validated[name] = server
+
+    return validated
+
+
+def _render_mcp_block(
+    values: Mapping[str, Any],
+    profile: str,
+    extra_servers: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
+    """Render the native ``mcp_servers`` block for a named profile (empty for default)."""
     if profile == DEFAULT_PROFILE:
         return ""
     api_key = values["api_keys"][profile]
@@ -342,6 +550,37 @@ def _render_mcp_block(values: Mapping[str, Any], profile: str) -> str:
         "    headers:",
         f"      Authorization: {json.dumps(f'Bearer {api_key}')}",
     ]
+    for name in sorted(extra_servers or {}):
+        server = (extra_servers or {})[name]
+        if not server.get("enabled", True):
+            continue
+        if profile not in server.get("profiles", ()):
+            continue
+        lines.append(f"  {name}:")
+        lines.append(f"    url: {json.dumps(server['url'])}")
+        if "protocol" in server:
+            lines.append(f"    protocol: {json.dumps(server['protocol'])}")
+        if "trust" in server:
+            lines.append(f"    trust: {json.dumps(server['trust'])}")
+        if "timeout" in server:
+            lines.append(f"    timeout: {server['timeout']}")
+        headers = server.get("headers")
+        if headers:
+            lines.append("    headers:")
+            for h_name in sorted(headers):
+                lines.append(f"      {h_name}: {json.dumps(headers[h_name])}")
+        tools = server.get("tools")
+        if tools:
+            lines.append("    tools:")
+            for key in ("include", "exclude"):
+                if key in tools:
+                    patterns = tools[key]
+                    if not patterns:
+                        lines.append(f"      {key}: []")
+                    else:
+                        lines.append(f"      {key}:")
+                        for pattern in patterns:
+                            lines.append(f"        - {json.dumps(pattern)}")
     return "\n".join(lines) + "\n\n"
 
 
@@ -419,9 +658,11 @@ def seed(
     *,
     seed_dir: str | os.PathLike[str] = DEFAULT_SEED_DIR,
     hermes_home: str | os.PathLike[str] = DEFAULT_HERMES_HOME,
+    mcp_config: str | os.PathLike[str] | None = DEFAULT_MCP_CONFIG,
 ) -> list[Path]:
     """Write every managed profile file and return the written paths."""
     values = validate_env(env)
+    extra_mcp_servers = load_extra_mcp_servers(mcp_config)
     templates = Path(seed_dir)
     home = Path(hermes_home)
 
@@ -452,7 +693,7 @@ def seed(
             model=values["model"],
             base_url=values["base_url"],
             fallback=values["fallback"],
-            mcp_block=_render_mcp_block(values, profile),
+            mcp_block=_render_mcp_block(values, profile, extra_servers=extra_mcp_servers),
             browser_block=_render_browser_block(values["browser_cdp_url"]),
         )
         soul_text = (template_dir / "SOUL.md").read_text(encoding="utf-8")
@@ -510,12 +751,19 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     parser = argparse.ArgumentParser(description="Seed HarpyBot Hermes profiles")
     parser.add_argument("--seed-dir", default=None)
     parser.add_argument("--hermes-home", default=None)
+    parser.add_argument("--mcp-config", default=None)
     args = parser.parse_args(argv)
     source = os.environ if env is None else env
     seed_dir = args.seed_dir or source.get("HARPY_SEED_DIR") or DEFAULT_SEED_DIR
     hermes_home = args.hermes_home or source.get("HERMES_HOME") or DEFAULT_HERMES_HOME
+    mcp_config = args.mcp_config or source.get(MCP_CONFIG_ENV) or DEFAULT_MCP_CONFIG
     try:
-        written = seed(source, seed_dir=seed_dir, hermes_home=hermes_home)
+        written = seed(
+            source,
+            seed_dir=seed_dir,
+            hermes_home=hermes_home,
+            mcp_config=mcp_config,
+        )
     except SeedError as exc:
         print(f"seed error: {exc}", file=sys.stderr)
         return 2
