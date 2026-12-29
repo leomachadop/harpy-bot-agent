@@ -18,7 +18,7 @@ from worker.mission_tools import (
     render_mission_notification,
 )
 from worker.mission_engine import MissionNotification
-from worker.missions import MissionHistoryEntry, mission_to_dict, parse_mission
+from worker.missions import MissionHistoryEntry, MissionSuggestion, mission_to_dict, parse_mission
 from worker.tests.test_missions_hybrid_and_ux import _make_stack
 
 NOW = datetime(2027, 1, 15, 14, 0, tzinfo=timezone.utc)
@@ -220,9 +220,9 @@ def test_loop_guard_repeated_message_and_rapid_replies(tmp_path: Path) -> None:
     )
     created = _create(env, mode="hybrid")
     mid = created["mission_id"]
-    env["send_inbound"](CHAT, "Menu principal", "in-a")
+    env["send_inbound"](CHAT, "Digite uma opção do menu principal", "in-a")
     assert len(env["outbound"]) == 1
-    env["send_inbound"](CHAT, "Menu principal", "in-b")
+    env["send_inbound"](CHAT, "Digite uma opção do menu principal", "in-b")
     mission = env["store"].get_mission("admin", mid)
     assert mission.status == "pending_approval"
     assert len(env["outbound"]) == 1
@@ -242,6 +242,7 @@ def test_group_summary_ignores_owner_closed_migrations(tmp_path: Path) -> None:
         [
             {"action": "close", "close_reason": "goal_met", "summary": "Primeiro terminou."},
             {"action": "close", "close_reason": "goal_met", "summary": "Segundo terminou."},
+            {"action": "close", "close_reason": "goal_met", "summary": "Terceiro terminou."},
         ],
         now=NOW,
     )
@@ -249,13 +250,174 @@ def test_group_summary_ignores_owner_closed_migrations(tmp_path: Path) -> None:
     _create(env, target_chat_id="5511900000202@c.us", target_label="Contato B", group="cmp")
     old = _create(env, target_chat_id="5511900000203@c.us", target_label="Contato Antigo", group="cmp")
     env["call_tool"](UPDATE_MISSION_STATUS, {"mission_id": old["mission_id"], "status": "closed"})
+    _create(env, target_chat_id="5511900000203@c.us", target_label="Contato Novo", group="cmp")
     env["send_inbound"]("5511900000201@c.us", "Pronto", "g1")
     env["send_inbound"]("5511900000202@c.us", "Pronto", "g2")
+    assert not any("Resumo do grupo" in msg.text for msg in env["telegram"].sent)
+    env["send_inbound"]("5511900000203@c.us", "Pronto", "g3")
     texts = [msg.text for msg in env["telegram"].sent]
-    assert any("Resumo do grupo" in text for text in texts)
     summary = next(text for text in texts if "Resumo do grupo" in text)
     assert "Contato Antigo" not in summary
+    assert "Contato A" in summary and "Contato B" in summary and "Contato Novo" in summary
+
+
+def _group_member(env: dict[str, Any], number: int, label: str, **extra: Any) -> str:
+    return _create(
+        env,
+        target_chat_id=f"55119000002{number:02d}@c.us",
+        target_label=label,
+        group="cmp",
+        **extra,
+    )["mission_id"]
+
+
+def _finish(env: dict[str, Any], mid: str, reason: str = "goal_met", **extra: Any) -> None:
+    updated = env["store"].update_mission(
+        "admin",
+        mid,
+        lambda m: replace(
+            m, status="closed", close_reason=reason, close_summary=f"Resultado {m.target_label}", **extra
+        ),
+    )
+    env["engine"].notify_mission_closed(updated)
+
+
+@pytest.mark.parametrize("cancelled_contact", [False, True])
+def test_group_summary_keeps_owner_closed_results(tmp_path: Path, cancelled_contact: bool) -> None:
+    env = _make_stack(tmp_path, [], now=NOW)
+    first = _group_member(env, 1, "Contato A", subject="Consulta")
+    second = _group_member(env, 2, "Contato B", subject="Retorno")
+    cancelled = _group_member(
+        env,
+        3,
+        "Contato Cancelado",
+        start_at="2027-01-20T09:00:00-03:00",
+        initial_message="Bom dia, qual o valor?",
+        subject="Cancelamento",
+    )
+    env["store"].append_history("admin", first, role="contact", text="A consulta custa cem reais.")
+    if cancelled_contact:
+        env["store"].append_history("admin", cancelled, role="contact", text="Posso atender amanhã.")
+    env["call_tool"](UPDATE_MISSION_STATUS, {"mission_id": cancelled, "status": "closed"})
+    assert env["store"].get_mission("admin", cancelled).close_reason == "owner_cancelled"
+    env["call_tool"](UPDATE_MISSION_STATUS, {"mission_id": first, "status": "closed"})
+    _finish(env, second)
+    summaries = [msg.text for msg in env["telegram"].sent if "Resumo do grupo" in msg.text]
+    assert len(summaries) == 1
+    summary = summaries[0]
     assert "Contato A" in summary and "Contato B" in summary
+    assert ("Contato Cancelado" in summary) is cancelled_contact
+
+
+FOLLOW_UP = MissionSuggestion(
+    suggestion_id="s-abcdef12",
+    kind="referral",
+    label="Indicacao Pendente",
+    follow_up_at="2027-01-16T12:00:00Z",
+    note="Indicacao Pendente",
+)
+
+
+@pytest.mark.parametrize("scenario", ["waiting", "final", "excluded", "single_remaining"])
+def test_owner_closed_member_pending_suggestions_are_notified(tmp_path: Path, scenario: str) -> None:
+    env = _make_stack(tmp_path, [], now=NOW)
+    first = _group_member(env, 1, "Contato A")
+    second = _group_member(env, 2, "Contato B")
+    env["store"].update_mission("admin", first, lambda m: replace(m, suggestions=(FOLLOW_UP,)))
+    reason = "owner_closed"
+    if scenario == "final":
+        _finish(env, second)
+        env["telegram"].sent.clear()
+    elif scenario == "excluded":
+        third = _group_member(env, 3, "Contato C")
+        _finish(env, second)
+        _finish(env, third)
+        reason = "owner_cancelled"
+        env["telegram"].sent.clear()
+    elif scenario == "single_remaining":
+        env["store"].update_mission(
+            "admin", second, lambda m: replace(m, status="closed", close_reason="owner_cancelled")
+        )
+    _finish(env, first, reason=reason)
+    texts = [msg.text for msg in env["telegram"].sent]
+    assert texts
+    assert any("Indicacao Pendente" in text for text in texts)
+    if scenario == "excluded":
+        summary = next(text for text in texts if "Resumo do grupo" in text)
+        assert "Contato A" not in summary
+
+
+@pytest.mark.parametrize(
+    ("label", "template", "expected"),
+    [
+        ("Clinica Exemplo (avaliacao)", "1. Clinica Exemplo — {id}, ativa", "1. Clinica Exemplo, ativa"),
+        ("Clinica Exemplo - avaliacao", "1. Clinica Exemplo — {id}, ativa", "1. Clinica Exemplo, ativa"),
+        ("Clinica Exemplo (avaliacao)", "Clinica Exemplo (avaliacao) ({id}), ativa", "Clinica Exemplo (avaliacao), ativa"),
+        ("Clinica Exemplo (avaliacao)", "Clinica Exemplo (agora {id}), ativa", "Clinica Exemplo, ativa"),
+        ("Clinica Exemplo (avaliacao)", "Clinica Exemplo [anterior: {id}], ativa", "Clinica Exemplo, ativa"),
+        ("Clinica Exemplo (avaliacao)", "Clinica Exemplo (recriada como {id}), ativa", "Clinica Exemplo, ativa"),
+        ("Clinica Exemplo (avaliacao)", "Clinica Exemplo ({id}, ativa)", "Clinica Exemplo (ativa)"),
+        ("Clinica Exemplo (avaliacao)", "Clinica Exemplo, id: {id}", "Clinica Exemplo"),
+        ("Clinica Exemplo (avaliacao)", "{id} — Clinica Exemplo, ativa", "Clinica Exemplo, ativa"),
+        ("Clinica Exemplo (avaliacao)", "Clinica Exemplo (agora {id})\n{id} respondeu", "Clinica Exemplo\nClinica Exemplo (avaliacao) respondeu"),
+        ("Clinica Exemplo (avaliacao)", "Recriei a missao (agora {id}).", "Recriei a missao (agora Clinica Exemplo (avaliacao))."),
+        ("Clinica Exemplo (avaliacao)", "Clinica Exemplo (ativa, agora {id})", "Clinica Exemplo (ativa)"),
+    ],
+)
+def test_redaction_removes_ids_when_line_already_names_contact(
+    tmp_path: Path, label: str, template: str, expected: str
+) -> None:
+    env = _make_stack(tmp_path, [], now=NOW)
+    mission = env["store"].get_mission("admin", _create(env, target_label=label)["mission_id"])
+    assert redact_mission_ids(template.format(id=mission.mission_id), [mission]) == expected
+
+
+@pytest.mark.parametrize(
+    ("objective", "expected"),
+    [
+        ("Consultar a Dra. Ana sobre o valor. Depois comparar.", "Consultar a Dra. Ana sobre o valor"),
+        ("Falar com Dr. Paulo. Depois comparar.", "Falar com Dr. Paulo"),
+        ("Perguntar ao Sr. Carlos. Depois comparar.", "Perguntar ao Sr. Carlos"),
+        ("Perguntar à Sra. Carla. Depois comparar.", "Perguntar à Sra. Carla"),
+        ("Agendar com Prof. Lima. Depois comparar.", "Agendar com Prof. Lima"),
+        ("Falar com J. Silva sobre a consulta. Depois comparar.", "Falar com J. Silva sobre a consulta"),
+        ("Saber o valor? Depois comparar.", "Saber o valor"),
+    ],
+)
+def test_subject_fallback_keeps_abbreviations(tmp_path: Path, objective: str, expected: str) -> None:
+    env = _make_stack(tmp_path, [], now=NOW)
+    mission = env["store"].get_mission("admin", _create(env, objective=objective)["mission_id"])
+    assert mission_subject_line(mission) == expected
+
+
+def test_group_notification_shows_only_per_member_subjects(tmp_path: Path) -> None:
+    env = _make_stack(tmp_path, [], now=NOW)
+    first = env["store"].get_mission("admin", _group_member(env, 1, "Contato A", subject="Consulta"))
+    second = env["store"].get_mission("admin", _group_member(env, 2, "Contato B", subject="Retorno"))
+    rendered = render_mission_notification(
+        MissionNotification(event="group_completed", mission=second, group_members=(first, second))
+    )
+    for text in (rendered.plain_text, rendered.html_text):
+        header, _, rest = text.partition("•")
+        assert "Resumo do grupo: cmp" in header
+        assert "Assunto:" not in header
+        assert rest.count("Assunto: Consulta") == 1
+        assert rest.count("Assunto: Retorno") == 1
+
+
+@pytest.mark.parametrize("reply", ["sim", "ok", "oi", "  Sim!  ", "12345678901234"])
+def test_loop_guard_ignores_short_repeated_replies(tmp_path: Path, reply: str) -> None:
+    env = _make_stack(tmp_path, [], now=NOW)
+    mission = env["store"].get_mission("admin", _create(env)["mission_id"])
+    history = tuple(
+        MissionHistoryEntry(role="contact", text=reply, ts=NOW.isoformat()) for _ in range(2)
+    )
+    assert detect_reply_loop(replace(mission, history=history), NOW) is None
+    longer = tuple(
+        MissionHistoryEntry(role="contact", text="123456789012345", ts=NOW.isoformat())
+        for _ in range(2)
+    )
+    assert detect_reply_loop(replace(mission, history=longer), NOW) == "repeated_contact_message"
 
 
 def test_admin_soul_requires_edit_instead_of_recreate() -> None:

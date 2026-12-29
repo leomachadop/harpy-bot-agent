@@ -49,6 +49,7 @@ logger = logging.getLogger("worker.mission_engine")
 
 RAPID_AUTO_REPLY_WINDOW = timedelta(minutes=10)
 RAPID_AUTO_REPLY_THRESHOLD = 3
+REPEATED_CONTACT_MIN_CHARS = 15
 
 
 def _normalized_text(text: str) -> str:
@@ -58,13 +59,18 @@ def _normalized_text(text: str) -> str:
 def detect_reply_loop(mission: Mission, now: datetime) -> str | None:
     """Return a loop reason when automatic replies should be held for the owner.
 
-    - repeated_contact_message: the latest contact message repeats an earlier one.
+    - repeated_contact_message: the latest contact message, if at least 15 characters
+      long, repeats an earlier one.
     - rapid_auto_replies: at least 3 outbound messages were sent in the last 10 minutes.
     """
     contact_texts = [
         _normalized_text(entry.text) for entry in mission.history if entry.role == "contact"
     ]
-    if len(contact_texts) >= 2 and contact_texts[-1] and contact_texts[-1] in contact_texts[:-1]:
+    if (
+        len(contact_texts) >= 2
+        and len(contact_texts[-1]) >= REPEATED_CONTACT_MIN_CHARS
+        and contact_texts[-1] in contact_texts[:-1]
+    ):
         return "repeated_contact_message"
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
@@ -88,6 +94,41 @@ _OWNER_END_REASONS = frozenset({"owner_closed", "owner_cancelled"})
 
 def _owner_ended(mission: Mission) -> bool:
     return mission.status == "closed" and mission.close_reason in _OWNER_END_REASONS
+
+
+def _newer_mission(candidate: Mission, mission: Mission, candidate_index: int, index: int) -> bool:
+    try:
+        if candidate.created_at and mission.created_at:
+            left, right = parse_iso_utc(candidate.created_at), parse_iso_utc(mission.created_at)
+            if left != right:
+                return left > right
+    except (ValueError, TypeError):
+        pass
+    return candidate_index > index
+
+
+def _group_summary_members(members: list[Mission]) -> list[Mission]:
+    """Keep real results while dropping superseded and unused cancelled missions."""
+    relevant: list[Mission] = []
+    for index, mission in enumerate(members):
+        if _owner_ended(mission):
+            superseded = any(
+                other.channel == mission.channel
+                and other.target_chat_id.strip() == mission.target_chat_id.strip()
+                and other.mission_id != mission.mission_id
+                and _newer_mission(other, mission, other_index, index)
+                for other_index, other in enumerate(members)
+            )
+            if superseded:
+                continue
+            if mission.close_reason == "owner_cancelled" and not (
+                mission.last_contact_at
+                or any(entry.role == "contact" for entry in mission.history)
+            ):
+                continue
+        relevant.append(mission)
+    return relevant
+
 
 DEFAULT_DEBOUNCE_SECONDS = 45.0
 _GROUP_CHAT_SUFFIXES: tuple[str, ...] = ("@g.us", "@broadcast")
@@ -754,34 +795,39 @@ class MissionEngine:
     def notify_mission_closed(self, closed: Mission, *, auto_sent: bool = False) -> None:
         """Emit close notification and, when all members of a group are closed, a consolidated summary.
 
-        Missions closed or cancelled by the owner (for example, closed only to be
-        recreated with other settings) are left out of the group comparison and do
-        not hold it back. A scheduled member that has not finished still does; move
-        it to another group to get the comparison of the members that finished.
+        Owner-ended missions are left out only when a newer mission for the same
+        chat exists in the group, or when they were cancelled before any contact
+        message. Pending suggestions are still shown to the owner. A scheduled
+        member that has not finished still holds the summary; move it to another
+        group to get the comparison of the members that finished.
         """
+        event = "hybrid_auto_sent_and_closed" if auto_sent else "closed"
         if closed.group:
             members = [
                 m for m in self._store.list_missions(closed.profile, include_closed=True)
                 if m.group == closed.group
             ]
             if len(members) > 1:
-                relevant = [m for m in members if not _owner_ended(m)]
+                relevant = _group_summary_members(members)
                 owner_ended = _owner_ended(closed)
                 has_pending_suggestions = any(s.status == "pending" for s in closed.suggestions)
+                included = any(m.mission_id == closed.mission_id for m in relevant)
                 if len(relevant) > 1:
                     all_closed = all(m.status == "closed" for m in relevant)
                     if not all_closed:
                         # Suppress routine per-mission close notices while sibling missions are still
                         # running, unless there are actionable suggestions or a hybrid auto-send to show.
-                        if not owner_ended and (has_pending_suggestions or auto_sent):
-                            event = "hybrid_auto_sent_and_closed" if auto_sent else "closed"
+                        if has_pending_suggestions or (auto_sent and not owner_ended):
                             self.emit_notification(MissionNotification(event=event, mission=closed))
                         return
-                    self._emit_group_summary(closed.profile, closed.group, relevant, anchor=closed)
+                    sent = self._emit_group_summary(
+                        closed.profile, closed.group, relevant, anchor=closed
+                    )
+                    if has_pending_suggestions and (not included or (owner_ended and not sent)):
+                        self.emit_notification(MissionNotification(event=event, mission=closed))
                     return
-                if owner_ended:
+                if owner_ended and not has_pending_suggestions:
                     return
-        event = "hybrid_auto_sent_and_closed" if auto_sent else "closed"
         self.emit_notification(MissionNotification(event=event, mission=closed))
 
     def maybe_emit_group_summary(self, profile: str, group: str) -> None:
@@ -789,13 +835,13 @@ class MissionEngine:
         members = [
             m for m in self._store.list_missions(profile, include_closed=True) if m.group == group
         ]
-        relevant = [m for m in members if not _owner_ended(m)]
+        relevant = _group_summary_members(members)
         if len(relevant) > 1 and all(m.status == "closed" for m in relevant):
             self._emit_group_summary(profile, group, relevant, anchor=relevant[-1])
 
     def _emit_group_summary(
         self, profile: str, group: str, members: list[Mission], *, anchor: Mission
-    ) -> None:
+    ) -> bool:
         if self._claim_group_summary(profile, group, [m.mission_id for m in members]):
             self.audit(
                 profile,
@@ -811,6 +857,8 @@ class MissionEngine:
                     group_members=tuple(members),
                 )
             )
+            return True
+        return False
 
     def _claim_group_summary(self, profile: str, group: str, member_ids: list[str]) -> bool:
         if self._telegram_state is not None:

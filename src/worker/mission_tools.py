@@ -531,7 +531,7 @@ def render_mission_notification(
     tz_name = (m.quiet_hours.timezone if m.quiet_hours else None) or display_timezone
     contact_html = f"<b>{_esc(m.target_label)}</b>"
     contact_plain = m.target_label
-    subject_line = mission_subject_line(m)
+    subject_line = "" if notification.event == "group_completed" else mission_subject_line(m)
     context_plain_lines: list[str] = []
     if subject_line:
         context_plain_lines.append(f"Assunto: {subject_line}")
@@ -2377,6 +2377,15 @@ def _recent_closed_mission(
     return best
 
 
+_SUBJECT_ABBREVIATIONS = frozenset({
+    "dra", "dr", "dras", "drs", "sra", "sr", "sras", "srs", "srta", "srto",
+    "prof", "profa", "profs", "profas", "eng", "enga", "adv", "arq",
+    "sta", "sto", "st", "av", "nº", "num", "etc", "ex", "pp", "pág", "pag",
+    "obs", "tel", "cel", "aprox", "ref", "cia", "ltda", "mr", "mrs",
+    "ms", "jr", "vs", "fig", "art", "inc", "dept",
+})
+
+
 def mission_subject_line(mission: Mission) -> str:
     """Return the subject, or a deterministic one-line shortening of the objective."""
     if mission.subject:
@@ -2387,6 +2396,17 @@ def mission_subject_line(mission: Mission) -> str:
     sentence = text
     for index, char in enumerate(text):
         if char in ".!?" and (index + 1 == len(text) or text[index + 1] == " "):
+            if char == "." and index + 1 < len(text):
+                token = text[:index].rsplit(" ", 1)[-1]
+                parts = "".join(
+                    c if c.isalnum() or c in ".º" else " " for c in token
+                ).split()
+                token = parts[-1].casefold() if parts and any(c.isalnum() for c in parts[-1]) else ""
+                single_or_dotted = bool(token) and all(
+                    len(part) == 1 and part.isalpha() for part in token.split(".")
+                )
+                if single_or_dotted or token in _SUBJECT_ABBREVIATIONS:
+                    continue
             sentence = text[: index + 1]
             break
     sentence = sentence.rstrip(".!?").strip() or sentence
