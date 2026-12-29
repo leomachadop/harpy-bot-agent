@@ -57,6 +57,7 @@ from worker.documents import (
     sanitize_original_name,
 )
 from worker.logging_setup import error_status_code
+from worker.mascot import MascotStateStore
 from worker.mission_id_redaction import redact_profile_reply
 from worker.payload import (
     Attachment,
@@ -357,6 +358,7 @@ class MessageProcessor:
         mission_store: Any | None = None,
         reply_drafts: Any | None = None,
         approval_broker: ApprovalBroker | None = None,
+        mascot: MascotStateStore | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
@@ -377,6 +379,9 @@ class MessageProcessor:
         self._mission_store = mission_store
         self._reply_drafts = reply_drafts
         self._approvals = approval_broker or ApprovalBroker()
+        self.mascot = mascot or MascotStateStore(
+            getattr(settings, "mascot_state_path", "")
+        )
         self._failures: dict[str, int] = {}
         self._activity_warned = False
 
@@ -411,6 +416,7 @@ class MessageProcessor:
             logger.info("message_discarded reason=stop_all profile=%s", profile)
             return "discarded_stop_all"
         self._touch_activity()
+        self.mascot.apply_event("message_received", profile=profile)
 
         if incoming.callback_query is not None:
             cb_data = incoming.callback_query.data
@@ -443,6 +449,7 @@ class MessageProcessor:
                     )
             self._delete(receipt_handle, context="callback_query")
             self._failures.pop(sqs_message_id, None)
+            self.mascot.publish("idle", profile=profile, event="boot_complete")
             return "callback_handled"
 
         if self._reply_drafts is not None and not is_newtopic_command(incoming.text):
@@ -450,6 +457,7 @@ class MessageProcessor:
                 if self._reply_drafts.try_handle_pending_edit(incoming):
                     self._delete(receipt_handle, context="reply_draft_edit")
                     self._failures.pop(sqs_message_id, None)
+                    self.mascot.publish("idle", profile=profile, event="boot_complete")
                     return "reply_draft_edit_handled"
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
@@ -461,6 +469,7 @@ class MessageProcessor:
                 if self._mission_callbacks.try_handle_pending_edit(incoming):
                     self._delete(receipt_handle, context="mission_edit")
                     self._failures.pop(sqs_message_id, None)
+                    self.mascot.publish("idle", profile=profile, event="boot_complete")
                     return "mission_edit_handled"
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
@@ -616,6 +625,19 @@ class MessageProcessor:
                         visibility_seconds=self.settings.sqs_processing_visibility_seconds,
                         on_beat=self._on_beat,
                     ):
+                        topic_label = " ".join(
+                            str(getattr(topic, field, "") or "")
+                            for field in ("role", "name")
+                        ).lower()
+                        self.mascot.apply_event(
+                            "aerie_workflow"
+                            if any(
+                                marker in topic_label
+                                for marker in ("aerie", "finance", "financ")
+                            )
+                            else "model_started",
+                            profile=profile,
+                        )
                         with TypingIndicator(
                             self.telegram,
                             incoming.chat_id,
@@ -640,6 +662,7 @@ class MessageProcessor:
                         reply_text = redact_profile_reply(
                             self._mission_store, profile, reply_text
                         )
+                        self.mascot.apply_event("reply_sending", profile=profile)
                         self.telegram.send_message(
                             incoming.chat_id,
                             reply_text,
@@ -671,6 +694,7 @@ class MessageProcessor:
 
             self._delete(receipt_handle, context="replied")
             self._failures.pop(sqs_message_id, None)
+            self.mascot.publish("idle", profile=profile, event="boot_complete")
             logger.info("message_processed profile=%s", profile)
             return "replied"
         finally:
@@ -706,6 +730,7 @@ class MessageProcessor:
                 type(exc).__name__,
                 _status_code(exc),
             )
+        self.mascot.publish("idle", profile=incoming.profile, event="boot_complete")
         self._delete(receipt_handle, context="stopped")
         self._touch_activity()
         logger.info("message_processed profile=%s outcome=stopped", incoming.profile)
@@ -1085,6 +1110,7 @@ class MessageProcessor:
             _status_code(exc),
         )
         self._touch_activity()
+        self.mascot.apply_event("turn_failed", profile=incoming.profile)
 
         if attempt >= max_attempts:
             try:

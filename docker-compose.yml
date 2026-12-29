@@ -267,6 +267,8 @@ services:
       ACTIVITY_FILE_PATH: /state/activity.heartbeat
       # Active per-chat Hermes session ids after 409 unknown_execution recovery
       HERMES_SESSION_STATE_PATH: /state/hermes-sessions.json
+      # Animated mascot state (state/mascot-state.json on the host; see mascot/)
+      HARPY_MASCOT_STATE_PATH: /state/mascot-state.json
       WORKSPACES_ROOT: /workspaces
       # Shared power-control directory (mounted below, worker-only). The worker
       # writes shutdown-request.json / cancel-request.json for the host

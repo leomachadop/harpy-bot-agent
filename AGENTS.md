@@ -89,8 +89,13 @@ docker/hermes/
   templates/partner/               # safe toolset; isolated memory/sessions and API key
   templates/guest/                 # safe toolset (web, memory, todo, skills, cronjob)
   templates/casa/                  # safe toolset; shared household memory
+mascot/
+  harpy-mascot.js                  # animated mascot web component (SVG parts, states/profiles)
+  index.html                       # standalone demo / state simulator
+  README.md                        # mascot states, live-state file and sticker notes
 src/worker/
   __main__.py main.py              # python -m worker entrypoint, client wiring
+  mascot.py                        # best-effort mascot state publisher (state/mascot-state.json)
   config.py                        # Settings.from_env (errors name variables only)
   control.py                       # out-of-band control payload parser, ActiveTurnRegistry, ControlListener
   documents.py                     # Embedded text/Office/PDF validation, MarkItDown subprocess conversion, Markdown sanitization
@@ -1533,6 +1538,8 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
     control-listener start/stop lifecycle, heartbeat callback wiring and `stop_all` barrier
     invalidation/discard of messages queued before the stop (worker + processor).
   - `test_healthcheck.py` — fresh/stale/missing heartbeat and env handling.
+  - `test_mascot.py` — mascot event→state mapping, atomic state JSON with no
+    private fields, invalid state/profile fallback, unwritable-path tolerance.
   - `test_hermes_seed.py` — DeepSeek primary + xAI Grok `fallback_providers` rendering for all
     profiles, DeepSeek-only mode when `XAI_API_KEY` is empty/placeholder, custom model/base URL
     overrides, legacy OpenRouter compatibility and `LLM_PROVIDER` override, per-profile keys

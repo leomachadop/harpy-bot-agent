@@ -485,6 +485,7 @@ class ControlListener:
         power_dir: str | Path = DEFAULT_HARPY_POWER_DIR,
         stop_all_barrier: StopAllBarrier | None = None,
         on_stop_all: Callable[[], None] | None = None,
+        on_power_event: Callable[[str], None] | None = None,
     ) -> None:
         self._sqs = sqs
         self._queue_url = queue_url
@@ -498,6 +499,7 @@ class ControlListener:
         self._power_dir = Path(power_dir)
         self.stop_all_barrier = stop_all_barrier or StopAllBarrier()
         self._on_stop_all = on_stop_all
+        self._on_power_event = on_power_event
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -644,6 +646,8 @@ class ControlListener:
         # No success reply: the Lambda already sent the single confirmation; the
         # worker only reports real failures to write the host handoff file.
         logger.info("power_command action=pc_off outcome=written request_id=%s", request_id)
+        if self._on_power_event is not None:
+            self._on_power_event("pc_off")
         self._delete(receipt_handle)
 
     def _handle_pc_cancel(self, command: ControlStopCommand, receipt_handle: str) -> None:
@@ -672,6 +676,8 @@ class ControlListener:
         # No success reply: the Lambda already confirmed the cancellation; the
         # worker only reports real failures to write the host handoff file.
         logger.info("power_command action=pc_cancel outcome=written request_id=%s", request_id)
+        if self._on_power_event is not None:
+            self._on_power_event("boot_complete")
         self._delete(receipt_handle)
 
     def _remove_shutdown_request(self) -> None:

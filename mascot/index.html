@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Harpy — mascote animado</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f6f1fa; color: #2d2942; }
+    main { width: min(680px, calc(100vw - 32px)); text-align: center; padding: 28px 0 40px; }
+    harpy-mascot { --harpy-size: min(340px, 78vw); filter: drop-shadow(0 18px 24px rgb(59 53 80 / .16)); }
+    h1 { margin: 8px 0 4px; font-size: 28px; }
+    p { margin: 0 0 20px; opacity: .75; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin: 10px 0; }
+    button { border: 1px solid #cfc6e8; background: white; color: inherit; border-radius: 999px; padding: 8px 14px; cursor: pointer; font: inherit; }
+    button[aria-pressed="true"] { background: #6d5df6; border-color: #6d5df6; color: white; }
+    #status { min-height: 1.4em; font-weight: 650; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #171522; color: #f2eefc; }
+      button { background: #241f38; border-color: #453b6e; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <harpy-mascot id="mascot" state="sleep" profile="admin"></harpy-mascot>
+    <h1>Harpy</h1>
+    <p id="status">dormindo — PC desligado</p>
+    <div class="row" id="states" aria-label="Estados"></div>
+    <div class="row" id="profiles" aria-label="Perfis"></div>
+    <div class="row">
+      <button id="simulate" type="button">▶ Simular uma mensagem</button>
+    </div>
+  </main>
+  <script type="module">
+    import { HARPY_STATES, HARPY_PROFILES } from "./harpy-mascot.js";
+
+    const labels = {
+      sleep: "dormindo — PC desligado",
+      wake: "acordando — ligando o PC",
+      idle: "online — esperando",
+      listen: "ouvindo — mensagem recebida",
+      think: "pensando — modelo ou ferramenta rodando",
+      speak: "falando — enviando a resposta",
+      finance: "Aerie — cuidando das finanças",
+      celebrate: "pronto — deu certo!",
+      error: "ops — algo falhou, sem drama",
+    };
+    const mascot = document.querySelector("#mascot");
+    const status = document.querySelector("#status");
+
+    function buttons(container, values, apply) {
+      for (const value of values) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = value;
+        button.dataset.value = value;
+        button.addEventListener("click", () => apply(value));
+        container.append(button);
+      }
+    }
+    function sync() {
+      status.textContent = labels[mascot.state];
+      for (const b of document.querySelectorAll("#states button"))
+        b.setAttribute("aria-pressed", String(b.dataset.value === mascot.state));
+      for (const b of document.querySelectorAll("#profiles button"))
+        b.setAttribute("aria-pressed", String(b.dataset.value === mascot.profile));
+    }
+    buttons(document.querySelector("#states"), HARPY_STATES, (v) => { mascot.state = v; sync(); });
+    buttons(document.querySelector("#profiles"), HARPY_PROFILES, (v) => { mascot.profile = v; sync(); });
+
+    document.querySelector("#simulate").addEventListener("click", async () => {
+      const sequence = ["wake", "listen", "think", "speak", "celebrate", "idle"];
+      for (const state of sequence) {
+        mascot.state = state;
+        sync();
+        await new Promise((resolve) => setTimeout(resolve, state === "think" ? 2200 : 1400));
+      }
+    });
+
+    // Optional live mode: serve this folder over HTTP and pass
+    // ?stateUrl=/state/mascot-state.json to mirror the worker state file.
+    const stateUrl = new URLSearchParams(location.search).get("stateUrl");
+    if (stateUrl) {
+      const poll = async () => {
+        try {
+          const data = await (await fetch(stateUrl, { cache: "no-store" })).json();
+          if (data.state) mascot.state = data.state;
+          if (data.profile) mascot.profile = data.profile;
+          sync();
+        } catch { /* keep the last state */ }
+      };
+      poll();
+      setInterval(poll, 1500);
+    }
+    sync();
+  </script>
+</body>
+</html>

@@ -11,6 +11,7 @@ from worker.config import PROFILE_NAMES, ConfigError, Settings
 from worker.control import ActiveTurnRegistry, ControlListener, StopAllBarrier
 from worker.hermes import HermesClient
 from worker.logging_setup import configure_logging
+from worker.mascot import MascotStateStore
 from worker.mcp_server import ChannelToolsMcpServer
 from worker.mission_delivery import MissionDeliveryClient
 from worker.mission_engine import MissionEngine
@@ -60,6 +61,7 @@ def build_worker(settings: Settings) -> Worker:
     topics = TopicRegistry(settings.workspaces_root)
     tool_contexts = ToolContextRegistry(ttl_seconds=settings.tool_context_ttl_seconds)
     active_turns = ActiveTurnRegistry()
+    mascot = MascotStateStore(settings.mascot_state_path)
     stop_all_barrier = StopAllBarrier()
     channel_tools = ChannelTools(
         settings,
@@ -80,6 +82,7 @@ def build_worker(settings: Settings) -> Worker:
         tool_contexts=tool_contexts,
         active_turns=active_turns,
         stop_all_barrier=stop_all_barrier,
+        mascot=mascot,
     )
     mission_engine = None
     mission_tools = None
@@ -190,6 +193,7 @@ def build_worker(settings: Settings) -> Worker:
             power_dir=settings.harpy_power_dir,
             stop_all_barrier=stop_all_barrier,
             on_stop_all=processor.clear_pending_failures,
+            on_power_event=lambda event: mascot.apply_event(event, profile="admin"),
         )
     return Worker(
         settings,
@@ -201,6 +205,7 @@ def build_worker(settings: Settings) -> Worker:
         control_listener=control_listener,
         stop_all_barrier=stop_all_barrier,
         mission_scheduler=mission_scheduler,
+        mascot=mascot,
     )
 
 

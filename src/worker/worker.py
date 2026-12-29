@@ -11,6 +11,7 @@ from typing import Any
 
 from worker.control import StopAllBarrier, extract_sent_timestamp_ms
 from worker.logging_setup import error_status_code
+from worker.mascot import MascotStateStore
 from worker.processor import MessageProcessor
 
 logger = logging.getLogger("worker.loop")
@@ -33,6 +34,7 @@ class Worker:
         control_listener: Any | None = None,
         stop_all_barrier: StopAllBarrier | None = None,
         mission_scheduler: Any | None = None,
+        mascot: MascotStateStore | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
@@ -47,8 +49,16 @@ class Worker:
             self.stop_all_barrier = getattr(control_listener, "stop_all_barrier", None)
         self._stop_event = threading.Event()
         self._heartbeat_failed = False
+        self.mascot = mascot or getattr(processor, "mascot", None) or MascotStateStore(
+            getattr(settings, "mascot_state_path", "")
+        )
         self.processor = processor or MessageProcessor(
-            settings, sqs, telegram, router, on_beat=self.touch_heartbeat
+            settings,
+            sqs,
+            telegram,
+            router,
+            on_beat=self.touch_heartbeat,
+            mascot=self.mascot,
         )
         if (
             processor is not None
@@ -190,6 +200,7 @@ class Worker:
                 except (ValueError, OSError):
                     pass
         self.touch_heartbeat()
+        self.mascot.apply_event("worker_started")
         self._start_tools_server()
         self._start_control_listener()
         self._start_mission_scheduler()
@@ -210,6 +221,7 @@ class Worker:
                     )
                     self._stop_event.wait(self.settings.poll_error_backoff_seconds)
         finally:
+            self.mascot.apply_event("worker_stopped")
             self._stop_mission_scheduler()
             self._stop_control_listener()
             self._stop_tools_server()

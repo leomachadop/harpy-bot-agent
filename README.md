@@ -64,6 +64,10 @@ Then open <http://harpy.localhost>, send a message to `@harpy_leo_bot` and check
   bridges or transcription, always asking for your approval first.
 - **Forum topics.** Telegram supergroups with topics are supported, and `admin` can create topics
   with `/newtopic`.
+- **Animated mascot.** `mascot/` contains a cute animated Harpy (sleeping,
+  waking, listening, thinking, speaking, Aerie finance mode and more) as a
+  dependency-free web component. The worker publishes its live state to
+  `state/mascot-state.json`; open `mascot/index.html` to play with it.
 - **Commands.** `/stop` stops running tasks. `/pcoff` shuts down the PC and cuts its smart
   outlet, and `/pccancel` cancels that within about 30 seconds. These are admin-only.
 - **Google Workspace (optional, `admin` only).** Connect Gmail, Calendar, Drive, Sheets, Docs
