@@ -46,6 +46,7 @@ DEFAULT_MISSIONS_FOLLOWUP_AFTER_HOURS = 24.0
 DEFAULT_MISSIONS_MAX_FOLLOWUPS = 1
 DEFAULT_MISSIONS_DEFAULT_FOLLOWUP_TEMPLATE = ""
 DEFAULT_MISSIONS_DEFAULT_QUIET_HOURS = ""
+DEFAULT_REPLY_DRAFTS_TTL_SECONDS = 86400.0
 
 
 class ConfigError(Exception):
@@ -116,6 +117,8 @@ class Settings:
     missions_max_followups: int = DEFAULT_MISSIONS_MAX_FOLLOWUPS
     missions_default_followup_template: str = DEFAULT_MISSIONS_DEFAULT_FOLLOWUP_TEMPLATE
     missions_default_quiet_hours: str = DEFAULT_MISSIONS_DEFAULT_QUIET_HOURS
+    contact_notices_webhook_secret: str = ""
+    reply_drafts_ttl_seconds: float = DEFAULT_REPLY_DRAFTS_TTL_SECONDS
     log_level: str = "INFO"
 
     @classmethod
@@ -308,6 +311,15 @@ class Settings:
                     "HARPY_MISSIONS_DISPLAY_TIMEZONE",
                     DEFAULT_MISSIONS_DISPLAY_TIMEZONE,
                 ),
+            ),
+            contact_notices_webhook_secret=_optional(
+                source, "HARPY_CONTACT_NOTICES_WEBHOOK_SECRET", ""
+            ),
+            reply_drafts_ttl_seconds=_number(
+                source,
+                "HARPY_REPLY_DRAFTS_TTL_SECONDS",
+                DEFAULT_REPLY_DRAFTS_TTL_SECONDS,
+                minimum=1.0,
             ),
             log_level=_optional(source, "LOG_LEVEL", "INFO").upper(),
         )
