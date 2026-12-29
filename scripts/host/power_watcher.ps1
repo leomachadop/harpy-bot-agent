@@ -288,12 +288,13 @@ function Invoke-DockerComposeStop {
     $output = @()
     $exitCode = 1
     try {
-        if (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue) {
-            $output = Invoke-WithAuthoritativeDotEnv -EnvFile $envFilePath -ScriptBlock {
-                & docker @arguments 2>&1 | ForEach-Object { "$_" }
-            }
-        } else {
-            $output = & docker @arguments 2>&1 | ForEach-Object { "$_" }
+        if (-not (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue)) {
+            # Fail closed: never run compose unprotected when the helper is absent.
+            Write-Log "compose-env.ps1 is missing or failed to load; refusing to run docker compose because the install .env would not be authoritative" "ERROR"
+            return 1
+        }
+        $output = Invoke-WithAuthoritativeDotEnv -EnvFile $envFilePath -ScriptBlock {
+            & docker @arguments 2>&1 | ForEach-Object { "$_" }
         }
         $exitCode = $LASTEXITCODE
     } catch {

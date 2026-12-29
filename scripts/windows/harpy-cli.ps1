@@ -148,7 +148,13 @@ function Invoke-DockerCli {
         }
         $isCompose = ($Arguments.Count -gt 0 -and $Arguments[0] -eq "compose")
         $envFilePath = Join-Path $script:InstallDir ".env"
-        if ($isCompose -and (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue)) {
+        if ($isCompose) {
+            # Fail closed: never run compose unprotected when the helper is absent.
+            if (-not (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue)) {
+                Write-CliError "compose-env.ps1 is missing or failed to load; refusing to run docker compose because the install .env would not be authoritative"
+                $script:ExitCode = 1
+                return
+            }
             Invoke-WithAuthoritativeDotEnv -EnvFile $envFilePath -ScriptBlock {
                 & docker @Arguments
             }

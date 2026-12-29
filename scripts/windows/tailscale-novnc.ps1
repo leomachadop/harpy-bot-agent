@@ -276,11 +276,12 @@ function Update-AndroidNoVncAfterPublish {
             . $composeEnvScript
         }
         $composeArgs = @("compose", "--project-directory", $root, "-f", $composeFile, "--env-file", $EnvFile, "up", "-d", "--no-deps", "hermes")
-        $result = if (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue) {
-            Invoke-WithAuthoritativeDotEnv -EnvFile $EnvFile -ScriptBlock {
-                Invoke-NoVncDocker -Arguments $composeArgs
-            }
-        } else {
+        if (-not (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue)) {
+            # Fail closed: never run compose unprotected when the helper is absent.
+            if ($Log) { & $Log "compose-env.ps1 is missing or failed to load; refusing to run docker compose because the install .env would not be authoritative" }
+            return $true
+        }
+        $result = Invoke-WithAuthoritativeDotEnv -EnvFile $EnvFile -ScriptBlock {
             Invoke-NoVncDocker -Arguments $composeArgs
         }
         if ($result.ExitCode -ne 0) {

@@ -200,10 +200,11 @@ try {
                 Write-Log ("docker: {0}" -f $line)
             }
         }
-        if (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue) {
-            return Invoke-WithAuthoritativeDotEnv -EnvFile $EnvFile -ScriptBlock $invoke
+        if (-not (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue)) {
+            # Fail closed: never run compose unprotected when the helper is absent.
+            throw "compose-env.ps1 is missing or failed to load; refusing to run docker compose because the install .env would not be authoritative"
         }
-        return & $invoke
+        return Invoke-WithAuthoritativeDotEnv -EnvFile $EnvFile -ScriptBlock $invoke
     }
     $pullArgs = @("compose", "--project-directory", $RepoRoot, "-f", $composeFile, "--env-file", $EnvFile, "pull") + $services
     $pullResult = & $runCompose $pullArgs

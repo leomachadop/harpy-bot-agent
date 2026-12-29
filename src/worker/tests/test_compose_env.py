@@ -94,3 +94,52 @@ def test_powershell_invoke_with_authoritative_dotenv_strips_and_restores(tmp_pat
     )
     assert lines["INSIDE"] == "|||cli-intentional|keep-unrelated"
     assert lines["AFTER"] == "stale-host-key|stale-xai-key|stale-ver|cli-intentional"
+
+
+def test_launchers_fail_closed_when_compose_env_helper_is_missing():
+    # A missing helper must not silently fall back to running docker compose
+    # with host env vars taking precedence over the install .env.
+    silent_fallbacks = (
+        "} else {\n        & $invoke",
+        "return & $invoke",
+        "} else {\n            Invoke-NoVncDocker -Arguments $composeArgs",
+        "$output = & docker @arguments",
+    )
+    for launcher in COMPOSE_LAUNCHERS:
+        content = launcher.read_text(encoding="utf-8")
+        assert "refusing to run docker compose" in content, launcher.name
+        for pattern in silent_fallbacks:
+            assert pattern not in content, (launcher.name, pattern)
+
+
+def test_installer_requires_compose_env_helper_in_bundle():
+    installer = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
+    assert '"scripts\\windows\\compose-env.ps1"' in installer
+
+
+def test_powershell_dotenv_key_parsing_handles_export_indent_and_bom(tmp_path: Path):
+    ps = shutil.which("pwsh") or shutil.which("powershell")
+    if not ps:
+        pytest.skip("PowerShell not available on this host")
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\ufeff# comment\n"
+        "  INDENTED_KEY=1\n"
+        "export EXPORTED_KEY=2\n"
+        "\texport TAB_EXPORTED_KEY=3\n"
+        "SPACED_EQUALS = 4\n"
+        "PLAIN_KEY=5\n",
+        encoding="utf-8",
+    )
+    probe = (
+        f". '{COMPOSE_ENV_SCRIPT}'; "
+        f"(Get-DotEnvKeys -Path '{env_file}') -join '|'"
+    )
+    proc = subprocess.run(
+        [ps, "-NoProfile", "-Command", probe],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "INDENTED_KEY|EXPORTED_KEY|TAB_EXPORTED_KEY|SPACED_EQUALS|PLAIN_KEY"

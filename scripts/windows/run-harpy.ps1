@@ -416,11 +416,12 @@ function Invoke-Compose {
             Write-Log ("docker: {0}" -f $line)
         }
     }
-    $result = if (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue) {
-        Invoke-WithAuthoritativeDotEnv -EnvFile $envFile -ScriptBlock $invoke
-    } else {
-        & $invoke
+    if (-not (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue)) {
+        # Fail closed: never run compose unprotected when the helper is absent.
+        Write-Log "compose-env.ps1 is missing or failed to load; refusing to run docker compose because the install .env would not be authoritative" "ERROR"
+        return 1
     }
+    $result = Invoke-WithAuthoritativeDotEnv -EnvFile $envFile -ScriptBlock $invoke
     return $result.ExitCode
 }
 
@@ -519,12 +520,7 @@ if ($SkipTasks) {
 Write-Log "HarpyBot container status:"
 Push-Location -LiteralPath $RepoRoot
 try {
-    $psArgs = @("compose", "--project-directory", $RepoRoot, "-f", $composeFile, "--env-file", $envFile, "ps")
-    $psResult = Invoke-NativeCommand -FilePath "docker" -Arguments $psArgs -OnOutput {
-        param($line)
-        Write-Log ("{0}" -f $line)
-    }
-    $psExit = $psResult.ExitCode
+    $psExit = Invoke-Compose -Arguments @("ps") -Description "Listing containers (docker compose ps)..."
 } finally {
     Pop-Location
 }

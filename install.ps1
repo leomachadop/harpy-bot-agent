@@ -364,7 +364,8 @@ function Test-BundleStaging {
         "harpy.cmd",
         "harpy.ps1",
         "scripts\windows\run-harpy.ps1",
-        "scripts\windows\harpy-cli.ps1"
+        "scripts\windows\harpy-cli.ps1",
+        "scripts\windows\compose-env.ps1"
     )
     foreach ($relative in $required) {
         $path = Join-Path $StagingDir $relative

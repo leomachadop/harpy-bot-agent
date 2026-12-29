@@ -172,12 +172,14 @@ try {
             Write-Log ("docker: {0}" -f $line)
         }
     }
-    $result = if (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue) {
-        Invoke-WithAuthoritativeDotEnv -EnvFile $envFile -ScriptBlock $invoke
+    if (-not (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue)) {
+        # Fail closed: never run compose unprotected when the helper is absent.
+        Write-Log "compose-env.ps1 is missing or failed to load; refusing to run docker compose because the install .env would not be authoritative" "ERROR"
+        $exitCode = 1
     } else {
-        & $invoke
+        $result = Invoke-WithAuthoritativeDotEnv -EnvFile $envFile -ScriptBlock $invoke
+        $exitCode = $result.ExitCode
     }
-    $exitCode = $result.ExitCode
 } catch {
     Write-Log ("docker compose failed: {0}" -f $_.Exception.GetType().Name) "ERROR"
     $exitCode = 1

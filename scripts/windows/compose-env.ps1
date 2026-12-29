@@ -42,8 +42,9 @@ function Get-DotEnvKeys {
     foreach ($rawLine in $lines) {
         if ($null -eq $rawLine) { continue }
         $line = [string]$rawLine
-        if ($line -match '^s*(?:#|$)') { continue }
-        if ($line -match '^s*(?:exports+)?([A-Za-z_][A-Za-z0-9_]*)s*=') {
+        $line = $line.TrimStart([char]0xFEFF)
+        if ($line -match '^\s*(?:#|$)') { continue }
+        if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=') {
             $key = $Matches[1]
             if ($seen.Add($key)) {
                 $keys.Add($key)

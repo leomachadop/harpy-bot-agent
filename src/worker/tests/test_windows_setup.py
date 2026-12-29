@@ -786,6 +786,7 @@ def _create_bundle_zip(
         "harpy.ps1": ROOT_HARPY_PS1.read_bytes(),
         "scripts/windows/run-harpy.ps1": RUN_HARPY.read_bytes(),
         "scripts/windows/harpy-cli.ps1": HARPY_CLI.read_bytes(),
+        "scripts/windows/compose-env.ps1": (WINDOWS_SCRIPTS / "compose-env.ps1").read_bytes(),
         "README.md": b"# bundle readme\n",
     }
     if include_malicious_entries:
