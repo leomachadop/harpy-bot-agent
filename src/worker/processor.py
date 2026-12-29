@@ -118,7 +118,12 @@ def _attachment_suffix(attachment: Attachment, file_path: Any) -> str:
 
 
 def format_reply_context(
-    reply: ReplyContext, *, mission_id: str | None = None
+    reply: ReplyContext,
+    *,
+    mission_id: str | None = None,
+    contact_notice_id: str | None = None,
+    contact_label: str | None = None,
+    reply_draft_id: str | None = None,
 ) -> str:
     """Render the replied-message reference block prepended before the user message."""
     author = "bot" if reply.from_is_bot else "user"
@@ -130,6 +135,12 @@ def format_reply_context(
     ]
     if mission_id:
         lines.append(f"replied_mission_id: {mission_id}")
+    if contact_notice_id:
+        lines.append(f"replied_contact_notice_id: {contact_notice_id}")
+    if contact_label:
+        lines.append(f"replied_contact_label: {contact_label}")
+    if reply_draft_id:
+        lines.append(f"replied_reply_draft_id: {reply_draft_id}")
     if reply.media:
         lines.append(f"replied_media: {reply.media}")
     text = truncate_reply_text(reply.text.strip())
@@ -344,6 +355,7 @@ class MessageProcessor:
         mission_telegram_state: Any | None = None,
         mission_callbacks: Any | None = None,
         mission_store: Any | None = None,
+        reply_drafts: Any | None = None,
         approval_broker: ApprovalBroker | None = None,
     ) -> None:
         self.settings = settings
@@ -363,6 +375,7 @@ class MessageProcessor:
         self._mission_telegram_state = mission_telegram_state
         self._mission_callbacks = mission_callbacks
         self._mission_store = mission_store
+        self._reply_drafts = reply_drafts
         self._approvals = approval_broker or ApprovalBroker()
         self._failures: dict[str, int] = {}
         self._activity_warned = False
@@ -414,6 +427,13 @@ class MessageProcessor:
                     logger.warning(
                         "approval_callback_failed error_type=%s", type(exc).__name__
                     )
+            elif self._reply_drafts is not None and self._reply_drafts.is_callback(cb_data):
+                try:
+                    self._reply_drafts.handle_callback(incoming)
+                except Exception as exc:  # noqa: BLE001 - never crash poll loop
+                    logger.warning(
+                        "reply_draft_callback_failed error_type=%s", type(exc).__name__
+                    )
             elif self._mission_callbacks is not None:
                 try:
                     self._mission_callbacks.handle_callback(incoming)
@@ -424,6 +444,17 @@ class MessageProcessor:
             self._delete(receipt_handle, context="callback_query")
             self._failures.pop(sqs_message_id, None)
             return "callback_handled"
+
+        if self._reply_drafts is not None and not is_newtopic_command(incoming.text):
+            try:
+                if self._reply_drafts.try_handle_pending_edit(incoming):
+                    self._delete(receipt_handle, context="reply_draft_edit")
+                    self._failures.pop(sqs_message_id, None)
+                    return "reply_draft_edit_handled"
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "reply_draft_edit_intercept_failed error_type=%s", type(exc).__name__
+                )
 
         if self._mission_callbacks is not None and not is_newtopic_command(incoming.text):
             try:
@@ -506,18 +537,33 @@ class MessageProcessor:
                         extra_lines=extra_lines + attachment_lines,
                     )
                     replied_mission_id: str | None = None
-                    if (
-                        incoming.reply_to is not None
-                        and self._mission_telegram_state is not None
-                    ):
-                        replied_mission_id = self._mission_telegram_state.lookup_message(
-                            profile,
-                            chat_id=incoming.chat_id,
-                            message_id=incoming.reply_to.message_id,
-                        )
+                    replied_contact_notice_id: str | None = None
+                    replied_contact_label: str | None = None
+                    replied_reply_draft_id: str | None = None
+                    if incoming.reply_to is not None:
+                        if self._mission_telegram_state is not None:
+                            replied_mission_id = self._mission_telegram_state.lookup_message(
+                                profile,
+                                chat_id=incoming.chat_id,
+                                message_id=incoming.reply_to.message_id,
+                            )
+                        if self._reply_drafts is not None:
+                            reply_ref = self._reply_drafts.lookup_reply_reference(
+                                profile,
+                                chat_id=incoming.chat_id,
+                                message_id=incoming.reply_to.message_id,
+                            )
+                            if reply_ref is not None:
+                                replied_contact_notice_id = reply_ref.get("notice_id")
+                                replied_contact_label = reply_ref.get("contact_label") or None
+                                replied_reply_draft_id = reply_ref.get("draft_id")
                     reference_block = (
                         format_reply_context(
-                            incoming.reply_to, mission_id=replied_mission_id
+                            incoming.reply_to,
+                            mission_id=replied_mission_id,
+                            contact_notice_id=replied_contact_notice_id,
+                            contact_label=replied_contact_label,
+                            reply_draft_id=replied_reply_draft_id,
                         )
                         if incoming.reply_to is not None
                         else ""

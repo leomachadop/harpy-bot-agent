@@ -30,6 +30,7 @@ from typing import Any
 
 from worker.channels import TOOL_NAMES, ChannelToolError, tool_schemas
 from worker.mission_tools import MISSION_TOOL_NAMES, mission_tool_schemas
+from worker.reply_drafts import REPLY_DRAFT_TOOL_NAMES, reply_draft_tool_schemas
 
 logger = logging.getLogger("worker.mcp")
 
@@ -38,6 +39,8 @@ MCP_SERVER_VERSION = "1.0.0"
 MCP_PATH = "/mcp"
 MISSIONS_WEBHOOK_PATH = "/webhooks/missions"
 MISSION_WEBHOOK_SECRET_HEADER = "X-Mission-Webhook-Secret"
+CONTACT_NOTICES_WEBHOOK_PATH = "/webhooks/contact-notices"
+CONTACT_NOTICE_WEBHOOK_SECRET_HEADER = "X-Contact-Notice-Webhook-Secret"
 HANDSHAKE_PROTOCOL_VERSIONS: tuple[str, ...] = (
     "2025-11-25",
     "2025-06-18",
@@ -66,6 +69,8 @@ class ChannelToolsMcpServer:
         mission_engine: Any | None = None,
         mission_webhook_secret: str = "",
         mission_tools: Any | None = None,
+        reply_drafts: Any | None = None,
+        contact_notices_webhook_secret: str = "",
     ) -> None:
         self._host = host
         self._port = int(port)
@@ -78,6 +83,10 @@ class ChannelToolsMcpServer:
         self._mission_engine = mission_engine
         self._mission_webhook_secret = str(mission_webhook_secret or "").strip()
         self._mission_tools = mission_tools
+        self._reply_drafts = reply_drafts
+        self._contact_notices_webhook_secret = str(
+            contact_notices_webhook_secret or ""
+        ).strip()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -123,16 +132,22 @@ class ChannelToolsMcpServer:
         schemas = list(tool_schemas())
         if self._mission_tools is not None:
             schemas.extend(mission_tool_schemas())
+        if self._reply_drafts is not None:
+            schemas.extend(reply_draft_tool_schemas())
         return schemas
 
     def is_known_tool(self, name: str) -> bool:
         if name in TOOL_NAMES:
             return True
-        return self._mission_tools is not None and name in MISSION_TOOL_NAMES
+        if self._mission_tools is not None and name in MISSION_TOOL_NAMES:
+            return True
+        return self._reply_drafts is not None and name in REPLY_DRAFT_TOOL_NAMES
 
     def call_tool(self, name: str, arguments: Mapping[str, Any], *, profile: str) -> str:
         if self._mission_tools is not None and name in MISSION_TOOL_NAMES:
             return self._mission_tools.call(name, arguments, profile=profile)
+        if self._reply_drafts is not None and name in REPLY_DRAFT_TOOL_NAMES:
+            return self._reply_drafts.call_tool(name, arguments, profile=profile)
         return self._tools.call(name, arguments, profile=profile)
 
     @property
@@ -149,6 +164,25 @@ class ChannelToolsMcpServer:
 
     def handle_mission_webhook(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self._mission_engine.handle_inbound(payload)
+
+    @property
+    def contact_notices_webhook_enabled(self) -> bool:
+        return self._reply_drafts is not None and bool(
+            self._contact_notices_webhook_secret
+        )
+
+    def verify_contact_notice_webhook_secret(self, provided: str) -> bool:
+        if not self._contact_notices_webhook_secret or not provided:
+            return False
+        return hmac.compare_digest(
+            provided.encode("utf-8"),
+            self._contact_notices_webhook_secret.encode("utf-8"),
+        )
+
+    def handle_contact_notice_webhook(
+        self, payload: Mapping[str, Any]
+    ) -> tuple[int, dict[str, Any]]:
+        return self._reply_drafts.handle_webhook(payload)
 
 
 class _McpHttpServer(ThreadingHTTPServer):
@@ -221,6 +255,9 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == MISSIONS_WEBHOOK_PATH:
             self._handle_mission_webhook()
+            return
+        if path == CONTACT_NOTICES_WEBHOOK_PATH:
+            self._handle_contact_notice_webhook()
             return
         if path != MCP_PATH:
             self._send_empty(404)
@@ -377,6 +414,57 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
             int((time.monotonic() - received) * 1000),
         )
         self._send_json(200, result)
+
+    def _handle_contact_notice_webhook(self) -> None:
+        if not self.server.mcp.contact_notices_webhook_enabled:
+            self._send_json(503, {"error": "contact_notices_webhook_disabled"})
+            return
+        provided = (
+            self.headers.get(CONTACT_NOTICE_WEBHOOK_SECRET_HEADER) or ""
+        ).strip()
+        if not self.server.mcp.verify_contact_notice_webhook_secret(provided):
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._send_json(400, {"error": "invalid_request"})
+            return
+        if length > MAX_REQUEST_BYTES:
+            self._send_empty(413)
+            return
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self._send_json(400, {"error": "invalid_json"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"error": "invalid_payload"})
+            return
+        received = time.monotonic()
+        logger.info("contact_notice_webhook_received")
+        try:
+            status_code, result = self.server.mcp.handle_contact_notice_webhook(
+                payload
+            )
+        except Exception as exc:  # noqa: BLE001 - never leak internals to webhook caller
+            logger.warning(
+                "contact_notice_webhook_failed error_type=%s",
+                type(exc).__name__,
+            )
+            self._send_json(500, {"error": "internal_error"})
+            return
+        logger.info(
+            "contact_notice_webhook_handled status_code=%d status=%s reason=%s duration_ms=%d",
+            status_code,
+            result.get("status", "-") if isinstance(result, dict) else "-",
+            result.get("reason", "-") if isinstance(result, dict) else "-",
+            int((time.monotonic() - received) * 1000),
+        )
+        self._send_json(status_code, result)
 
 
 def _initialize_result(params: Mapping[str, Any]) -> dict[str, Any]:

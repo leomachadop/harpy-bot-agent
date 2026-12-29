@@ -22,6 +22,7 @@ from worker.mission_tools import MissionTelegramNotifier, MissionTools
 from worker.missions import MissionAuditLog, MissionStore, parse_quiet_hours_spec
 from worker.processor import MessageProcessor
 from worker.profiles import ProfileRouter, profile_base_url
+from worker.reply_drafts import ReplyDraftsService, ReplyDraftsStore
 from worker.sessions import SessionRegistry
 from worker.telegram import TelegramClient
 from worker.topics import TopicRegistry
@@ -85,6 +86,15 @@ def build_worker(settings: Settings) -> Worker:
     mission_scheduler = None
     mission_telegram_state = None
     mission_callbacks = None
+    reply_drafts = None
+    outbound_delivery = None
+    if settings.missions_webhook_secret or settings.contact_notices_webhook_secret:
+        outbound_delivery = MissionDeliveryClient(
+            outbound_url=settings.missions_outbound_url,
+            auth_header=settings.missions_outbound_auth_header,
+            auth_value=settings.missions_outbound_auth_value,
+            timeout_seconds=settings.missions_outbound_timeout_seconds,
+        )
     if settings.missions_webhook_secret:
         mission_store = MissionStore(settings.workspaces_root)
         mission_audit = MissionAuditLog(settings.workspaces_root)
@@ -92,12 +102,8 @@ def build_worker(settings: Settings) -> Worker:
         mission_evaluator = MissionEvaluator(
             router, display_timezone=settings.missions_display_timezone
         )
-        mission_delivery = MissionDeliveryClient(
-            outbound_url=settings.missions_outbound_url,
-            auth_header=settings.missions_outbound_auth_header,
-            auth_value=settings.missions_outbound_auth_value,
-            timeout_seconds=settings.missions_outbound_timeout_seconds,
-        )
+        assert outbound_delivery is not None
+        mission_delivery = outbound_delivery
         mission_notifier = MissionTelegramNotifier(
             telegram,
             topics=topics,
@@ -144,6 +150,19 @@ def build_worker(settings: Settings) -> Worker:
         processor._mission_store = mission_store
         processor._mission_telegram_state = mission_telegram_state
         processor._mission_callbacks = mission_callbacks
+    if settings.contact_notices_webhook_secret:
+        reply_drafts_store = ReplyDraftsStore(settings.workspaces_root)
+        reply_drafts = ReplyDraftsService(
+            store=reply_drafts_store,
+            telegram=telegram,
+            topics=topics,
+            delivery=outbound_delivery,
+            tool_contexts=tool_contexts,
+            default_profile=settings.missions_default_profile,
+            language=settings.missions_notification_language,
+            ttl_seconds=settings.reply_drafts_ttl_seconds,
+        )
+        processor._reply_drafts = reply_drafts
     tools_server = None
     if settings.tools_server_port > 0:
         tools_server = ChannelToolsMcpServer(
@@ -154,6 +173,8 @@ def build_worker(settings: Settings) -> Worker:
             mission_engine=mission_engine,
             mission_webhook_secret=settings.missions_webhook_secret,
             mission_tools=mission_tools,
+            reply_drafts=reply_drafts,
+            contact_notices_webhook_secret=settings.contact_notices_webhook_secret,
         )
     control_listener = None
     if settings.sqs_control_queue_url:

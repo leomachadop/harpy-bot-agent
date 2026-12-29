@@ -760,6 +760,45 @@ commands); Hermes calls the narrow worker MCP tools `create_mission`, `list_miss
 - Files written before this feature (without `start_at`, `scheduled_initial_message`,
   `activation_dispatch_claimed`, `schedule_activated`) load unchanged.
 
+## Contact notices and approval-gated reply drafts (`src/worker/reply_drafts.py`)
+
+Optional, provider-agnostic workflow for external messaging add-ons that post contact notices to
+a registered Telegram forum topic and want approval-gated outbound replies (disabled fail-closed
+when `HARPY_CONTACT_NOTICES_WEBHOOK_SECRET` is empty). State lives per profile in
+`/workspaces/<profile>/reply_drafts_state.json` (locked atomic writes, bounded collections).
+
+- **Webhook (`POST /webhooks/contact-notices`):** authenticated with
+  `X-Contact-Notice-Webhook-Secret` (constant-time compare). Default `event: "notice"`
+  validates that `(profile, telegram_chat_id, telegram_thread_id)` is a registered topic with
+  `can_notify: true`, supports `idempotency_key` deduplication, posts the notice to Telegram,
+  and persists `(chat_id, message_id) -> notice_id`. `event: "owner_answered"` invalidates
+  pending drafts for `(profile, channel, target_chat_id)` and clears their inline buttons.
+- **Reply context injection:** when the owner replies to a contact notice or a reply draft
+  bubble in Telegram, `MessageProcessor` injects `replied_contact_notice_id`,
+  `replied_contact_label`, and (for draft bubbles) `replied_reply_draft_id` into
+  `[HarpyBot replied-message context]`.
+- **MCP tool (`propose_reply_draft`):** bound to the current turn's `tool_context_token`,
+  same profile/chat/topic, and topic owner. Supersedes any prior pending draft for the same
+  notice (clearing its buttons), stores the draft with a configurable TTL
+  (`HARPY_REPLY_DRAFTS_TTL_SECONDS`, default `86400`), and posts a localized HTML approval
+  bubble (styled like mission `pending_approval`, with no internal IDs) carrying
+  `Send`/`Edit`/`Cancel` inline buttons (`hrd:` callback prefix) plus a Telegram
+  `CopyTextButton` (`copy_text`) when the draft is 1-256 characters.
+  `draft_text` is limited to `MAX_DRAFT_TEXT_CHARS` (2500) and is rejected with
+  `draft_too_long` when the full draft cannot fit in the bubble. The bubble always
+  shows the full draft; only the received-message excerpt is shortened so the HTML
+  and plain variants stay within Telegram's 4096 UTF-16 unit limit. The footer tells
+  the owner to use the buttons, or to reply to the bubble saying what to change to
+  get a new draft (a text reply never sends or cancels). If posting the bubble to
+  Telegram fails, the draft is marked `failed` (not left pending) and the tool
+  raises `draft_bubble_delivery_failed` instead of reporting `pending_approval`.
+- **Deterministic buttons and edit flow:** `MessageProcessor` routes `hrd:` callbacks and
+  pending `Edit` replies directly in the worker with zero LLM calls, enforcing owner, chat,
+  topic, draft-hash freshness, TTL, and idempotency. Approved or edited replies are delivered
+  verbatim (no signature added) via the existing `HARPY_MISSIONS_OUTBOUND_URL` client.
+  Replying directly to a draft bubble with revision instructions lets Hermes call
+  `propose_reply_draft` again to supersede the previous draft.
+
 ## Hermes Agent inside Docker
 
 **Installation.** `docker/hermes/Dockerfile` is a thin layer over the official image
