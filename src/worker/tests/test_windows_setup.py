@@ -537,6 +537,7 @@ def test_root_run_harpy_runs_from_bundle_root_and_forwards_parameters(tmp_path):
     shutil.copyfile(REPO_ROOT / ".env.example", bundle / ".env.example")
     shutil.copyfile(ROOT_RUN_HARPY, bundle / "run-harpy.ps1")
     shutil.copyfile(RUN_HARPY, bundle / "scripts" / "windows" / "run-harpy.ps1")
+    shutil.copyfile(WINDOWS_SCRIPTS / "compose-env.ps1", bundle / "scripts" / "windows" / "compose-env.ps1")
     (bundle / ".env").write_text(
         "AWS_ACCESS_KEY_ID=real-aws-key\n"
         "AWS_SECRET_ACCESS_KEY=real-aws-secret\n"
@@ -950,6 +951,7 @@ def test_harpy_cli_and_shims_support_all_subcommands(tmp_path):
     install_dir = tmp_path / "install"
     (install_dir / "scripts" / "windows").mkdir(parents=True)
     shutil.copyfile(HARPY_CLI, install_dir / "scripts" / "windows" / "harpy-cli.ps1")
+    shutil.copyfile(WINDOWS_SCRIPTS / "compose-env.ps1", install_dir / "scripts" / "windows" / "compose-env.ps1")
     shutil.copyfile(ROOT_HARPY_CMD, install_dir / "harpy.cmd")
     shutil.copyfile(ROOT_HARPY_PS1, install_dir / "harpy.ps1")
     (install_dir / "docker-compose.yml").write_text("name: test\n", encoding="utf-8")
@@ -1256,6 +1258,7 @@ def test_harpy_cli_handles_docker_stderr_under_stop_preference(tmp_path, shell_n
     install_dir = tmp_path / "install"
     (install_dir / "scripts" / "windows").mkdir(parents=True)
     shutil.copyfile(HARPY_CLI, install_dir / "scripts" / "windows" / "harpy-cli.ps1")
+    shutil.copyfile(WINDOWS_SCRIPTS / "compose-env.ps1", install_dir / "scripts" / "windows" / "compose-env.ps1")
     shutil.copyfile(ROOT_HARPY_PS1, install_dir / "harpy.ps1")
     (install_dir / "docker-compose.yml").write_text("name: test\n", encoding="utf-8")
     (install_dir / ".env").write_text("LOCAL_DASHBOARD_HOST=harpy.localhost\n", encoding="utf-8")
