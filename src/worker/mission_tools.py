@@ -33,6 +33,7 @@ from worker.missions import (
     DEFAULT_MISSION_MODE,
     MISSION_MODES,
     Mission,
+    MissionHistoryEntry,
     MissionStoreError,
     MissionSuggestion,
     QuietHours,
@@ -109,6 +110,8 @@ _GUARD_REASON_PT_BR: dict[str, str] = {
     "acceptance_commitment": "aceite ou fechamento",
     "payment_commitment": "pagamento",
     "personal_data_mention": "menção a dado pessoal",
+    "repeated_contact_message": "mensagem repetida pelo contato",
+    "rapid_auto_replies": "várias respostas automáticas em pouco tempo",
 }
 
 
@@ -145,6 +148,8 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
                 "properties": {
                     "target_chat_id": {"type": "string", "description": "Provider chat identifier for the contact."},
                     "target_label": {"type": "string", "description": "Human-readable contact or store name."},
+                    "subject": {"type": "string", "maxLength": 120, "description": "Optional short subject shown under the contact name in every mission notification."},
+                    "inherit_history": {"type": "boolean", "description": "Copy the conversation history of the most recent mission closed for the same chat within the last 7 days. Counters start fresh."},
                     "objective": {"type": "string", "description": "Clear goal for the conversation."},
                     "done_criteria": {"type": "string", "description": "When the mission counts as resolved."},
                     "allowed_facts": {
@@ -243,7 +248,10 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
                 "For a scheduled mission: pass start_at to reschedule it, status active to "
                 "start it now, or status closed to cancel it. Pass initial_message alone to "
                 "add the opening message to an active or scheduled mission that has not sent "
-                "or stored any opening message yet."
+                "or stored any opening message yet. To change settings of an existing non-closed "
+                "mission without recreating it, pass mode, group (null or empty clears it), subject "
+                "(null or empty clears it), max_outbound_messages, deadline_at (null clears it), or "
+                "preapprove_initial_message, without status or start_at. Editing never sends a pending draft."
             ),
             "inputSchema": {
                 "type": "object",
@@ -259,6 +267,12 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
                     },
                     "status": {"type": "string", "enum": ["active", "paused", "closed"]},
                     "summary": {"type": "string", "description": "Optional summary when closing."},
+                    "mode": {"type": "string", "enum": ["approve", "hybrid", "auto"], "description": "Change the mode of an existing mission."},
+                    "group": {"type": ["string", "null"], "description": "Set the group, or null/empty to remove the mission from its group."},
+                    "subject": {"type": ["string", "null"], "maxLength": 120, "description": "Set or clear the short subject shown in notifications."},
+                    "max_outbound_messages": {"type": "integer", "minimum": 1, "maximum": 100, "description": "New outbound cap; cannot be below outbound_count."},
+                    "deadline_at": {"type": ["string", "null"], "description": "New deadline, ISO-8601 with offset, or null to clear."},
+                    "preapprove_initial_message": {"type": "boolean", "description": "Pre-approve (true) or revoke (false) the stored opening of a scheduled mission, bound to its current text."},
                     "start_at": {
                         "type": "string",
                         "description": (
@@ -517,8 +531,19 @@ def render_mission_notification(
     tz_name = (m.quiet_hours.timezone if m.quiet_hours else None) or display_timezone
     contact_html = f"<b>{_esc(m.target_label)}</b>"
     contact_plain = m.target_label
+    subject_line = mission_subject_line(m)
+    context_plain_lines: list[str] = []
+    if subject_line:
+        context_plain_lines.append(f"Assunto: {subject_line}")
+    if m.group and notification.event != "group_completed":
+        context_plain_lines.append(f"Grupo: {m.group}")
+    context_plain = "\n".join(context_plain_lines)
+    context_html = "\n".join(_esc(line) for line in context_plain_lines)
 
     def _pack(html_blocks: list[str], plain_blocks: list[str]) -> RenderedNotification:
+        if context_plain and html_blocks:
+            html_blocks = [html_blocks[0] + ("\n" + context_html if context_html else ""), *html_blocks[1:]]
+            plain_blocks = [plain_blocks[0] + ("\n" + context_plain if context_plain else ""), *plain_blocks[1:]]
         return RenderedNotification(
             html_text="\n\n".join(b for b in html_blocks if b),
             plain_text="\n\n".join(b for b in plain_blocks if b),
@@ -815,12 +840,15 @@ def render_mission_notification(
         for member in members:
             reason = _human_close_reason(member.close_reason, language=language)
             summary = _excerpt(member.close_summary or "Missão finalizada.")
+            member_subject = mission_subject_line(member)
+            subject_html = f"\nAssunto: {_esc(member_subject)}" if member_subject else ""
+            subject_plain = f"\nAssunto: {member_subject}" if member_subject else ""
             html_blocks.append(
-                f"• <b>{_esc(member.target_label)}</b> ({_esc(reason)})\n"
+                f"• <b>{_esc(member.target_label)}</b> ({_esc(reason)}){subject_html}\n"
                 f"<blockquote>{_esc(summary)}</blockquote>"
             )
             plain_blocks.append(
-                f"• {member.target_label} ({reason})\n{summary}"
+                f"• {member.target_label} ({reason}){subject_plain}\n{summary}"
             )
             all_suggestions.extend(s for s in member.suggestions if s.status == "pending")
         if all_suggestions:
@@ -1209,6 +1237,10 @@ class MissionTools:
         if group_raw is not None and not isinstance(group_raw, str):
             raise ChannelToolError("invalid_group", "group must be a string.")
         group = group_raw.strip() if isinstance(group_raw, str) and group_raw.strip() else None
+        subject = _parse_subject(arguments.get("subject"))
+        inherit_history = arguments.get("inherit_history", False)
+        if not isinstance(inherit_history, bool):
+            raise ChannelToolError("invalid_inherit_history", "inherit_history must be a boolean.")
 
         deadline_at = arguments.get("deadline_at")
         if deadline_at is not None and not isinstance(deadline_at, str):
@@ -1271,6 +1303,18 @@ class MissionTools:
             approved_hash = hash_opening_message(initial_message)
 
         origin_chat_id, origin_thread_id = self._resolve_origin(arguments, profile=profile)
+        inherited: tuple[MissionHistoryEntry, ...] = ()
+        inherited_from: str | None = None
+        if inherit_history:
+            previous = _recent_closed_mission(
+                self._store.list_missions(profile, include_closed=True),
+                target_chat_id=target_chat_id,
+                channel=channel,
+                now=self._engine.now(),
+            )
+            if previous is not None:
+                inherited = previous.history
+                inherited_from = previous.mission_id
         mission = self._store.create_mission(
             profile,
             target_chat_id=target_chat_id,
@@ -1293,7 +1337,17 @@ class MissionTools:
             status="scheduled" if scheduled else "active",
             group=group,
             scheduled_initial_message_approved_hash=approved_hash,
+            subject=subject,
+            history=inherited,
         )
+        if inherit_history:
+            self._engine.audit(
+                profile,
+                mission_id=mission.mission_id,
+                event="history_inherited" if inherited_from else "history_inherit_skipped",
+                decision="created",
+                details={"source_mission_id": inherited_from, "entries": len(inherited)},
+            )
         self._engine.audit(
             profile,
             mission_id=mission.mission_id,
@@ -1326,6 +1380,7 @@ class MissionTools:
                 "status": mission.status,
                 "mode": mission.mode,
                 "group": mission.group,
+                "subject": mission.subject,
                 "target_label": mission.target_label,
                 "origin_chat_id": mission.origin_chat_id,
                 "origin_thread_id": mission.origin_thread_id,
@@ -1333,6 +1388,9 @@ class MissionTools:
                 "sent": False,
                 "preapproved_opening": bool(approved_hash),
             }
+            if inherit_history:
+                result["history_inherited"] = bool(inherited_from)
+                result["inherited_history_entries"] = len(inherited)
             if initial_message:
                 result["initial_message"] = (
                     "scheduled_dlp_warning" if dlp_violations else "scheduled"
@@ -1364,10 +1422,14 @@ class MissionTools:
             "status": mission.status,
             "mode": mission.mode,
             "group": mission.group,
+            "subject": mission.subject,
             "target_label": mission.target_label,
             "origin_chat_id": mission.origin_chat_id,
             "origin_thread_id": mission.origin_thread_id,
         }
+        if inherit_history:
+            result["history_inherited"] = bool(inherited_from)
+            result["inherited_history_entries"] = len(inherited)
         if initial_message:
             mission, outcome, violations = self._engine.dispatch_initial_message(
                 mission, initial_message
@@ -1413,6 +1475,7 @@ class MissionTools:
                 "status": m.status,
                 "mode": m.mode,
                 "group": m.group,
+                "subject": m.subject,
                 "objective": m.objective,
                 "outbound_count": m.outbound_count,
                 "max_outbound_messages": m.max_outbound_messages,
@@ -1500,8 +1563,181 @@ class MissionTools:
             result["dlp_violations"] = list(violations)
         return json.dumps(result, ensure_ascii=False)
 
+    def _edit_mission_settings(
+        self, arguments: Mapping[str, Any], *, profile: str, mission_id: str
+    ) -> str:
+        if any(
+            arguments.get(key) is not None
+            for key in ("status", "start_at", "summary", "initial_message")
+        ):
+            raise ChannelToolError(
+                "invalid_arguments",
+                "Edit mode, group, subject, max_outbound_messages, deadline_at, or "
+                "preapprove_initial_message without status, start_at, summary, or initial_message.",
+            )
+        mission = self._store.get_mission(profile, mission_id)
+        if mission is None:
+            raise ChannelToolError("mission_not_found", "Mission not found.")
+        if mission.status == "closed":
+            raise ChannelToolError("invalid_state", "A closed mission cannot be edited.")
+
+        changes: dict[str, Any] = {}
+        if "mode" in arguments and arguments.get("mode") is not None:
+            mode = arguments.get("mode")
+            if not isinstance(mode, str) or mode.strip() not in MISSION_MODES:
+                raise ChannelToolError("invalid_mode", "mode must be approve, hybrid, or auto.")
+            changes["mode"] = mode.strip()
+        if "group" in arguments:
+            group_raw = arguments.get("group")
+            if group_raw is not None and not isinstance(group_raw, str):
+                raise ChannelToolError("invalid_group", "group must be a string or null.")
+            changes["group"] = (
+                group_raw.strip() if isinstance(group_raw, str) and group_raw.strip() else None
+            )
+        if "subject" in arguments:
+            changes["subject"] = _parse_subject(arguments.get("subject"))
+        if "max_outbound_messages" in arguments and arguments.get("max_outbound_messages") is not None:
+            limit = arguments.get("max_outbound_messages")
+            if (
+                isinstance(limit, bool)
+                or not isinstance(limit, int)
+                or limit < 1
+                or limit > MAX_OUTBOUND_MESSAGES_LIMIT
+            ):
+                raise ChannelToolError(
+                    "invalid_max_outbound",
+                    f"max_outbound_messages must be an integer between 1 and {MAX_OUTBOUND_MESSAGES_LIMIT}.",
+                )
+            if limit < mission.outbound_count:
+                raise ChannelToolError(
+                    "invalid_max_outbound",
+                    "max_outbound_messages cannot be lower than the messages already sent.",
+                )
+            changes["max_outbound_messages"] = limit
+        if "deadline_at" in arguments:
+            deadline_raw = arguments.get("deadline_at")
+            if deadline_raw is None or (isinstance(deadline_raw, str) and not deadline_raw.strip()):
+                changes["deadline_at"] = None
+            elif not isinstance(deadline_raw, str):
+                raise ChannelToolError("invalid_deadline_at", "deadline_at must be an ISO-8601 string.")
+            else:
+                try:
+                    deadline = parse_iso_with_offset(deadline_raw)
+                except ValueError:
+                    raise ChannelToolError(
+                        "invalid_deadline_at",
+                        "deadline_at must be a valid ISO-8601 timestamp with an explicit timezone offset.",
+                    ) from None
+                if deadline <= self._engine.now():
+                    raise ChannelToolError("invalid_deadline_at", "deadline_at must be in the future.")
+                if mission.start_at and mission.status in ("scheduled", "paused"):
+                    try:
+                        start = parse_iso_utc(mission.start_at)
+                    except ValueError:
+                        start = None
+                    if start is not None and deadline <= start and not mission.schedule_activated:
+                        raise ChannelToolError(
+                            "start_at_after_deadline", "deadline_at must be after start_at."
+                        )
+                changes["deadline_at"] = utc_now_iso(deadline)
+        if "preapprove_initial_message" in arguments and arguments.get("preapprove_initial_message") is not None:
+            flag = arguments.get("preapprove_initial_message")
+            if not isinstance(flag, bool):
+                raise ChannelToolError(
+                    "invalid_preapprove", "preapprove_initial_message must be a boolean."
+                )
+            scheduled_like = mission.status == "scheduled" or _paused_before_start(mission)
+            if not scheduled_like or not mission.scheduled_initial_message:
+                raise ChannelToolError(
+                    "invalid_state",
+                    "preapprove_initial_message only applies to a scheduled mission with a stored opening message.",
+                )
+            changes["scheduled_initial_message_approved_hash"] = (
+                hash_opening_message(mission.scheduled_initial_message) if flag else None
+            )
+        if not changes:
+            raise ChannelToolError("invalid_arguments", "No editable setting was provided.")
+
+        previous_group = mission.group
+        applied: dict[str, tuple[Any, Any]] = {}
+
+        def _apply(m: Mission) -> Mission:
+            applied.clear()
+            if m.status == "closed":
+                raise MissionStoreError("invalid_state")
+            updates = dict(changes)
+            if "max_outbound_messages" in updates and updates["max_outbound_messages"] < m.outbound_count:
+                raise MissionStoreError("invalid_max_outbound")
+            if "scheduled_initial_message_approved_hash" in updates:
+                if not (m.status == "scheduled" or _paused_before_start(m)) or not m.scheduled_initial_message:
+                    raise MissionStoreError("invalid_state")
+                if updates["scheduled_initial_message_approved_hash"] is not None:
+                    updates["scheduled_initial_message_approved_hash"] = hash_opening_message(
+                        m.scheduled_initial_message
+                    )
+            for key, value in updates.items():
+                if getattr(m, key) != value:
+                    applied[key] = (getattr(m, key), value)
+            # Changing settings never sends or alters a pending draft.
+            return replace(m, **updates)
+
+        updated = self._store.update_mission(profile, mission_id, _apply)
+        for key, (before, after) in applied.items():
+            details: dict[str, Any] = {"field": key}
+            if key == "scheduled_initial_message_approved_hash":
+                details = {"field": "preapprove_initial_message", "preapproved": after is not None}
+            else:
+                details.update({"previous": before, "new": after})
+            self._engine.audit(
+                profile,
+                mission_id=mission_id,
+                event="mission_settings_updated",
+                decision=updated.status,
+                reason="owner_request",
+                details=details,
+            )
+        if "group" in applied:
+            for group_name in {previous_group, updated.group}:
+                if group_name:
+                    self._engine.maybe_emit_group_summary(profile, group_name)
+        return json.dumps(
+            {
+                "mission_id": updated.mission_id,
+                "status": updated.status,
+                "mode": updated.mode,
+                "group": updated.group,
+                "subject": updated.subject,
+                "max_outbound_messages": updated.max_outbound_messages,
+                "outbound_count": updated.outbound_count,
+                "deadline_at": updated.deadline_at,
+                "preapproved_opening": bool(
+                    updated.scheduled_initial_message
+                    and updated.scheduled_initial_message_approved_hash
+                    == hash_opening_message(updated.scheduled_initial_message)
+                ),
+                "changed": sorted(
+                    "preapprove_initial_message" if k == "scheduled_initial_message_approved_hash" else k
+                    for k in applied
+                ),
+                "sent": False,
+            },
+            ensure_ascii=False,
+        )
+
     def _update_mission_status(self, arguments: Mapping[str, Any], *, profile: str) -> str:
         mission_id = _req_str(arguments, "mission_id")
+        if any(
+            key in arguments and (key == "group" or arguments.get(key) is not None)
+            for key in (
+                "mode",
+                "group",
+                "subject",
+                "max_outbound_messages",
+                "deadline_at",
+                "preapprove_initial_message",
+            )
+        ):
+            return self._edit_mission_settings(arguments, profile=profile, mission_id=mission_id)
         if arguments.get("initial_message") is not None:
             return self._add_missing_initial_message(
                 arguments, profile=profile, mission_id=mission_id
@@ -1941,6 +2177,7 @@ class MissionTools:
                 max_followups=source.max_followups,
                 followup_template=source.followup_template,
                 group=source.group,
+                subject=source.subject,
                 from_suggestion=(mission_id, suggestion),
             )
             if initial_message:
@@ -1983,6 +2220,7 @@ class MissionTools:
                 scheduled_initial_message=initial_message or None,
                 status="scheduled",
                 group=source.group,
+                subject=source.subject,
                 from_suggestion=(mission_id, suggestion),
             )
             if initial_message:
@@ -2091,6 +2329,73 @@ def _paused_before_start(mission: Mission) -> bool:
         and mission.start_at is not None
         and not mission.schedule_activated
     )
+
+
+
+MAX_SUBJECT_CHARS = 120
+SUBJECT_FALLBACK_CHARS = 80
+INHERIT_HISTORY_WINDOW = timedelta(days=7)
+MAX_OUTBOUND_MESSAGES_LIMIT = 100
+
+
+def _parse_subject(raw: Any) -> str | None:
+    """Validate an optional subject; an empty string means no subject."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ChannelToolError("invalid_subject", "subject must be a string.")
+    cleaned = " ".join(raw.split())
+    if len(cleaned) > MAX_SUBJECT_CHARS:
+        raise ChannelToolError(
+            "invalid_subject", f"subject must be at most {MAX_SUBJECT_CHARS} characters."
+        )
+    return cleaned or None
+
+
+def _recent_closed_mission(
+    missions: list[Mission], *, target_chat_id: str, channel: str, now: datetime
+) -> Mission | None:
+    """Return the latest mission closed for the same chat within the inheritance window."""
+    best: Mission | None = None
+    best_closed: datetime | None = None
+    for mission in missions:
+        if (
+            mission.status != "closed"
+            or mission.target_chat_id != target_chat_id.strip()
+            or mission.channel != channel.strip()
+            or not mission.history
+        ):
+            continue
+        try:
+            closed_at = parse_iso_utc(mission.updated_at)
+        except ValueError:
+            continue
+        if now - closed_at > INHERIT_HISTORY_WINDOW or closed_at > now + timedelta(minutes=5):
+            continue
+        if best_closed is None or closed_at >= best_closed:
+            best, best_closed = mission, closed_at
+    return best
+
+
+def mission_subject_line(mission: Mission) -> str:
+    """Return the subject, or a deterministic one-line shortening of the objective."""
+    if mission.subject:
+        return mission.subject
+    text = " ".join((mission.objective or "").split())
+    if not text:
+        return ""
+    sentence = text
+    for index, char in enumerate(text):
+        if char in ".!?" and (index + 1 == len(text) or text[index + 1] == " "):
+            sentence = text[: index + 1]
+            break
+    sentence = sentence.rstrip(".!?").strip() or sentence
+    if len(sentence) <= SUBJECT_FALLBACK_CHARS:
+        return sentence
+    cut = sentence[: SUBJECT_FALLBACK_CHARS - 1]
+    if " " in cut:
+        cut = cut[: cut.rfind(" ")]
+    return cut.rstrip(" ,;:") + "…"
 
 
 def _req_str(arguments: Mapping[str, Any], key: str) -> str:
