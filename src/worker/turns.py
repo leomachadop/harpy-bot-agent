@@ -23,11 +23,16 @@ _default_logger = logging.getLogger("worker.processor")
 
 
 def is_paused_session_error(exc: BaseException) -> bool:
-    """True only for Hermes' HTTP 409 ``unknown_execution`` paused-session error."""
+    """True for Hermes' ``unknown_execution`` paused-session error.
+
+    Hermes reports it either as HTTP 409 on admission or, when the run is
+    admitted and fails while claiming the paused session, as a polled run with
+    ``status: failed`` and no HTTP error status (``status_code is None``).
+    """
     return (
         isinstance(exc, HermesError)
-        and exc.status_code == 409
         and exc.error_code == "unknown_execution"
+        and exc.status_code in (None, 409)
     )
 
 

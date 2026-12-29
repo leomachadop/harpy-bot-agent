@@ -209,7 +209,10 @@ class HermesClient:
             if status in ("cancelled", "interrupted"):
                 raise HermesRunCancelled("hermes run stopped")
             if status == "failed":
-                raise HermesError("hermes run failed")
+                raise HermesError(
+                    "hermes run failed",
+                    error_code=_failed_run_error_code(data),
+                )
             if status == "completed":
                 output = data.get("output")
                 if not isinstance(output, str) or not output.strip():
@@ -321,3 +324,29 @@ def extract_reply_text(data: Any) -> str:
                     parts.append(part["text"])
         return "".join(parts).strip()
     return ""
+
+
+def _failed_run_error_code(data: dict[str, Any]) -> str | None:
+    """Return a safe error code for a polled run that ended as ``failed``.
+
+    A paused session (``unknown_execution``) is admitted as a run and only
+    surfaces later as HTTP 200 with ``status: failed``; the poll response has no
+    HTTP error status, so the worker used to see ``status_code=None`` and skip
+    paused-session recovery. Only the known ``unknown_execution`` token is
+    returned; the raw error text is never propagated or logged.
+    """
+    error = data.get("error")
+    candidates: list[str] = []
+    if isinstance(error, str):
+        candidates.append(error)
+    elif isinstance(error, dict):
+        for key in ("code", "message", "reason"):
+            value = error.get(key)
+            if isinstance(value, str):
+                candidates.append(value)
+    code = data.get("error_code")
+    if isinstance(code, str):
+        candidates.append(code)
+    if any("unknown_execution" in item for item in candidates):
+        return "unknown_execution"
+    return None
