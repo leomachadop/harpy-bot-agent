@@ -112,9 +112,74 @@ def test_launchers_fail_closed_when_compose_env_helper_is_missing():
             assert pattern not in content, (launcher.name, pattern)
 
 
-def test_installer_requires_compose_env_helper_in_bundle():
-    installer = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
-    assert '"scripts\\windows\\compose-env.ps1"' in installer
+def _write_staging(staging: Path, launchers: dict[str, str], include_helper: bool) -> None:
+    for relative in (
+        "docker-compose.yml",
+        "Caddyfile",
+        ".env.example",
+        "run-harpy.ps1",
+        "install.ps1",
+        "harpy.cmd",
+        "harpy.ps1",
+    ):
+        (staging / relative).write_text("# stub\n", encoding="utf-8")
+    (staging / "scripts" / "windows").mkdir(parents=True)
+    for name, content in launchers.items():
+        (staging / "scripts" / "windows" / name).write_text(content, encoding="utf-8")
+    if include_helper:
+        (staging / "scripts" / "windows" / "compose-env.ps1").write_text(
+            COMPOSE_ENV_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+
+
+def _run_bundle_staging_check(staging: Path) -> subprocess.CompletedProcess:
+    ps = shutil.which("pwsh") or shutil.which("powershell")
+    command = (
+        f". '{REPO_ROOT / 'install.ps1'}'; "
+        f"try {{ Test-BundleStaging -StagingDir '{staging}'; 'STAGING_OK' }} "
+        "catch { 'STAGING_REJECTED: ' + $_.Exception.Message }"
+    )
+    return subprocess.run(
+        [ps, "-NoProfile", "-Command", command],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def test_installer_requires_compose_env_helper_only_when_launchers_use_it(tmp_path: Path):
+    ps = shutil.which("pwsh") or shutil.which("powershell")
+    if not ps:
+        pytest.skip("PowerShell not available on this host")
+
+    legacy = {
+        "run-harpy.ps1": "docker compose up -d\n",
+        "harpy-cli.ps1": "& docker compose ps\n",
+    }
+    current = {
+        "run-harpy.ps1": (REPO_ROOT / "scripts" / "windows" / "run-harpy.ps1").read_text(encoding="utf-8"),
+        "harpy-cli.ps1": (REPO_ROOT / "scripts" / "windows" / "harpy-cli.ps1").read_text(encoding="utf-8"),
+    }
+
+    # Older release without the helper and without references to it: accepted.
+    old_bundle = tmp_path / "old"
+    old_bundle.mkdir()
+    _write_staging(old_bundle, legacy, include_helper=False)
+    assert "STAGING_OK" in _run_bundle_staging_check(old_bundle).stdout
+
+    # Bundle whose launchers use the helper but do not ship it: rejected.
+    broken_bundle = tmp_path / "broken"
+    broken_bundle.mkdir()
+    _write_staging(broken_bundle, current, include_helper=False)
+    rejected = _run_bundle_staging_check(broken_bundle).stdout
+    assert "STAGING_REJECTED" in rejected
+    assert "compose-env.ps1" in rejected
+
+    # Current bundle shipping the helper: accepted.
+    good_bundle = tmp_path / "good"
+    good_bundle.mkdir()
+    _write_staging(good_bundle, current, include_helper=True)
+    assert "STAGING_OK" in _run_bundle_staging_check(good_bundle).stdout
 
 
 def test_powershell_dotenv_key_parsing_handles_export_indent_and_bom(tmp_path: Path):
