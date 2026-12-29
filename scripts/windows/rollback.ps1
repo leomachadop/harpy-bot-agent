@@ -155,6 +155,10 @@ function Invoke-NativeCommand {
     }
 }
 
+$composeEnvScript = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "compose-env.ps1"
+if (Test-Path -LiteralPath $composeEnvScript -PathType Leaf) {
+    . $composeEnvScript
+}
 $composeFile = Join-Path $RepoRoot "docker-compose.yml"
 $services = @("hermes", "hermes-dashboard", "worker")
 
@@ -188,19 +192,27 @@ $exitCode = 1
 Push-Location -LiteralPath $RepoRoot
 try {
     Write-Log ("Pulling images for HarpyBot {0}..." -f $targetVersion)
-    $pullArgs = @("compose", "--project-directory", $RepoRoot, "-f", $composeFile, "--env-file", $EnvFile, "pull") + $services
-    $pullResult = Invoke-NativeCommand -FilePath "docker" -Arguments $pullArgs -OnOutput {
-        param($line)
-        Write-Log ("docker: {0}" -f $line)
+    $runCompose = {
+        param([string[]]$ArgsToRun)
+        $invoke = {
+            Invoke-NativeCommand -FilePath "docker" -Arguments $ArgsToRun -OnOutput {
+                param($line)
+                Write-Log ("docker: {0}" -f $line)
+            }
+        }
+        if (-not (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue)) {
+            # Fail closed: never run compose unprotected when the helper is absent.
+            throw "compose-env.ps1 is missing or failed to load; refusing to run docker compose because the install .env would not be authoritative"
+        }
+        return Invoke-WithAuthoritativeDotEnv -EnvFile $EnvFile -ScriptBlock $invoke
     }
+    $pullArgs = @("compose", "--project-directory", $RepoRoot, "-f", $composeFile, "--env-file", $EnvFile, "pull") + $services
+    $pullResult = & $runCompose $pullArgs
     $exitCode = $pullResult.ExitCode
     if ($exitCode -eq 0) {
         Write-Log "Recreating HarpyBot containers..."
         $upArgs = @("compose", "--project-directory", $RepoRoot, "-f", $composeFile, "--env-file", $EnvFile, "up", "-d", "--force-recreate") + $services
-        $upResult = Invoke-NativeCommand -FilePath "docker" -Arguments $upArgs -OnOutput {
-            param($line)
-            Write-Log ("docker: {0}" -f $line)
-        }
+        $upResult = & $runCompose $upArgs
         $exitCode = $upResult.ExitCode
     }
 } catch {

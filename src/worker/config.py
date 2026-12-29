@@ -42,6 +42,10 @@ DEFAULT_MISSIONS_DEFAULT_PROFILE = "admin"
 DEFAULT_MISSIONS_SCHEDULER_INTERVAL_SECONDS = 60.0
 DEFAULT_MISSIONS_NOTIFICATION_LANGUAGE = "pt-BR"
 DEFAULT_MISSIONS_DISPLAY_TIMEZONE = "America/Sao_Paulo"
+DEFAULT_MISSIONS_FOLLOWUP_AFTER_HOURS = 24.0
+DEFAULT_MISSIONS_MAX_FOLLOWUPS = 1
+DEFAULT_MISSIONS_DEFAULT_FOLLOWUP_TEMPLATE = ""
+DEFAULT_MISSIONS_DEFAULT_QUIET_HOURS = ""
 
 
 class ConfigError(Exception):
@@ -108,6 +112,10 @@ class Settings:
     missions_notification_language: str = DEFAULT_MISSIONS_NOTIFICATION_LANGUAGE
     missions_display_timezone: str = DEFAULT_MISSIONS_DISPLAY_TIMEZONE
     missions_owner_takeover_on_from_me: bool = False
+    missions_followup_after_hours: float = DEFAULT_MISSIONS_FOLLOWUP_AFTER_HOURS
+    missions_max_followups: int = DEFAULT_MISSIONS_MAX_FOLLOWUPS
+    missions_default_followup_template: str = DEFAULT_MISSIONS_DEFAULT_FOLLOWUP_TEMPLATE
+    missions_default_quiet_hours: str = DEFAULT_MISSIONS_DEFAULT_QUIET_HOURS
     log_level: str = "INFO"
 
     @classmethod
@@ -275,6 +283,32 @@ class Settings:
                 _optional(source, "HARPY_MISSIONS_OWNER_TAKEOVER_ON_FROM_ME", "false").lower()
                 in ("1", "true", "yes", "on")
             ),
+            missions_followup_after_hours=_number(
+                source,
+                "HARPY_MISSIONS_FOLLOWUP_AFTER_HOURS",
+                DEFAULT_MISSIONS_FOLLOWUP_AFTER_HOURS,
+                minimum=0.0,
+            ),
+            missions_max_followups=_integer(
+                source,
+                "HARPY_MISSIONS_MAX_FOLLOWUPS",
+                DEFAULT_MISSIONS_MAX_FOLLOWUPS,
+                minimum=0,
+            ),
+            missions_default_followup_template=_optional(
+                source,
+                "HARPY_MISSIONS_DEFAULT_FOLLOWUP_TEMPLATE",
+                DEFAULT_MISSIONS_DEFAULT_FOLLOWUP_TEMPLATE,
+            ),
+            missions_default_quiet_hours=_quiet_hours_spec(
+                source,
+                "HARPY_MISSIONS_DEFAULT_QUIET_HOURS",
+                default_timezone=_optional(
+                    source,
+                    "HARPY_MISSIONS_DISPLAY_TIMEZONE",
+                    DEFAULT_MISSIONS_DISPLAY_TIMEZONE,
+                ),
+            ),
             log_level=_optional(source, "LOG_LEVEL", "INFO").upper(),
         )
 
@@ -342,3 +376,18 @@ def _profile(env: Mapping[str, str], name: str, default: str) -> str:
     if value not in PROFILE_NAMES:
         raise ConfigError(f"{name} must be a valid profile name")
     return value
+
+
+def _quiet_hours_spec(
+    source: Mapping[str, str], name: str, *, default_timezone: str
+) -> str:
+    raw = _optional(source, name, "")
+    if not raw:
+        return ""
+    from worker.missions import parse_quiet_hours_spec
+
+    try:
+        parse_quiet_hours_spec(raw, default_timezone=default_timezone)
+    except ValueError as exc:
+        raise ConfigError(f"{name} is invalid: {exc}") from None
+    return raw

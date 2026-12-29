@@ -124,6 +124,11 @@ function Test-DockerCli {
     return $true
 }
 
+$composeEnvScript = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "compose-env.ps1"
+if (Test-Path -LiteralPath $composeEnvScript -PathType Leaf) {
+    . $composeEnvScript
+}
+
 function Invoke-DockerCli {
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
     # Windows PowerShell 5.1 wraps native stderr output in ErrorRecords that
@@ -141,7 +146,21 @@ function Invoke-DockerCli {
         if ($hadNativePreference) {
             Set-Variable -Name "PSNativeCommandUseErrorActionPreference" -Value $false -Scope Local
         }
-        & docker @Arguments
+        $isCompose = ($Arguments.Count -gt 0 -and $Arguments[0] -eq "compose")
+        $envFilePath = Join-Path $script:InstallDir ".env"
+        if ($isCompose) {
+            # Fail closed: never run compose unprotected when the helper is absent.
+            if (-not (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue)) {
+                Write-CliError "compose-env.ps1 is missing or failed to load; refusing to run docker compose because the install .env would not be authoritative"
+                $script:ExitCode = 1
+                return
+            }
+            Invoke-WithAuthoritativeDotEnv -EnvFile $envFilePath -ScriptBlock {
+                & docker @Arguments
+            }
+        } else {
+            & docker @Arguments
+        }
         $exitCode = [int]$LASTEXITCODE
     } catch {
         Write-CliError ("docker failed: {0}" -f $_.Exception.Message)

@@ -27,6 +27,10 @@ from worker.mission_delivery import MissionDeliveryError
 from worker.mission_dlp import inspect_commitment_guard, inspect_reply
 from worker.mission_engine import MissionEngine, MissionNotification
 from worker.mission_evaluator import MAX_REPLY_TEXT_CHARS
+from worker.config import (
+    DEFAULT_MISSIONS_FOLLOWUP_AFTER_HOURS,
+    DEFAULT_MISSIONS_MAX_FOLLOWUPS,
+)
 from worker.missions import (
     DEFAULT_MAX_OUTBOUND_MESSAGES,
     DEFAULT_MISSION_CHANNEL,
@@ -189,8 +193,8 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
                         "required": ["start_hour", "end_hour"],
                         "additionalProperties": False,
                     },
-                    "followup_after_hours": {"type": "number", "description": "Optional silence threshold in hours before sending a follow-up."},
-                    "max_followups": {"type": "integer", "minimum": 0, "description": "Maximum number of follow-up nudges."},
+                    "followup_after_hours": {"type": "number", "minimum": 0, "description": "Optional silence threshold in hours before sending a follow-up (defaults to configured worker default; pass 0 to disable)."},
+                    "max_followups": {"type": "integer", "minimum": 0, "description": "Maximum number of follow-up nudges (defaults to configured worker default; pass 0 to disable)."},
                     "followup_template": {"type": "string", "description": "Optional fixed follow-up message text."},
                     "initial_message": {
                         "type": "string",
@@ -250,7 +254,8 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
                 "add the opening message to an active or scheduled mission that has not sent "
                 "or stored any opening message yet. To change settings of an existing non-closed "
                 "mission without recreating it, pass mode, group (null or empty clears it), subject "
-                "(null or empty clears it), max_outbound_messages, deadline_at (null clears it), or "
+                "(null or empty clears it), max_outbound_messages, deadline_at (null clears it), "
+                "followup_after_hours (0 or null disables), max_followups (0 disables), or "
                 "preapprove_initial_message, without status or start_at. Editing never sends a pending draft."
             ),
             "inputSchema": {
@@ -272,6 +277,8 @@ def mission_tool_schemas() -> list[dict[str, Any]]:
                     "subject": {"type": ["string", "null"], "maxLength": 120, "description": "Set or clear the short subject shown in notifications."},
                     "max_outbound_messages": {"type": "integer", "minimum": 1, "maximum": 100, "description": "New outbound cap; cannot be below outbound_count."},
                     "deadline_at": {"type": ["string", "null"], "description": "New deadline, ISO-8601 with offset, or null to clear."},
+                    "followup_after_hours": {"type": ["number", "null"], "minimum": 0, "description": "New silence threshold in hours before sending a follow-up, or 0/null to disable."},
+                    "max_followups": {"type": "integer", "minimum": 0, "description": "New maximum number of follow-up nudges (0 disables follow-ups)."},
                     "preapprove_initial_message": {"type": "boolean", "description": "Pre-approve (true) or revoke (false) the stored opening of a scheduled mission, bound to its current text."},
                     "start_at": {
                         "type": "string",
@@ -1174,10 +1181,16 @@ class MissionTools:
         engine: MissionEngine,
         *,
         tool_contexts: ToolContextRegistry | None = None,
+        default_followup_after_hours: float = DEFAULT_MISSIONS_FOLLOWUP_AFTER_HOURS,
+        default_max_followups: int = DEFAULT_MISSIONS_MAX_FOLLOWUPS,
+        default_quiet_hours: QuietHours | None = None,
     ) -> None:
         self._engine = engine
         self._store = engine.store
         self._tool_contexts = tool_contexts
+        self._default_followup_after_hours = max(0.0, float(default_followup_after_hours))
+        self._default_max_followups = max(0, int(default_max_followups))
+        self._default_quiet_hours = default_quiet_hours
 
     def call(self, name: str, arguments: Mapping[str, Any], *, profile: str) -> str:
         try:
@@ -1259,15 +1272,39 @@ class MissionTools:
                 end_hour=qh_raw.get("end_hour"),  # type: ignore[arg-type]
                 timezone=str(qh_raw.get("timezone") or "UTC"),
             )
+        elif self._default_quiet_hours is not None:
+            quiet_hours = self._default_quiet_hours
 
-        followup_after = arguments.get("followup_after_hours")
-        if followup_after is not None and (
-            isinstance(followup_after, bool) or not isinstance(followup_after, (int, float))
-        ):
-            raise ChannelToolError("invalid_followup", "followup_after_hours must be a positive number.")
-        max_followups = arguments.get("max_followups", 0)
-        if isinstance(max_followups, bool) or not isinstance(max_followups, int) or max_followups < 0:
-            raise ChannelToolError("invalid_followup", "max_followups must be >= 0.")
+        followup_after_provided = "followup_after_hours" in arguments and arguments.get("followup_after_hours") is not None
+        max_followups_provided = "max_followups" in arguments and arguments.get("max_followups") is not None
+
+        followup_after_raw = arguments.get("followup_after_hours")
+        followup_after: float | None = None
+        followup_explicitly_disabled = False
+        if followup_after_provided:
+            if isinstance(followup_after_raw, bool) or not isinstance(followup_after_raw, (int, float)) or float(followup_after_raw) < 0:
+                raise ChannelToolError("invalid_followup", "followup_after_hours must be >= 0.")
+            if float(followup_after_raw) == 0.0:
+                followup_explicitly_disabled = True
+                followup_after = None
+            else:
+                followup_after = float(followup_after_raw)
+
+        if max_followups_provided:
+            max_followups_raw = arguments.get("max_followups")
+            if isinstance(max_followups_raw, bool) or not isinstance(max_followups_raw, int) or max_followups_raw < 0:
+                raise ChannelToolError("invalid_followup", "max_followups must be >= 0.")
+            max_followups = max_followups_raw
+        elif followup_explicitly_disabled:
+            max_followups = 0
+        else:
+            max_followups = self._default_max_followups
+
+        if not followup_after_provided:
+            if max_followups > 0 and self._default_followup_after_hours > 0.0:
+                followup_after = self._default_followup_after_hours
+            else:
+                followup_after = None
         followup_template = arguments.get("followup_template")
         if followup_template is not None and not isinstance(followup_template, str):
             raise ChannelToolError("invalid_followup", "followup_template must be a string.")
@@ -1640,6 +1677,23 @@ class MissionTools:
                             "start_at_after_deadline", "deadline_at must be after start_at."
                         )
                 changes["deadline_at"] = utc_now_iso(deadline)
+        if "followup_after_hours" in arguments:
+            fa_raw = arguments.get("followup_after_hours")
+            if fa_raw is None:
+                changes["followup_after_hours"] = None
+            elif isinstance(fa_raw, bool) or not isinstance(fa_raw, (int, float)) or float(fa_raw) < 0:
+                raise ChannelToolError(
+                    "invalid_followup", "followup_after_hours must be >= 0 or null."
+                )
+            elif float(fa_raw) == 0.0:
+                changes["followup_after_hours"] = None
+            else:
+                changes["followup_after_hours"] = float(fa_raw)
+        if "max_followups" in arguments and arguments.get("max_followups") is not None:
+            mf_raw = arguments.get("max_followups")
+            if isinstance(mf_raw, bool) or not isinstance(mf_raw, int) or mf_raw < 0:
+                raise ChannelToolError("invalid_followup", "max_followups must be >= 0.")
+            changes["max_followups"] = mf_raw
         if "preapprove_initial_message" in arguments and arguments.get("preapprove_initial_message") is not None:
             flag = arguments.get("preapprove_initial_message")
             if not isinstance(flag, bool):
@@ -1710,6 +1764,8 @@ class MissionTools:
                 "max_outbound_messages": updated.max_outbound_messages,
                 "outbound_count": updated.outbound_count,
                 "deadline_at": updated.deadline_at,
+                "followup_after_hours": updated.followup_after_hours,
+                "max_followups": updated.max_followups,
                 "preapproved_opening": bool(
                     updated.scheduled_initial_message
                     and updated.scheduled_initial_message_approved_hash
@@ -1727,13 +1783,16 @@ class MissionTools:
     def _update_mission_status(self, arguments: Mapping[str, Any], *, profile: str) -> str:
         mission_id = _req_str(arguments, "mission_id")
         if any(
-            key in arguments and (key == "group" or arguments.get(key) is not None)
+            key in arguments
+            and (key in ("group", "followup_after_hours") or arguments.get(key) is not None)
             for key in (
                 "mode",
                 "group",
                 "subject",
                 "max_outbound_messages",
                 "deadline_at",
+                "followup_after_hours",
+                "max_followups",
                 "preapprove_initial_message",
             )
         ):

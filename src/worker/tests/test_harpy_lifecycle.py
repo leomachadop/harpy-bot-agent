@@ -119,6 +119,7 @@ def _setup(tmp_path: Path):
     (install / "scripts" / "windows").mkdir(parents=True)
     shutil.copyfile(HARPY_CLI, install / "scripts" / "windows" / "harpy-cli.ps1")
     shutil.copyfile(LIFECYCLE, install / "scripts" / "windows" / "harpy-lifecycle.ps1")
+    shutil.copyfile(HARPY_CLI.parent / "compose-env.ps1", install / "scripts" / "windows" / "compose-env.ps1")
     (install / "docker-compose.yml").write_text("name: harpy-bot-agent\n", encoding="utf-8")
     (install / ".env").write_text("LOCAL_DASHBOARD_HOST=harpy.localhost\n", encoding="utf-8")
     state = tmp_path / "fake"

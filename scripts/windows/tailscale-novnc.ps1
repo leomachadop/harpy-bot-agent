@@ -271,7 +271,19 @@ function Update-AndroidNoVncAfterPublish {
         if ($Log) { & $Log ("Android noVNC URL set to {0}" -f $desired) }
         $root = Split-Path -Parent (Resolve-Path -LiteralPath $EnvFile).Path
         $composeFile = Join-Path $root "docker-compose.yml"
-        $result = Invoke-NoVncDocker -Arguments @("compose", "--project-directory", $root, "-f", $composeFile, "--env-file", $EnvFile, "up", "-d", "--no-deps", "hermes")
+        $composeEnvScript = Join-Path (Split-Path -Parent $PSCommandPath) "compose-env.ps1"
+        if (-not (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $composeEnvScript -PathType Leaf)) {
+            . $composeEnvScript
+        }
+        $composeArgs = @("compose", "--project-directory", $root, "-f", $composeFile, "--env-file", $EnvFile, "up", "-d", "--no-deps", "hermes")
+        if (-not (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue)) {
+            # Fail closed: never run compose unprotected when the helper is absent.
+            if ($Log) { & $Log "compose-env.ps1 is missing or failed to load; refusing to run docker compose because the install .env would not be authoritative" }
+            return $true
+        }
+        $result = Invoke-WithAuthoritativeDotEnv -EnvFile $EnvFile -ScriptBlock {
+            Invoke-NoVncDocker -Arguments $composeArgs
+        }
         if ($result.ExitCode -ne 0) {
             if ($Log) { & $Log ("Could not recreate hermes with the Android noVNC URL: {0}" -f $result.Output.Trim()) }
         } elseif ($Log) {

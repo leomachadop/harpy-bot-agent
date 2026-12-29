@@ -580,7 +580,9 @@ def test_start_now_approve_stages_opening(tmp_path):
 
 def test_start_now_auto_sends_once(tmp_path):
     env = Env(tmp_path, [T0])
-    mid = _create(env, start_at=START, initial_message=OPENING, mode="auto")["mission_id"]
+    mid = _create(
+        env, start_at=START, initial_message=OPENING, mode="auto", max_followups=0
+    )["mission_id"]
     res = json.loads(
         env.tools.call(UPDATE_MISSION_STATUS, {"mission_id": mid, "status": "active"}, profile="admin")
     )

@@ -118,6 +118,10 @@ function Invoke-NativeCommand {
 
 $composeFile = Join-Path $RepoRoot "docker-compose.yml"
 $envFile = Join-Path $RepoRoot ".env"
+$composeEnvScript = Join-Path $scriptDir "compose-env.ps1"
+if (Test-Path -LiteralPath $composeEnvScript -PathType Leaf) {
+    . $composeEnvScript
+}
 $tailscaleNoVncScript = Join-Path $scriptDir "tailscale-novnc.ps1"
 if (Test-Path -LiteralPath $tailscaleNoVncScript -PathType Leaf) {
     . $tailscaleNoVncScript
@@ -162,11 +166,20 @@ $exitCode = 1
 Push-Location -LiteralPath $RepoRoot
 try {
     $composeArgs = @("compose", "--project-directory", $RepoRoot, "-f", $composeFile, "--env-file", $envFile, "up", "-d")
-    $result = Invoke-NativeCommand -FilePath "docker" -Arguments $composeArgs -OnOutput {
-        param($line)
-        Write-Log ("docker: {0}" -f $line)
+    $invoke = {
+        Invoke-NativeCommand -FilePath "docker" -Arguments $composeArgs -OnOutput {
+            param($line)
+            Write-Log ("docker: {0}" -f $line)
+        }
     }
-    $exitCode = $result.ExitCode
+    if (-not (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue)) {
+        # Fail closed: never run compose unprotected when the helper is absent.
+        Write-Log "compose-env.ps1 is missing or failed to load; refusing to run docker compose because the install .env would not be authoritative" "ERROR"
+        $exitCode = 1
+    } else {
+        $result = Invoke-WithAuthoritativeDotEnv -EnvFile $envFile -ScriptBlock $invoke
+        $exitCode = $result.ExitCode
+    }
 } catch {
     Write-Log ("docker compose failed: {0}" -f $_.Exception.GetType().Name) "ERROR"
     $exitCode = 1

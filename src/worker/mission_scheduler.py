@@ -37,6 +37,20 @@ logger = logging.getLogger("worker.mission_scheduler")
 
 DEFAULT_SCHEDULER_INTERVAL_SECONDS = 60.0
 DEFAULT_FOLLOWUP_TEMPLATE = "Hi, just following up on my previous message. Any update?"
+DEFAULT_FOLLOWUP_TEMPLATE_PT_BR = (
+    "Oi, só retomando minha mensagem anterior. Alguma novidade?"
+)
+
+
+def resolve_default_followup_template(
+    language: str | None = None, override: str | None = None
+) -> str:
+    """Return the default follow-up message text for the configured language."""
+    if isinstance(override, str) and override.strip():
+        return override.strip()
+    if (language or "").strip().lower().startswith("pt"):
+        return DEFAULT_FOLLOWUP_TEMPLATE_PT_BR
+    return DEFAULT_FOLLOWUP_TEMPLATE
 
 
 class MissionScheduler:
@@ -48,11 +62,16 @@ class MissionScheduler:
         *,
         interval_seconds: float = DEFAULT_SCHEDULER_INTERVAL_SECONDS,
         now_fn: Callable[[], datetime] | None = None,
+        notification_language: str = "en",
+        default_followup_template: str = "",
     ) -> None:
         self._engine = engine
         self._store = engine.store
         self._interval = max(1.0, float(interval_seconds))
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self._default_followup_template = resolve_default_followup_template(
+            notification_language, default_followup_template
+        )
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -268,7 +287,7 @@ class MissionScheduler:
         if now - ref_dt < timedelta(hours=mission.followup_after_hours):
             return
 
-        nudge_text = (mission.followup_template or DEFAULT_FOLLOWUP_TEMPLATE).strip()
+        nudge_text = (mission.followup_template or self._default_followup_template).strip()
         dlp = inspect_reply(nudge_text, mission.allowed_facts)
         followup_guard_reasons: tuple[str, ...] = ()
         hybrid_followup_ok = False

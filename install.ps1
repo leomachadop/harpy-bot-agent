@@ -372,6 +372,28 @@ function Test-BundleStaging {
             throw ("Release bundle is missing required file: {0}" -f $relative)
         }
     }
+    # The compose-env helper only exists in releases whose launchers use it.
+    # Older releases (for example a pinned `harpy update -Version v2.8.0`)
+    # do not ship it, so require it only when a staged launcher references it.
+    $helperRelative = "scripts\windows\compose-env.ps1"
+    $helperPath = Join-Path $StagingDir $helperRelative
+    if (-not (Test-Path -LiteralPath $helperPath -PathType Leaf)) {
+        $launcherDirs = @(
+            (Join-Path (Join-Path $StagingDir "scripts") "windows"),
+            (Join-Path (Join-Path $StagingDir "scripts") "host")
+        )
+        foreach ($launcherDir in $launcherDirs) {
+            if (-not (Test-Path -LiteralPath $launcherDir -PathType Container)) { continue }
+            $launchers = Get-ChildItem -LiteralPath $launcherDir -File -Filter "*.ps1" -Force
+            foreach ($launcher in $launchers) {
+                if ($launcher.Name -ieq "compose-env.ps1") { continue }
+                $text = [System.IO.File]::ReadAllText($launcher.FullName)
+                if ($text -match "compose-env\.ps1") {
+                    throw ("Release bundle is missing required file: {0}" -f $helperRelative)
+                }
+            }
+        }
+    }
 }
 
 function Copy-BundleToInstallDir {

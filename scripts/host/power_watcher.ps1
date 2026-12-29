@@ -267,8 +267,18 @@ function Test-CancelRequested {
     return $false
 }
 
+$composeEnvScript = Join-Path (Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) "windows") "compose-env.ps1"
+if (Test-Path -LiteralPath $composeEnvScript -PathType Leaf) {
+    . $composeEnvScript
+}
+
 function Invoke-DockerComposeStop {
-    $arguments = @("compose", "--project-directory", $composeDirFull, "-f", $resolvedComposeFile, "stop")
+    $envFilePath = Join-Path $composeDirFull ".env"
+    $arguments = @("compose", "--project-directory", $composeDirFull, "-f", $resolvedComposeFile)
+    if (Test-Path -LiteralPath $envFilePath -PathType Leaf) {
+        $arguments += @("--env-file", $envFilePath)
+    }
+    $arguments += @("stop")
     if ($dryRunEnabled) {
         Write-Log ("DRY_RUN: would run: docker {0}" -f ($arguments -join " ")) "INFO"
         return 0
@@ -278,7 +288,14 @@ function Invoke-DockerComposeStop {
     $output = @()
     $exitCode = 1
     try {
-        $output = & docker @arguments 2>&1 | ForEach-Object { "$_" }
+        if (-not (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue)) {
+            # Fail closed: never run compose unprotected when the helper is absent.
+            Write-Log "compose-env.ps1 is missing or failed to load; refusing to run docker compose because the install .env would not be authoritative" "ERROR"
+            return 1
+        }
+        $output = Invoke-WithAuthoritativeDotEnv -EnvFile $envFilePath -ScriptBlock {
+            & docker @arguments 2>&1 | ForEach-Object { "$_" }
+        }
         $exitCode = $LASTEXITCODE
     } catch {
         $exitCode = 1

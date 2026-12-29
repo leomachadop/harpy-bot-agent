@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import os
 import secrets
 import threading
@@ -238,6 +239,29 @@ def parse_iso_with_offset(raw: str) -> datetime:
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError("timestamp missing timezone offset")
     return dt.astimezone(timezone.utc)
+
+
+def parse_quiet_hours_spec(
+    raw: str | None, *, default_timezone: str = "UTC"
+) -> QuietHours | None:
+    """Parse an env quiet-hours spec such as 21-8, 21:00-08:00, or 21-8 America/Sao_Paulo.
+
+    Returns None when raw is empty/whitespace. Raises ValueError on invalid syntax.
+    """
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    parts = text.split(None, 1)
+    window = parts[0]
+    tz_name = parts[1].strip() if len(parts) > 1 and parts[1].strip() else default_timezone
+    match = re.fullmatch(r"(\d{1,2})(?::00)?-(\d{1,2})(?::00)?", window)
+    if not match:
+        raise ValueError("invalid quiet hours window; expected START-END (e.g. 21-8)")
+    start_hour = int(match.group(1))
+    end_hour = int(match.group(2))
+    return QuietHours(start_hour=start_hour, end_hour=end_hour, timezone=tz_name)
 
 
 def is_within_quiet_hours(quiet_hours: QuietHours | None, now: datetime) -> bool:
