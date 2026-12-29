@@ -22,6 +22,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import time
 import threading
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -358,6 +359,8 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
         if not isinstance(payload, dict):
             self._send_json(400, {"error": "invalid_payload"})
             return
+        received = time.monotonic()
+        logger.info("mission_webhook_received")
         try:
             result = self.server.mcp.handle_mission_webhook(payload)
         except Exception as exc:  # noqa: BLE001 - never leak internals to webhook caller
@@ -367,6 +370,12 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
             )
             self._send_json(500, {"error": "internal_error"})
             return
+        logger.info(
+            "mission_webhook_handled status=%s reason=%s duration_ms=%d",
+            result.get("status", "-") if isinstance(result, dict) else "-",
+            result.get("reason", "-") if isinstance(result, dict) else "-",
+            int((time.monotonic() - received) * 1000),
+        )
         self._send_json(200, result)
 
 

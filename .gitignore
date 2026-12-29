@@ -21,6 +21,9 @@ docker-config.json
 state/*
 !state/.gitkeep
 logs/
+
+# Volume backups created by `harpy reset --backup`
+backups/
 *.log
 
 # Per-user workspaces and admin-managed add-ons (host data, never commit)

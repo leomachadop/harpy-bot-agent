@@ -403,7 +403,7 @@ def test_webhook_route_auth_and_end_to_end_dispatch(tmp_path):
 def test_settings_parses_optional_mission_env_vars():
     default_settings = Settings.from_env(_base_env())
     assert default_settings.missions_webhook_secret == ""
-    assert default_settings.missions_debounce_seconds == 45.0
+    assert default_settings.missions_debounce_seconds == 12.0
     assert default_settings.missions_default_profile == "admin"
 
     env = _base_env()

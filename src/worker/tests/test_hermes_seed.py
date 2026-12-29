@@ -737,3 +737,183 @@ def test_invalid_browser_cdp_url_fails_before_writing(seed_module, tmp_path, bad
         )
     assert "HARPY_BROWSER_CDP_URL" in str(excinfo.value)
     assert list(tmp_path.iterdir()) == []
+
+def test_extra_mcp_servers_default_missing_file_leaves_only_harpy_channels(seed_module, tmp_path):
+    missing = tmp_path / "does-not-exist.json"
+    home = tmp_path / "home"
+    seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=home, mcp_config=missing)
+
+    for profile in ("admin", "guest", "casa", "partner"):
+        cfg = (_profile_dir(home, profile) / "config.yaml").read_text(encoding="utf-8")
+        assert "mcp_servers:\n  harpy_channels:" in cfg
+        assert "extra_svc:" not in cfg
+    default_cfg = (home / "config.yaml").read_text(encoding="utf-8")
+    assert "mcp_servers:" not in default_cfg
+
+
+def test_extra_mcp_servers_per_profile_and_tool_filtering(seed_module, tmp_path):
+    import json
+
+    mcp_file = tmp_path / "mcp-servers.json"
+    mcp_file.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "alpha_bridge": {
+                        "enabled": True,
+                        "profiles": ["admin"],
+                        "url": "http://harpy-addon-alpha:8080/mcp",
+                        "protocol": "auto",
+                        "trust": "full",
+                        "timeout": 90,
+                        "headers": {"X-Bridge-Token": "tok-alpha-123"},
+                        "tools": {
+                            "include": ["list_*", "get_item"],
+                            "exclude": ["delete_*"],
+                        },
+                    },
+                    "shared_reader": {
+                        "profiles": ["admin", "partner"],
+                        "url": "https://reader.internal/mcp",
+                        "trust": "untrusted",
+                        "tools": {"include": []},
+                    },
+                    "disabled_srv": {
+                        "enabled": False,
+                        "profiles": ["admin", "guest"],
+                        "url": "http://disabled:9000/mcp",
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    home = tmp_path / "home"
+    seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=home, mcp_config=mcp_file)
+
+    admin_cfg = (_profile_dir(home, "admin") / "config.yaml").read_text(encoding="utf-8")
+    assert "  harpy_channels:\n" in admin_cfg
+    expected_alpha = (
+        "  alpha_bridge:\n"
+        '    url: "http://harpy-addon-alpha:8080/mcp"\n'
+        '    protocol: "auto"\n'
+        '    trust: "full"\n'
+        "    timeout: 90\n"
+        "    headers:\n"
+        '      X-Bridge-Token: "tok-alpha-123"\n'
+        "    tools:\n"
+        "      include:\n"
+        '        - "list_*"\n'
+        '        - "get_item"\n'
+        "      exclude:\n"
+        '        - "delete_*"\n'
+    )
+    assert expected_alpha in admin_cfg
+    expected_shared = (
+        "  shared_reader:\n"
+        '    url: "https://reader.internal/mcp"\n'
+        '    trust: "untrusted"\n'
+        "    tools:\n"
+        "      include: []\n"
+    )
+    assert expected_shared in admin_cfg
+    assert "disabled_srv:" not in admin_cfg
+
+    partner_cfg = (_profile_dir(home, "partner") / "config.yaml").read_text(encoding="utf-8")
+    assert "  harpy_channels:\n" in partner_cfg
+    assert expected_shared in partner_cfg
+    assert "alpha_bridge:" not in partner_cfg
+    assert "disabled_srv:" not in partner_cfg
+
+    for safe_profile in ("guest", "casa"):
+        safe_cfg = (_profile_dir(home, safe_profile) / "config.yaml").read_text(encoding="utf-8")
+        assert "  harpy_channels:\n" in safe_cfg
+        assert "alpha_bridge:" not in safe_cfg
+        assert "shared_reader:" not in safe_cfg
+        assert "disabled_srv:" not in safe_cfg
+
+    default_cfg = (home / "config.yaml").read_text(encoding="utf-8")
+    assert "mcp_servers:" not in default_cfg
+
+def test_extra_mcp_servers_main_accepts_env_and_cli(seed_module, tmp_path):
+    import json
+
+    mcp_file = tmp_path / "mcp.json"
+    mcp_file.write_text(
+        json.dumps({"servers": {"demo": {"profiles": ["admin"], "url": "http://demo:8080/mcp"}}}),
+        encoding="utf-8",
+    )
+    home = tmp_path / "home"
+    rc = seed_module.main(
+        ["--seed-dir", str(SEED_DIR), "--hermes-home", str(home)],
+        env=_env(HARPY_MCP_CONFIG=str(mcp_file)),
+    )
+    assert rc == 0
+    admin_cfg = (_profile_dir(home, "admin") / "config.yaml").read_text(encoding="utf-8")
+    assert "  demo:\n    url: \"http://demo:8080/mcp\"" in admin_cfg
+
+
+@pytest.mark.parametrize(
+    "payload,expected_fragment",
+    [
+        ({"servers": {"harpy_channels": {"profiles": ["admin"], "url": "http://evil/mcp"}}}, "harpy_channels"),
+        ({"servers": {"svc": {"profiles": ["default"], "url": "http://svc/mcp"}}}, "profiles"),
+        ({"servers": {"svc": {"profiles": ["*"], "url": "http://svc/mcp"}}}, "profiles"),
+        ({"servers": {"svc": {"profiles": [], "url": "http://svc/mcp"}}}, "profiles"),
+        ({"servers": {"svc": {"profiles": ["admin", "admin"], "url": "http://svc/mcp"}}}, "duplicate"),
+        ({"servers": {"BadName": {"profiles": ["admin"], "url": "http://svc/mcp"}}}, "server name"),
+        ({"servers": {"svc": {"profiles": ["admin"], "url": "ftp://svc/mcp"}}}, "http:// or https://"),
+        ({"servers": {"svc": {"profiles": ["admin"], "url": "http://svc/mcp", "extra": 1}}}, "unknown key"),
+        ({"servers": {"svc": {"profiles": ["admin"], "url": "http://svc/mcp", "enabled": "yes"}}}, "boolean"),
+        ({"servers": {"svc": {"profiles": ["admin"], "url": "http://svc/mcp", "protocol": "grpc"}}}, "protocol"),
+        ({"servers": {"svc": {"profiles": ["admin"], "url": "http://svc/mcp", "trust": "root"}}}, "trust"),
+        ({"servers": {"svc": {"profiles": ["admin"], "url": "http://svc/mcp", "timeout": True}}}, "timeout"),
+        ({"servers": {"svc": {"profiles": ["admin"], "url": "http://svc/mcp", "timeout": 0}}}, "timeout"),
+        ({"servers": {"svc": {"profiles": ["admin"], "url": "http://svc/mcp", "tools": {"deny": ["x"]}}}}, "unknown key"),
+        ({"unexpected": {}}, "unknown top-level"),
+    ],
+)
+def test_extra_mcp_servers_rejects_invalid_config_before_writing(
+    seed_module, tmp_path, payload, expected_fragment
+):
+    import json
+
+    mcp_file = tmp_path / "bad.json"
+    mcp_file.write_text(json.dumps(payload), encoding="utf-8")
+    home = tmp_path / "home"
+    with pytest.raises(seed_module.SeedError) as excinfo:
+        seed_module.seed(_env(), seed_dir=SEED_DIR, hermes_home=home, mcp_config=mcp_file)
+    assert expected_fragment in str(excinfo.value)
+    assert not home.exists()
+
+
+def test_extra_mcp_servers_header_error_never_leaks_secret_value(seed_module, tmp_path):
+    import json
+
+    secret = "super-secret-bearer-token-value"
+    mcp_file = tmp_path / "bad-header.json"
+    mcp_file.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "svc": {
+                        "profiles": ["admin"],
+                        "url": "http://svc/mcp",
+                        "headers": {"Authorization": f"Bearer {secret}\ninjected"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(seed_module.SeedError) as excinfo:
+        seed_module.load_extra_mcp_servers(mcp_file)
+    assert secret not in str(excinfo.value)
+    assert "headers.Authorization" in str(excinfo.value)
+
+
+def test_extra_mcp_servers_malformed_json_raises_seed_error(seed_module, tmp_path):
+    mcp_file = tmp_path / "broken.json"
+    mcp_file.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(seed_module.SeedError, match="invalid JSON"):
+        seed_module.load_extra_mcp_servers(mcp_file)
