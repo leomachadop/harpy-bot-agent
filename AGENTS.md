@@ -116,6 +116,7 @@ scripts/windows/
   run-harpy.ps1                    # idempotent all-in-one setup/update runner (called by root wrapper)
   install.ps1                      # wrapper → root install.ps1 (same parameters/exit code)
   harpy-cli.ps1                    # implementation of the global `harpy` command
+  harpy-lifecycle.ps1              # harpy pause / resume / reset (dot-sourced by harpy-cli.ps1)
   start-stack.ps1                  # waits for docker info → docker compose up -d
   register-tasks.ps1               # registers HarpyBotAgent-Stack + HarpyBotAgent-PowerWatcher
   unregister-tasks.ps1             # stops/removes Stack + PowerWatcher
@@ -1550,7 +1551,7 @@ keep Watchtower from updating past the pinned version; set `HARPY_VERSION=latest
   and runs `run-harpy.ps1`; `harpy restart [service]` recreates containers with `docker compose
   up -d --force-recreate` (optionally scoped to a service); `harpy stop` stops them with `docker
   compose stop` without removing volumes; `harpy status` shows `docker compose ps`, installed
-  release and dashboard URL; `harpy logs [service]` tails container logs; `harpy help`.
+  release and dashboard URL; `harpy logs [service]` tails container logs; `harpy pause [--keep <name>[,<name>]] [--dry-run]` stops non-essential containers (the `android` Compose service and add-on containers on the `harpy_addons` network) while core services (`hermes`, `worker`, `docker-proxy`, `hermes-dashboard`, `caddy`, `watchtower`) keep running, records the stopped container names in `state/pause-state.json`, and `harpy pause status` reports it; `harpy resume` starts exactly the recorded containers; `harpy reset <service> [--backup] [--confirm <service>] [--dry-run]` recreates the named volumes of one service (`android`: `harpy_android_avd_data`; `hermes`: `harpy_hermes_data` + `harpy_adb_keys`; `hermes-dashboard`: `harpy_hermes_data`; `caddy`: `harpy_caddy_data` + `harpy_caddy_config`) by stopping and removing every stack container that mounts them, optionally archiving each volume to `backups/volumes/<timestamp>-<service>/`, removing the volumes and running `docker compose up -d` for those services, and never deletes anything without explicit confirmation (typing the service name, or `--confirm <service>` when non-interactive); `harpy help`. Pause/resume/reset live in `scripts/windows/harpy-lifecycle.ps1`, dot-sourced by the CLI.
 - **`run-harpy.ps1`** (root wrapper and `scripts/windows/run-harpy.ps1`) — idempotent all-in-one runner: Docker Desktop check/start/wait; creates missing host data directories `state/`, `workspaces/`, `addons/` without touching existing contents; `.env`
   create-or-merge (never overwrites values, appends new template keys such as `DEEPSEEK_API_KEY`,
   `DEEPSEEK_BASE_URL`, `XAI_API_KEY`, `XAI_BASE_URL`, `LLM_FALLBACK_MODEL`,
@@ -1690,6 +1691,11 @@ harpy restart hermes                              # recreate one service only
 harpy stop                                        # stop containers cleanly (keeps volumes)
 harpy status                                      # docker compose ps + dashboard URL
 harpy logs worker                                 # tail container logs
+harpy pause                                       # stop emulator + add-ons, keep core services
+harpy pause --keep whatsapp                       # same, but keep the whatsapp add-on running
+harpy pause status                                # show paused state
+harpy resume                                      # start containers stopped by harpy pause
+harpy reset android --backup                      # back up and recreate the emulator volume (asks confirmation)
 .\run-harpy.ps1                                   # idempotent setup/update (add -SkipTasks to skip tasks)
 docker compose up -d                              # start (pulls GHCR images per HARPY_VERSION)
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build   # local dev build
@@ -1798,6 +1804,9 @@ Send a message to `@harpy_leo_bot` on Telegram and watch `harpy logs worker` to 
 | `harpy stop` | Stops the containers cleanly (`docker compose stop`); data and volumes stay intact |
 | `harpy status` | Shows `docker compose ps` and the dashboard URL |
 | `harpy logs worker` | Tails logs (`worker`, `hermes`, `hermes-dashboard`, `caddy`, `watchtower`, or all services) |
+| `harpy pause [--keep names]` | Stops non-essential containers (Android emulator, add-ons) and keeps core services running |
+| `harpy resume` | Starts the containers stopped by `harpy pause` |
+| `harpy reset <service> [--backup]` | Recreates one service's named Docker volumes after explicit confirmation |
 | `harpy help` | Lists commands |
 
 These commands work from any terminal directory. Without the `harpy` command, run `.\run-harpy.ps1`

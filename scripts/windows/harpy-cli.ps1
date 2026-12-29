@@ -24,6 +24,14 @@
                             (keeps .env, state and Docker volumes).
       harpy status          Shows `docker compose ps` and the dashboard URL.
       harpy logs [service]  Tails container logs (all services by default).
+      harpy pause [opts]    Stops non-essential containers (Android emulator,
+                            add-ons such as VPN or browser) and keeps the core
+                            stack running. Options: --keep <name>[,<name>],
+                            --dry-run. "harpy pause status" shows the state.
+      harpy resume          Starts the containers stopped by harpy pause.
+      harpy reset <svc>     Recreates the named Docker volumes of one service
+                            after explicit confirmation. Options: --backup,
+                            --confirm <svc>, --dry-run.
       harpy help            Shows this help.
 
 .EXAMPLE
@@ -35,6 +43,10 @@
     harpy stop
     harpy status
     harpy logs worker
+    harpy pause
+    harpy pause --keep whatsapp
+    harpy resume
+    harpy reset android --backup
 #>
 $ErrorActionPreference = "Stop"
 
@@ -61,6 +73,13 @@ Usage:
   harpy stop            Stop containers (docker compose stop); keeps volumes and data
   harpy status          Show docker compose ps and the dashboard URL
   harpy logs [service]  Tail container logs (all services when omitted)
+  harpy pause [opts]    Stop non-essential containers (Android emulator, add-ons)
+                        and keep the core stack running
+                        Options: --keep <name>[,<name>], --dry-run; "pause status"
+  harpy resume          Start the containers stopped by harpy pause
+  harpy reset <svc>     Recreate one service's named Docker volumes after
+                        explicit confirmation; Options: --backup, --confirm <svc>,
+                        --dry-run
   harpy help            Show this help
 '@
     Write-Output ("Install directory: {0}" -f $script:InstallDir)
@@ -342,6 +361,11 @@ function Invoke-Logs {
     Invoke-DockerCli -Arguments $composeArgs
 }
 
+$lifecycleScript = Join-Path $scriptDir "harpy-lifecycle.ps1"
+if (Test-Path -LiteralPath $lifecycleScript -PathType Leaf) {
+    . $lifecycleScript
+}
+
 $cliArgs = @($args)
 if ($cliArgs.Count -eq 0) {
     Invoke-Start -RestArgs @()
@@ -358,6 +382,18 @@ if ($cliArgs.Count -eq 0) {
         "stop" { Invoke-Stop -RestArgs $rest }
         "status" { Invoke-Status }
         "logs" { Invoke-Logs -RestArgs $rest }
+        { $_ -in @("pause", "resume", "reset") } {
+            if (-not (Get-Command ("Invoke-" + $command) -ErrorAction SilentlyContinue)) {
+                Write-CliError "scripts\windows\harpy-lifecycle.ps1 not found; re-run harpy update"
+                $script:ExitCode = 1
+            } elseif ($command -eq "pause") {
+                Invoke-Pause -RestArgs $rest
+            } elseif ($command -eq "resume") {
+                Invoke-Resume -RestArgs $rest
+            } else {
+                Invoke-Reset -RestArgs $rest
+            }
+        }
         "help" { Show-Usage; $script:ExitCode = 0 }
         "-h" { Show-Usage; $script:ExitCode = 0 }
         "--help" { Show-Usage; $script:ExitCode = 0 }
