@@ -190,6 +190,8 @@ class Mission:
     suggestions: tuple[MissionSuggestion, ...] = ()
     # SHA-256 hash of scheduled_initial_message when pre-approved by the owner.
     scheduled_initial_message_approved_hash: str | None = None
+    # Optional short owner-facing subject shown in notifications.
+    subject: str | None = None
 
 
 def utc_now_iso(now: datetime | None = None) -> str:
@@ -299,6 +301,7 @@ def mission_to_dict(mission: Mission) -> dict[str, Any]:
         "pending_close_summary": mission.pending_close_summary,
         "suggestions": [item.to_dict() for item in mission.suggestions],
         "scheduled_initial_message_approved_hash": mission.scheduled_initial_message_approved_hash,
+        "subject": mission.subject,
     }
 
 
@@ -528,6 +531,8 @@ def parse_mission(raw: Any) -> Mission:
         _parse_suggestion(item) for item in suggestions_raw[:MAX_SUGGESTIONS_PER_MISSION]
     )
     approved_hash = _optional_str(raw, "scheduled_initial_message_approved_hash")
+    subject_raw = _optional_str(raw, "subject")
+    subject = subject_raw.strip() if isinstance(subject_raw, str) and subject_raw.strip() else None
 
     return Mission(
         mission_id=mission_id,
@@ -570,6 +575,7 @@ def parse_mission(raw: Any) -> Mission:
         pending_close_summary=pending_close_summary,
         suggestions=suggestions,
         scheduled_initial_message_approved_hash=approved_hash,
+        subject=subject,
     )
 
 
@@ -684,6 +690,8 @@ class MissionStore:
         group: str | None = None,
         scheduled_initial_message_approved_hash: str | None = None,
         from_suggestion: tuple[str, MissionSuggestion] | None = None,
+        subject: str | None = None,
+        history: Sequence[MissionHistoryEntry] = (),
     ) -> Mission:
         """Create and persist a new mission atomically."""
         if status not in ("active", "scheduled"):
@@ -738,7 +746,7 @@ class MissionStore:
                     "close_reason": None,
                     "close_summary": None,
                     "processed_message_ids": [],
-                    "history": [],
+                    "history": [entry.to_dict() for entry in history][-MAX_HISTORY_ENTRIES:],
                     "created_at": now_iso,
                     "updated_at": now_iso,
                     "last_contact_at": None,
@@ -757,6 +765,7 @@ class MissionStore:
                     "pending_close_summary": None,
                     "suggestions": [],
                     "scheduled_initial_message_approved_hash": scheduled_initial_message_approved_hash,
+                    "subject": subject,
                 }
             )
             if from_suggestion is not None:

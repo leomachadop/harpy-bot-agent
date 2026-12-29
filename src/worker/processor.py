@@ -56,6 +56,7 @@ from worker.documents import (
     sanitize_original_name,
 )
 from worker.logging_setup import error_status_code
+from worker.mission_id_redaction import redact_profile_reply
 from worker.payload import (
     Attachment,
     IncomingMessage,
@@ -341,6 +342,7 @@ class MessageProcessor:
         stop_all_barrier: StopAllBarrier | None = None,
         mission_telegram_state: Any | None = None,
         mission_callbacks: Any | None = None,
+        mission_store: Any | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
@@ -358,6 +360,7 @@ class MessageProcessor:
         self._stop_all_barrier = stop_all_barrier
         self._mission_telegram_state = mission_telegram_state
         self._mission_callbacks = mission_callbacks
+        self._mission_store = mission_store
         self._failures: dict[str, int] = {}
         self._activity_warned = False
 
@@ -538,6 +541,9 @@ class MessageProcessor:
                                 on_run_started=on_run_started,
                             )
                         self._touch_activity()
+                        reply_text = redact_profile_reply(
+                            self._mission_store, profile, reply_text
+                        )
                         self.telegram.send_message(
                             incoming.chat_id,
                             reply_text,

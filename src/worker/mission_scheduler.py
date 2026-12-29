@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from worker.config import PROFILE_NAMES
 from worker.mission_delivery import MissionDeliveryError
 from worker.mission_dlp import inspect_commitment_guard, inspect_reply
-from worker.mission_engine import MissionEngine, MissionNotification
+from worker.mission_engine import MissionEngine, MissionNotification, detect_reply_loop
 from worker.missions import (
     Mission,
     MissionStoreError,
@@ -187,6 +187,28 @@ class MissionScheduler:
                     )
                 )
                 return
+            loop_reason = detect_reply_loop(mission, now) if mission.mode in ("auto", "hybrid") else None
+            if loop_reason is not None:
+                staged = self._store.update_mission(
+                    mission.profile,
+                    mission.mission_id,
+                    lambda m: replace(m, status="pending_approval"),
+                )
+                self._engine.audit(
+                    staged.profile,
+                    mission_id=staged.mission_id,
+                    event="evaluation",
+                    decision="pending_approval",
+                    reason=loop_reason,
+                )
+                self._engine.emit_notification(
+                    MissionNotification(
+                        event="pending_approval",
+                        mission=staged,
+                        guard_reasons=(loop_reason,),
+                    )
+                )
+                return
             if mission.mode == "hybrid":
                 guard = inspect_commitment_guard(mission.pending_reply)
                 if guard.triggered:
@@ -248,20 +270,40 @@ class MissionScheduler:
 
         nudge_text = (mission.followup_template or DEFAULT_FOLLOWUP_TEMPLATE).strip()
         dlp = inspect_reply(nudge_text, mission.allowed_facts)
+        followup_guard_reasons: tuple[str, ...] = ()
+        hybrid_followup_ok = False
+        if mission.mode == "hybrid" and dlp.ok:
+            guard = inspect_commitment_guard(nudge_text)
+            if guard.triggered:
+                followup_guard_reasons = guard.reasons
+            else:
+                hybrid_followup_ok = True
+        loop_reason = (
+            detect_reply_loop(mission, now)
+            if mission.mode in ("auto", "hybrid") and dlp.ok
+            else None
+        )
+        if loop_reason is not None:
+            followup_guard_reasons = (loop_reason,)
         if (
-            mission.mode == "auto"
+            (mission.mode == "auto" or hybrid_followup_ok)
+            and loop_reason is None
             and dlp.ok
             and self._engine.delivery is not None
             and self._engine.delivery.is_configured
         ):
             try:
-                self._engine.deliver_outbound_reply(
+                sent = self._engine.deliver_outbound_reply(
                     mission,
                     nudge_text,
-                    source="followup_auto",
+                    source="followup_hybrid" if mission.mode == "hybrid" else "followup_auto",
                     mark_followup=True,
                 )
                 stats["followups_sent"] += 1
+                if mission.mode == "hybrid":
+                    self._engine.emit_notification(
+                        MissionNotification(event="hybrid_auto_sent", mission=sent)
+                    )
                 return
             except MissionDeliveryError:
                 pass
@@ -288,7 +330,12 @@ class MissionScheduler:
             details={"followup_count": staged.followup_count},
         )
         self._engine.emit_notification(
-            MissionNotification(event=event, mission=staged, violations=dlp.violations)
+            MissionNotification(
+                event=event,
+                mission=staged,
+                violations=dlp.violations,
+                guard_reasons=followup_guard_reasons,
+            )
         )
         stats["followups_staged"] += 1
 

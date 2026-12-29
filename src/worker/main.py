@@ -129,6 +129,7 @@ def build_worker(settings: Settings) -> Worker:
             mission_engine,
             interval_seconds=settings.missions_scheduler_interval_seconds,
         )
+        processor._mission_store = mission_store
         processor._mission_telegram_state = mission_telegram_state
         processor._mission_callbacks = mission_callbacks
     tools_server = None
