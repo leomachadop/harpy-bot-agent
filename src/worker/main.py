@@ -19,7 +19,7 @@ from worker.mission_scheduler import MissionScheduler
 from worker.mission_callbacks import MissionCallbackHandler
 from worker.mission_telegram_state import MissionTelegramStateStore
 from worker.mission_tools import MissionTelegramNotifier, MissionTools
-from worker.missions import MissionAuditLog, MissionStore
+from worker.missions import MissionAuditLog, MissionStore, parse_quiet_hours_spec
 from worker.processor import MessageProcessor
 from worker.profiles import ProfileRouter, profile_base_url
 from worker.sessions import SessionRegistry
@@ -117,7 +117,17 @@ def build_worker(settings: Settings) -> Worker:
             owner_takeover_on_from_me=settings.missions_owner_takeover_on_from_me,
             display_timezone=settings.missions_display_timezone,
         )
-        mission_tools = MissionTools(mission_engine, tool_contexts=tool_contexts)
+        default_quiet_hours = parse_quiet_hours_spec(
+            settings.missions_default_quiet_hours,
+            default_timezone=settings.missions_display_timezone,
+        )
+        mission_tools = MissionTools(
+            mission_engine,
+            tool_contexts=tool_contexts,
+            default_followup_after_hours=settings.missions_followup_after_hours,
+            default_max_followups=settings.missions_max_followups,
+            default_quiet_hours=default_quiet_hours,
+        )
         mission_callbacks = MissionCallbackHandler(
             engine=mission_engine,
             tools=mission_tools,
@@ -128,6 +138,8 @@ def build_worker(settings: Settings) -> Worker:
         mission_scheduler = MissionScheduler(
             mission_engine,
             interval_seconds=settings.missions_scheduler_interval_seconds,
+            notification_language=settings.missions_notification_language,
+            default_followup_template=settings.missions_default_followup_template,
         )
         processor._mission_store = mission_store
         processor._mission_telegram_state = mission_telegram_state

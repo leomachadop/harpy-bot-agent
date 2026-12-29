@@ -336,7 +336,9 @@ Mandatory rules:
   notification, use the `replied_mission_id` field injected inside
   `[HarpyBot replied-message context]` silently to call the right tool.
 
-The worker enforces all state transitions, sensitive-data filtering, commitment
-guards, quiet hours, deadlines, follow-up caps, and outbound delivery
-deterministically. Never send outbound mission messages directly through shell
+The worker applies default follow-up settings automatically when `create_mission`
+omits `followup_after_hours` or `max_followups` (pass `0` to disable follow-ups,
+or edit them in place via `update_mission_status`). It enforces all state
+transitions, sensitive-data filtering, commitment guards, quiet hours,
+deadlines, follow-up caps, and outbound delivery deterministically. Never send outbound mission messages directly through shell
 or HTTP tools; always let the worker handle delivery.
