@@ -398,6 +398,11 @@ function Initialize-HostDataDirectories {
     }
 }
 
+$composeEnvScript = Join-Path $scriptDir "compose-env.ps1"
+if (Test-Path -LiteralPath $composeEnvScript -PathType Leaf) {
+    . $composeEnvScript
+}
+
 function Invoke-Compose {
     param(
         [Parameter(Mandatory = $true)][string[]]$Arguments,
@@ -405,9 +410,16 @@ function Invoke-Compose {
     )
     Write-Log $Description
     $composeArgs = @("compose", "--project-directory", $RepoRoot, "-f", $composeFile, "--env-file", $envFile) + @($Arguments)
-    $result = Invoke-NativeCommand -FilePath "docker" -Arguments $composeArgs -OnOutput {
-        param($line)
-        Write-Log ("docker: {0}" -f $line)
+    $invoke = {
+        Invoke-NativeCommand -FilePath "docker" -Arguments $composeArgs -OnOutput {
+            param($line)
+            Write-Log ("docker: {0}" -f $line)
+        }
+    }
+    $result = if (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue) {
+        Invoke-WithAuthoritativeDotEnv -EnvFile $envFile -ScriptBlock $invoke
+    } else {
+        & $invoke
     }
     return $result.ExitCode
 }

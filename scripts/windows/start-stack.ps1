@@ -118,6 +118,10 @@ function Invoke-NativeCommand {
 
 $composeFile = Join-Path $RepoRoot "docker-compose.yml"
 $envFile = Join-Path $RepoRoot ".env"
+$composeEnvScript = Join-Path $scriptDir "compose-env.ps1"
+if (Test-Path -LiteralPath $composeEnvScript -PathType Leaf) {
+    . $composeEnvScript
+}
 $tailscaleNoVncScript = Join-Path $scriptDir "tailscale-novnc.ps1"
 if (Test-Path -LiteralPath $tailscaleNoVncScript -PathType Leaf) {
     . $tailscaleNoVncScript
@@ -162,9 +166,16 @@ $exitCode = 1
 Push-Location -LiteralPath $RepoRoot
 try {
     $composeArgs = @("compose", "--project-directory", $RepoRoot, "-f", $composeFile, "--env-file", $envFile, "up", "-d")
-    $result = Invoke-NativeCommand -FilePath "docker" -Arguments $composeArgs -OnOutput {
-        param($line)
-        Write-Log ("docker: {0}" -f $line)
+    $invoke = {
+        Invoke-NativeCommand -FilePath "docker" -Arguments $composeArgs -OnOutput {
+            param($line)
+            Write-Log ("docker: {0}" -f $line)
+        }
+    }
+    $result = if (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue) {
+        Invoke-WithAuthoritativeDotEnv -EnvFile $envFile -ScriptBlock $invoke
+    } else {
+        & $invoke
     }
     $exitCode = $result.ExitCode
 } catch {

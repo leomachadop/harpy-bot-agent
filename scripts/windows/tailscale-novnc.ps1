@@ -271,7 +271,18 @@ function Update-AndroidNoVncAfterPublish {
         if ($Log) { & $Log ("Android noVNC URL set to {0}" -f $desired) }
         $root = Split-Path -Parent (Resolve-Path -LiteralPath $EnvFile).Path
         $composeFile = Join-Path $root "docker-compose.yml"
-        $result = Invoke-NoVncDocker -Arguments @("compose", "--project-directory", $root, "-f", $composeFile, "--env-file", $EnvFile, "up", "-d", "--no-deps", "hermes")
+        $composeEnvScript = Join-Path (Split-Path -Parent $PSCommandPath) "compose-env.ps1"
+        if (-not (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $composeEnvScript -PathType Leaf)) {
+            . $composeEnvScript
+        }
+        $composeArgs = @("compose", "--project-directory", $root, "-f", $composeFile, "--env-file", $EnvFile, "up", "-d", "--no-deps", "hermes")
+        $result = if (Get-Command Invoke-WithAuthoritativeDotEnv -ErrorAction SilentlyContinue) {
+            Invoke-WithAuthoritativeDotEnv -EnvFile $EnvFile -ScriptBlock {
+                Invoke-NoVncDocker -Arguments $composeArgs
+            }
+        } else {
+            Invoke-NoVncDocker -Arguments $composeArgs
+        }
         if ($result.ExitCode -ne 0) {
             if ($Log) { & $Log ("Could not recreate hermes with the Android noVNC URL: {0}" -f $result.Output.Trim()) }
         } elseif ($Log) {
