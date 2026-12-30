@@ -915,6 +915,16 @@ def format_mission_notification(
     ).html_text
 
 
+def _is_celebration_worthy_completion(notification: MissionNotification) -> bool:
+    """Return True when a mission notification represents a successful goal completion."""
+    if notification.event in ("closed", "hybrid_auto_sent_and_closed"):
+        return notification.mission.close_reason == "goal_met"
+    if notification.event == "group_completed":
+        members = notification.group_members or (notification.mission,)
+        return any(member.close_reason == "goal_met" for member in members)
+    return False
+
+
 class MissionTelegramNotifier:
     """Sends deterministic worker notifications to the originating Telegram topic."""
 
@@ -926,12 +936,14 @@ class MissionTelegramNotifier:
         telegram_state: Any | None = None,
         language: str = DEFAULT_MISSIONS_NOTIFICATION_LANGUAGE,
         display_timezone: str = DEFAULT_MISSIONS_DISPLAY_TIMEZONE,
+        mascot: Any | None = None,
     ) -> None:
         self._telegram = telegram
         self._topics = topics
         self._telegram_state = telegram_state
         self._language = language
         self._display_timezone = display_timezone
+        self._mascot = mascot
 
     def __call__(self, notification: MissionNotification) -> None:
         mission = notification.mission
@@ -1036,6 +1048,12 @@ class MissionTelegramNotifier:
                 self._telegram_state.attach_message_id_to_callbacks(
                     mission.profile, tokens, sent_message_id
                 )
+
+        if self._mascot is not None and _is_celebration_worthy_completion(notification):
+            self._mascot.notify_celebrate(
+                mission.origin_chat_id,
+                message_thread_id=mission.origin_thread_id,
+            )
 
     def _build_reply_markup(
         self, notification: MissionNotification

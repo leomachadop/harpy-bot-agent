@@ -927,6 +927,42 @@ class TelegramClient:
         }
         self._post("editMessageReplyMarkup", payload)
 
+    def get_sticker_set(self, name: str) -> dict[str, Any]:
+        """Fetch metadata and stickers for a Telegram sticker set by short name."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("sticker set name must be a non-empty string")
+        data = self._post("getStickerSet", {"name": name.strip()})
+        result = data.get("result")
+        if not isinstance(result, dict):
+            raise TelegramError("telegram getStickerSet returned invalid result")
+        return result
+
+    def send_sticker(
+        self,
+        chat_id: int,
+        sticker: str,
+        *,
+        message_thread_id: int | None = None,
+        disable_notification: bool = True,
+    ) -> int | None:
+        """Send a sticker to chat_id and return its Telegram message_id."""
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "sticker": sticker,
+        }
+        if disable_notification:
+            payload["disable_notification"] = True
+        _attach_thread(payload, message_thread_id)
+        data = self._post("sendSticker", payload)
+        return _extract_message_id(data)
+
+    def delete_message(self, chat_id: int, message_id: int) -> None:
+        """Delete a previously sent Telegram message."""
+        self._post(
+            "deleteMessage",
+            {"chat_id": chat_id, "message_id": message_id},
+        )
+
     def create_forum_topic(self, chat_id: int, name: str) -> int:
         """Create a forum topic with ``createForumTopic`` and return its thread id."""
         if (
