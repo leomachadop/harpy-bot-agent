@@ -11,6 +11,7 @@ from worker.config import PROFILE_NAMES, ConfigError, Settings
 from worker.control import ActiveTurnRegistry, ControlListener, StopAllBarrier
 from worker.hermes import HermesClient
 from worker.logging_setup import configure_logging
+from worker.mascot import MascotStickers
 from worker.mcp_server import ChannelToolsMcpServer
 from worker.mission_delivery import MissionDeliveryClient
 from worker.mission_engine import MissionEngine
@@ -61,6 +62,7 @@ def build_worker(settings: Settings) -> Worker:
     tool_contexts = ToolContextRegistry(ttl_seconds=settings.tool_context_ttl_seconds)
     active_turns = ActiveTurnRegistry()
     stop_all_barrier = StopAllBarrier()
+    mascot = MascotStickers.from_settings(telegram, settings)
     channel_tools = ChannelTools(
         settings,
         router=router,
@@ -80,6 +82,7 @@ def build_worker(settings: Settings) -> Worker:
         tool_contexts=tool_contexts,
         active_turns=active_turns,
         stop_all_barrier=stop_all_barrier,
+        mascot=mascot,
     )
     mission_engine = None
     mission_tools = None
@@ -110,6 +113,7 @@ def build_worker(settings: Settings) -> Worker:
             telegram_state=mission_telegram_state,
             language=settings.missions_notification_language,
             display_timezone=settings.missions_display_timezone,
+            mascot=mascot,
         )
         mission_engine = MissionEngine(
             store=mission_store,

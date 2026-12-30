@@ -57,6 +57,7 @@ from worker.documents import (
     sanitize_original_name,
 )
 from worker.logging_setup import error_status_code
+from worker.mascot import MascotStickers
 from worker.mission_id_redaction import redact_profile_reply
 from worker.payload import (
     Attachment,
@@ -357,6 +358,7 @@ class MessageProcessor:
         mission_store: Any | None = None,
         reply_drafts: Any | None = None,
         approval_broker: ApprovalBroker | None = None,
+        mascot: MascotStickers | None = None,
     ) -> None:
         self.settings = settings
         self.sqs = sqs
@@ -377,6 +379,11 @@ class MessageProcessor:
         self._mission_store = mission_store
         self._reply_drafts = reply_drafts
         self._approvals = approval_broker or ApprovalBroker()
+        self._mascot = (
+            mascot
+            if mascot is not None
+            else MascotStickers.from_settings(telegram, settings)
+        )
         self._failures: dict[str, int] = {}
         self._activity_warned = False
 
@@ -616,36 +623,40 @@ class MessageProcessor:
                         visibility_seconds=self.settings.sqs_processing_visibility_seconds,
                         on_beat=self._on_beat,
                     ):
-                        with TypingIndicator(
-                            self.telegram,
+                        with self._mascot.think_scope(
                             incoming.chat_id,
-                            self.settings.typing_interval_seconds,
                             message_thread_id=message_thread_id,
                         ):
-                            reply_text = chat_with_recovery(
-                                client=client,
-                                sessions=self._sessions,
-                                profile=profile,
-                                chat_id=incoming.chat_id,
+                            with TypingIndicator(
+                                self.telegram,
+                                incoming.chat_id,
+                                self.settings.typing_interval_seconds,
                                 message_thread_id=message_thread_id,
-                                text=prompt_text,
-                                session_id=session_id,
-                                session_key=session_key,
-                                log=logger,
-                                on_run_started=on_run_started,
-                                on_approval=_on_approval,
-                                on_approval_expired=_on_approval_expired,
+                            ):
+                                reply_text = chat_with_recovery(
+                                    client=client,
+                                    sessions=self._sessions,
+                                    profile=profile,
+                                    chat_id=incoming.chat_id,
+                                    message_thread_id=message_thread_id,
+                                    text=prompt_text,
+                                    session_id=session_id,
+                                    session_key=session_key,
+                                    log=logger,
+                                    on_run_started=on_run_started,
+                                    on_approval=_on_approval,
+                                    on_approval_expired=_on_approval_expired,
+                                )
+                            self._touch_activity()
+                            reply_text = redact_profile_reply(
+                                self._mission_store, profile, reply_text
                             )
-                        self._touch_activity()
-                        reply_text = redact_profile_reply(
-                            self._mission_store, profile, reply_text
-                        )
-                        self.telegram.send_message(
-                            incoming.chat_id,
-                            reply_text,
-                            message_thread_id=message_thread_id,
-                            topic_label=_topic_document_label(topic),
-                        )
+                            self.telegram.send_message(
+                                incoming.chat_id,
+                                reply_text,
+                                message_thread_id=message_thread_id,
+                                topic_label=_topic_document_label(topic),
+                            )
                 finally:
                     approval_poller.stop()
                     for approved_run_id in seen_approval_runs:
@@ -1099,6 +1110,10 @@ class MessageProcessor:
                     type(reply_exc).__name__,
                     _status_code(reply_exc),
                 )
+            self._mascot.notify_error(
+                incoming.chat_id,
+                message_thread_id=incoming.message_thread_id,
+            )
             self._delete(receipt_handle, context="poison_pill")
             self._failures.pop(sqs_message_id, None)
             logger.warning("poison_pill profile=%s", incoming.profile)

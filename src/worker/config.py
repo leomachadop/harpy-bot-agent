@@ -47,6 +47,9 @@ DEFAULT_MISSIONS_MAX_FOLLOWUPS = 1
 DEFAULT_MISSIONS_DEFAULT_FOLLOWUP_TEMPLATE = ""
 DEFAULT_MISSIONS_DEFAULT_QUIET_HOURS = ""
 DEFAULT_REPLY_DRAFTS_TTL_SECONDS = 86400.0
+DEFAULT_MASCOT_STICKER_SET = ""
+DEFAULT_MASCOT_THINK_DELAY_SECONDS = 8.0
+DEFAULT_MASCOT_COOLDOWN_SECONDS = 30.0
 
 
 class ConfigError(Exception):
@@ -119,6 +122,9 @@ class Settings:
     missions_default_quiet_hours: str = DEFAULT_MISSIONS_DEFAULT_QUIET_HOURS
     contact_notices_webhook_secret: str = ""
     reply_drafts_ttl_seconds: float = DEFAULT_REPLY_DRAFTS_TTL_SECONDS
+    mascot_sticker_set: str = DEFAULT_MASCOT_STICKER_SET
+    mascot_think_delay_seconds: float = DEFAULT_MASCOT_THINK_DELAY_SECONDS
+    mascot_cooldown_seconds: float = DEFAULT_MASCOT_COOLDOWN_SECONDS
     log_level: str = "INFO"
 
     @classmethod
@@ -320,6 +326,21 @@ class Settings:
                 "HARPY_REPLY_DRAFTS_TTL_SECONDS",
                 DEFAULT_REPLY_DRAFTS_TTL_SECONDS,
                 minimum=1.0,
+            ),
+            mascot_sticker_set=_optional(
+                source, "MASCOT_STICKER_SET", DEFAULT_MASCOT_STICKER_SET
+            ),
+            mascot_think_delay_seconds=_number(
+                source,
+                "MASCOT_THINK_DELAY_SECONDS",
+                DEFAULT_MASCOT_THINK_DELAY_SECONDS,
+                minimum=0.0,
+            ),
+            mascot_cooldown_seconds=_number(
+                source,
+                "MASCOT_COOLDOWN_SECONDS",
+                DEFAULT_MASCOT_COOLDOWN_SECONDS,
+                minimum=0.0,
             ),
             log_level=_optional(source, "LOG_LEVEL", "INFO").upper(),
         )
