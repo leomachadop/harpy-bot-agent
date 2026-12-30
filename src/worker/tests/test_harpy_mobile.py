@@ -499,9 +499,11 @@ def test_android_entrypoint_is_restart_safe() -> None:
     assert "cat \"$$tmp_passwd\" > /etc/passwd" in block
     assert "chown 1300:1301 /dev/kvm" in block
     # Only stale lock files are removed.
-    assert "rm -f /tmp/.X*-lock /tmp/.X11-unix/X* /home/androidusr/.android/avd/*.avd/*.lock" in block
-    assert ".img" not in block.split("rm -f")[1].split("\n")[0]
-    assert ".qcow2" not in block.split("rm -f")[1].split("\n")[0]
+    assert "rm -f /tmp/.X*-lock /tmp/.X11-unix/X*" in block
+    assert "clear_avd_locks /home/androidusr/emulator" in block
+    first = block.split("rm -f")[1].splitlines()[0]
+    assert ".img" not in first and ".qcow2" not in first
+    assert "rm -rf" not in block and "rm -r " not in block
     # Drops to androidusr with HOME/USER preserved and runs the image command.
     assert "export HOME=/home/androidusr USER=androidusr" in block
     assert "setpriv --reuid=1300 --regid=1301 --init-groups" in block
@@ -510,6 +512,106 @@ def test_android_entrypoint_is_restart_safe() -> None:
     # Self-contained: no host-mounted helper file (the Windows bundle only
     # ships docker-compose.yml and scripts/windows).
     assert "./" not in block.split("volumes:")[1].split("networks:")[0]
+
+
+def _run_android_lock_cleanup(root: Path) -> subprocess.CompletedProcess:
+    import textwrap
+
+    home = root / "android-home"
+    tmp = root / "tmp"
+    home.mkdir(exist_ok=True)
+    tmp.mkdir(exist_ok=True)
+    block = _android_block((REPO_ROOT / "docker-compose.yml").read_text())
+    script = block[block.index("        rm -f /tmp/.X*-lock"):block.index("        export HOME=")]
+    script = textwrap.dedent(script)
+    # Every dollar sign in the inline entrypoint must be escaped for Compose.
+    assert "$" not in script.replace("$$", "")
+    script = script.replace("$$", "$")
+    script = script.replace("/home/androidusr", str(home))
+    script = script.replace("/tmp/.X", str(tmp) + "/.X")
+    result = subprocess.run(["/bin/bash", "-ceu", script], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    return result
+
+
+def _write_fixture(path: Path, content: str = "keep") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    return path
+
+
+def test_android_startup_clears_locks_and_preserves_avd_data(tmp_path: Path) -> None:
+    home = tmp_path / "android-home"
+    dirs = [
+        home / "emulator",
+        home / ".android/avd/standard.avd",
+        home / "custom avd",
+        home / "relative avd",
+    ]
+    preserved = []
+    removed = []
+    for directory in dirs:
+        for name in (
+            "userdata-qemu.img", "userdata-qemu.img.qcow2", "hardware-qemu.ini",
+            "config.ini", "snapshots/default/snapshot.pb", "data/nested.lock",
+        ):
+            preserved.append(_write_fixture(directory / name))
+        removed.append(_write_fixture(directory / "hardware-qemu.ini.lock", "69"))
+        removed.append(_write_fixture(directory / "multiinstance.lock", ""))
+
+    pointers = [
+        _write_fixture(home / ".android/avd/default.ini",
+                       "avd.ini.encoding=UTF-8\npath=" + str(dirs[0]) + "\ntarget=android-34\n"),
+        _write_fixture(home / ".android/avd/custom.ini",
+                       "path=" + str(dirs[2]) + "\r\ntarget=android-34"),
+        _write_fixture(home / ".android/avd/relative.ini", "path.rel=../relative avd"),
+        _write_fixture(home / ".android/avd/missing.ini", "path=" + str(home / "missing") + "\n"),
+    ]
+    preserved.extend(pointers)
+    removed.extend([
+        _write_fixture(tmp_path / "tmp/.X0-lock"),
+        _write_fixture(tmp_path / "tmp/.X11-unix/X0"),
+        _write_fixture(dirs[0] / "directory.lock/pid"),
+    ])
+    empty = dirs[0] / "empty.lock"
+    empty.mkdir()
+    removed.append(empty)
+    outside = _write_fixture(tmp_path / "outside/target.lock")
+    preserved.append(outside)
+    link = dirs[0] / "link.lock"
+    link.symlink_to(outside)
+    dir_link = dirs[0] / "dirlink.lock"
+    dir_link.symlink_to(outside.parent, target_is_directory=True)
+    removed.extend([link, dir_link])
+    inner_link = dirs[0] / "directory.lock/inner"
+    inner_link.symlink_to(outside)
+    removed.append(inner_link)
+
+    for index, target in enumerate([str(outside.parent), str(home), "/", "relative"]):
+        preserved.append(_write_fixture(home / f".android/avd/ignored{index}.ini", f"path={target}\n"))
+    (home / "escape").symlink_to(outside.parent, target_is_directory=True)
+    preserved.append(_write_fixture(home / ".android/avd/escape.ini", f"path={home / 'escape'}\n"))
+    preserved.append(_write_fixture(home / "home-level.lock"))
+
+    unsafe = _write_fixture(dirs[0] / "unexpected.lock/userdata.img")
+    preserved.extend([unsafe, _write_fixture(dirs[0] / "unexpected.lock/pid")])
+    nested = _write_fixture(dirs[0] / "nested-dir.lock/sub/data")
+    preserved.append(nested)
+
+    # Run twice to verify that cleanup is idempotent.
+    for _ in range(2):
+        _run_android_lock_cleanup(tmp_path)
+        for path in removed:
+            assert not path.exists() and not path.is_symlink(), path
+        assert not (dirs[0] / "directory.lock").exists()
+        for path in preserved:
+            assert path.is_file(), path
+        assert dirs[0].joinpath("userdata-qemu.img").read_text() == "keep"
+
+
+def test_android_startup_lock_cleanup_allows_first_start(tmp_path: Path) -> None:
+    _run_android_lock_cleanup(tmp_path)
+    assert list((tmp_path / "android-home").iterdir()) == []
 
 
 def test_tailscale_novnc_waits_for_tailscale_and_resyncs_after_publish() -> None:

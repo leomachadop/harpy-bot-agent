@@ -2406,8 +2406,14 @@ For architecture, contracts, invariants and contributor details, see
   `entrypoint` (inline because the Windows release bundle ships `docker-compose.yml` but no extra
   helper files). On every start it restores `root:x:0:0:root:/root:/bin/bash` when `^root:` is
   missing, runs `chown 1300:1301 /dev/kvm`, removes only stale lock files (`/tmp/.X*-lock`,
-  `/tmp/.X11-unix/X*`, `/home/androidusr/.android/avd/*.avd/*.lock`; never `.img`, `.qcow2` or
-  other AVD data), sets `HOME=/home/androidusr` and `USER=androidusr`, and drops to `1300:1301`
+  `/tmp/.X11-unix/X*` and top-level `*.lock` entries in `/home/androidusr/emulator`, in
+  `/home/androidusr/.android/avd/*.avd` and in AVD directories referenced by `path` or
+  `path.rel` in `/home/androidusr/.android/avd/*.ini`; never `.img`, `.qcow2` or
+  other AVD data). docker-android creates the AVD in `/home/androidusr/emulator` and records
+  that location in its `.ini` pointer. Cleaned directories must resolve to a subdirectory of
+  `/home/androidusr`. Lock symlinks are unlinked without following them; lock directories are
+  removed only when they contain plain files, and any containing subdirectories, configuration
+  or disk images are left untouched. Startup then sets `HOME=/home/androidusr` and `USER=androidusr`, and drops to `1300:1301`
   with `setpriv --reuid=1300 --regid=1301 --init-groups` before running the image's `run.sh`.
   `command: []` prevents the image `Cmd` from being appended as an argument.
 - Data partition: the `android` service sets
