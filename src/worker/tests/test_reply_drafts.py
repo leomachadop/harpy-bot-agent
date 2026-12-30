@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -1357,7 +1358,8 @@ def test_auto_draft_posts_bubble_asynchronously_in_isolated_session_and_is_appro
     # Webhook returned immediately before Hermes was released
     assert status == 200 and body["status"] == "ok"
     assert started.wait(timeout=2.0)
-    assert len(tg.formatted) == 1  # only notice posted so far
+    assert len(tg.formatted) == 0  # plain notice is held while the draft is generated
+    assert body["telegram_message_id"] is None
 
     release.set()
     svc.wait_for_auto_drafts()
@@ -1369,10 +1371,15 @@ def test_auto_draft_posts_bubble_asynchronously_in_isolated_session_and_is_appro
     assert call["session_key"] == call["session_id"]
     assert call["context"] is None
 
-    # Approval bubble was posted right below the notice with no internal IDs or signature
-    assert len(tg.formatted) == 2
-    bubble = tg.formatted[1]
+    # Only the approval bubble is posted, carrying the full notice (header included)
+    assert len(tg.formatted) == 1
+    bubble = tg.formatted[0]
     assert "Oi Alice! Já te respondo certinho." in bubble["html_text"]
+    assert "<blockquote>Alice Contact (10:15): Oi, tudo bem?</blockquote>" in bubble["html_text"]
+    assert bubble["html_text"].count("Alice Contact") == 1
+    assert "<b>Rascunho aguardando sua aprovação</b>" in bubble["html_text"]
+    ref = svc.lookup_reply_reference("admin", chat_id=-1001234, message_id=bubble["message_id"])
+    assert ref is not None and ref["notice_id"] == body["notice_id"]
     assert body["notice_id"] not in bubble["html_text"]
     assert "rd_" not in bubble["html_text"]
     assert "@harpybot" not in bubble["html_text"]
@@ -1396,7 +1403,7 @@ def test_auto_draft_posts_bubble_asynchronously_in_isolated_session_and_is_appro
     assert dup_status == 200 and dup_body["status"] == "duplicate"
     svc.wait_for_auto_drafts()
     assert len(hermes.calls) == 1
-    assert len(tg.formatted) == 2
+    assert len(tg.formatted) == 1
 
     # Reminder notice for the same contact skips auto-draft while a pending draft exists
     rem_status, rem_body = svc.handle_webhook(
@@ -1415,7 +1422,8 @@ def test_auto_draft_posts_bubble_asynchronously_in_isolated_session_and_is_appro
     assert rem_status == 200 and rem_body["status"] == "ok"
     svc.wait_for_auto_drafts()
     assert len(hermes.calls) == 1  # reminder did NOT call Hermes
-    assert len(tg.formatted) == 3  # reminder notice posted, no stacked draft bubble
+    assert len(tg.formatted) == 2  # reminder plain notice posted, no stacked draft bubble
+    assert tg.formatted[1]["reply_markup"] is None
 
     # Owner clicking Send delivers verbatim
     send_tok = bubble["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
@@ -1474,8 +1482,8 @@ def test_auto_draft_aborts_if_owner_answered_while_generating(tmp_path: Path) ->
     release.set()
     svc.wait_for_auto_drafts()
 
-    # No draft bubble posted and no pending draft stored
-    assert len(tg.formatted) == 1
+    # Owner already replied: neither the bubble nor the held plain notice is posted
+    assert len(tg.formatted) == 0
     assert not svc.store.has_pending_draft_for_contact(
         "admin", channel="chat", target_chat_id="contact-2@example"
     )
@@ -1512,3 +1520,156 @@ def test_auto_draft_failures_never_break_notice_webhook(tmp_path: Path) -> None:
     assert status == 200 and body["status"] == "ok"
     svc.wait_for_auto_drafts()
     assert len(tg.formatted) == 1  # notice succeeded; failed draft did not break anything
+
+
+def _auto_service(tmp_path: Path, handler: Any, tg: FakeTelegram | None = None) -> tuple[Any, FakeTelegram, ReplyDraftsService]:
+    _write_auto_draft_topics(tmp_path, auto_reply_draft=True)
+    hermes = _RecordingHermesClient(handler)
+    tg = tg or FakeTelegram()
+    svc = ReplyDraftsService(
+        store=ReplyDraftsStore(tmp_path),
+        telegram=tg,
+        topics=TopicRegistry(tmp_path),
+        delivery=_make_delivery([]),
+        router=FakeRouter(hermes),
+    )
+    return hermes, tg, svc
+
+
+def _auto_notice_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "event": "notice",
+        "telegram_chat_id": -1001234,
+        "telegram_thread_id": 42,
+        "contact_label": "Alice Contact",
+        "channel": "chat",
+        "target_chat_id": "contact-1@example",
+        "notice_text": "Alice Contact · 10:15\nOi, tudo bem?\nMe liga depois",
+        "received_text": "Oi, tudo bem?\nMe liga depois",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_auto_draft_invalid_output_falls_back_to_plain_notice(tmp_path: Path) -> None:
+    _, tg, svc = _auto_service(tmp_path, lambda *_: "not json")
+    status, body = svc.handle_webhook(_auto_notice_payload())
+    assert status == 200 and body["status"] == "ok"
+    svc.wait_for_auto_drafts()
+    assert len(tg.formatted) == 1
+    assert tg.formatted[0]["reply_markup"] is None
+    assert "Me liga depois" in tg.formatted[0]["plain_fallback"]
+    stored = svc.store.get_notice("admin", body["notice_id"])
+    assert stored is not None and stored["delivery_state"] == "posted"
+    ref = svc.lookup_reply_reference(
+        "admin", chat_id=-1001234, message_id=tg.formatted[0]["message_id"]
+    )
+    assert ref is not None and ref["notice_id"] == body["notice_id"]
+
+
+def test_auto_draft_timeout_falls_back_to_plain_notice_and_ignores_late_result(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    release = threading.Event()
+
+    def _slow(*_: Any) -> str:
+        release.wait(timeout=5.0)
+        return json.dumps({"draft_text": "Late draft"})
+
+    _, tg, svc = _auto_service(tmp_path, _slow)
+    svc._auto_draft_timeout = 0.2
+    status, _ = svc.handle_webhook(_auto_notice_payload())
+    assert status == 200
+    svc.wait_for_auto_drafts(timeout=5.0)
+    assert len(tg.formatted) == 1
+    assert tg.formatted[0]["reply_markup"] is None
+    release.set()
+    time.sleep(0.2)
+    assert len(tg.formatted) == 1  # late draft never posts a second message
+
+
+class _BubbleFailTelegram(FakeTelegram):
+    def send_formatted_message(self, chat_id: int, html_text: str, **kwargs: Any) -> int:
+        if kwargs.get("reply_markup") is not None:
+            raise RuntimeError("bubble failed")
+        return super().send_formatted_message(chat_id, html_text, **kwargs)
+
+
+def test_auto_draft_bubble_delivery_failure_falls_back_to_plain_notice(tmp_path: Path) -> None:
+    _, tg, svc = _auto_service(
+        tmp_path,
+        lambda *_: json.dumps({"draft_text": "Oi!"}),
+        tg=_BubbleFailTelegram(),
+    )
+    status, body = svc.handle_webhook(_auto_notice_payload())
+    assert status == 200
+    svc.wait_for_auto_drafts()
+    assert len(tg.formatted) == 1
+    assert tg.formatted[0]["reply_markup"] is None
+    assert not svc.store.has_pending_draft_for_contact(
+        "admin", channel="chat", target_chat_id="contact-1@example"
+    )
+    stored = svc.store.get_notice("admin", body["notice_id"])
+    assert stored is not None and not stored.get("single_bubble")
+
+
+def test_held_notice_is_posted_on_startup_recovery(tmp_path: Path) -> None:
+    _write_auto_draft_topics(tmp_path, auto_reply_draft=True)
+    store = ReplyDraftsStore(tmp_path)
+    notice = {
+        "notice_id": "cn_held01",
+        "profile": "admin",
+        "telegram_chat_id": -1001234,
+        "telegram_thread_id": 42,
+        "telegram_message_id": None,
+        "contact_label": "Alice Contact",
+        "channel": "chat",
+        "target_chat_id": "contact-1@example",
+        "notice_text": "Alice Contact · 10:15\nOi",
+        "received_text": "Oi",
+        "idempotency_key": None,
+        "created_at": 1.0,
+        "delivery_state": "held",
+    }
+    store.record_notice("admin", notice)
+    tg = FakeTelegram()
+    svc = ReplyDraftsService(
+        store=ReplyDraftsStore(tmp_path),
+        telegram=tg,
+        topics=TopicRegistry(tmp_path),
+        delivery=_make_delivery([]),
+        router=None,
+    )
+    svc.recover_held_notices()
+    assert len(tg.formatted) == 1
+    assert tg.formatted[0]["reply_markup"] is None
+    assert "Alice Contact · 10:15" in tg.formatted[0]["plain_fallback"]
+    svc.recover_held_notices()
+    assert len(tg.formatted) == 1  # recovery is not repeated
+
+
+def test_revised_single_bubble_keeps_full_notice_content(tmp_path: Path) -> None:
+    _, tg, svc = _auto_service(tmp_path, lambda *_: json.dumps({"draft_text": "Oi!"}))
+    _, body = svc.handle_webhook(_auto_notice_payload())
+    svc.wait_for_auto_drafts()
+    assert len(tg.formatted) == 1
+    topic = TopicRegistry(tmp_path).resolve("admin", -1001234, 42)
+    assert topic is not None
+    contexts = ToolContextRegistry()
+    svc._tool_contexts = contexts
+    tok = contexts.register(
+        profile="admin",
+        chat_id=-1001234,
+        message_thread_id=42,
+        owner_user_id="1001",
+        topic=topic,
+    )
+    svc.call_tool(
+        PROPOSE_REPLY_DRAFT,
+        {"tool_context_token": tok, "notice_id": body["notice_id"], "draft_text": "Oi, te ligo!"},
+        profile="admin",
+    )
+    revised = tg.formatted[-1]
+    assert "<blockquote>Alice Contact · 10:15\nOi, tudo bem?\nMe liga depois</blockquote>" in revised["html_text"]

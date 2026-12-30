@@ -168,6 +168,7 @@ def build_worker(settings: Settings) -> Worker:
             ttl_seconds=settings.reply_drafts_ttl_seconds,
         )
         processor._reply_drafts = reply_drafts
+        reply_drafts.start_held_notice_recovery()
     tools_server = None
     if settings.tools_server_port > 0:
         tools_server = ChannelToolsMcpServer(

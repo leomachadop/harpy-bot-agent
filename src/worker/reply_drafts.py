@@ -63,6 +63,12 @@ MAX_IDEMPOTENCY_KEYS = 500
 MAX_PENDING_EDITS = 100
 MAX_MESSAGE_MAPPINGS = 1000
 MAX_CONTACT_ANSWERED_SEQ = 500
+# Upper bound for the background draft generation of a held notice.
+DEFAULT_AUTO_DRAFT_TIMEOUT_SECONDS = 75.0
+
+# Delivery states of a notice whose plain message is held while an automatic draft
+# is generated. Missing/"posted" means the notice (or its bubble) is already in chat.
+HELD_NOTICE_OPEN_STATES: frozenset[str] = frozenset({"held", "posting_notice", "posting_bubble"})
 
 MAX_CONTACT_LABEL_CHARS = 200
 MAX_CHANNEL_CHARS = 64
@@ -589,6 +595,155 @@ class ReplyDraftsStore:
 
         return self._modify(profile, _apply)
 
+    def _owner_answered_since(self, doc: Mapping[str, Any], notice: Mapping[str, Any]) -> bool:
+        ckey = self._contact_key(
+            str(notice.get("channel") or ""), str(notice.get("target_chat_id") or "")
+        )
+        current = int(doc["contact_answered_seq"].get(ckey, 0))
+        return current > int(notice.get("answered_seq") or 0)
+
+    def claim_held_notice_for_bubble(
+        self,
+        profile: str,
+        notice_id: str,
+        *,
+        draft: dict[str, Any],
+        callbacks: dict[str, dict[str, Any]],
+        now: float,
+    ) -> str:
+        """Atomically claim a held notice for its bubble and store the auto draft.
+
+        Returns ``bubble`` when claimed, ``owner_answered`` when the owner replied
+        meanwhile (nothing is posted), ``pending_draft_exists`` when another draft
+        for the contact is active (caller posts the plain notice), or ``not_held``.
+        """
+        norm_channel = str(draft.get("channel") or "").strip().lower()
+        norm_target = str(draft.get("target_chat_id") or "").strip()
+        draft_id = str(draft["draft_id"])
+
+        def _apply(doc: dict[str, Any]) -> str:
+            notice = doc["notices"].get(notice_id)
+            if not isinstance(notice, dict) or notice.get("delivery_state") != "held":
+                return "not_held"
+            if self._owner_answered_since(doc, notice):
+                notice["delivery_state"] = "skipped"
+                return "owner_answered"
+            if self._has_active_draft_for_contact(
+                doc, norm_channel=norm_channel, norm_target=norm_target, now=now
+            ):
+                notice["delivery_state"] = "posting_notice"
+                return "pending_draft_exists"
+            notice["delivery_state"] = "posting_bubble"
+            notice["single_bubble"] = True
+            notice["held_draft_id"] = draft_id
+            doc["drafts"][draft_id] = dict(draft)
+            for tok, cb_entry in callbacks.items():
+                doc["callbacks"][tok] = dict(cb_entry)
+            return "bubble"
+
+        return self._modify(profile, _apply)
+
+    def claim_held_notice_for_plain(self, profile: str, notice_id: str) -> str:
+        """Claim a held notice to post the plain notice instead of a bubble.
+
+        Returns ``notice``, ``owner_answered`` (skipped, nothing posted) or ``not_held``.
+        """
+
+        def _apply(doc: dict[str, Any]) -> str:
+            notice = doc["notices"].get(notice_id)
+            if not isinstance(notice, dict) or notice.get("delivery_state") != "held":
+                return "not_held"
+            if self._owner_answered_since(doc, notice):
+                notice["delivery_state"] = "skipped"
+                return "owner_answered"
+            notice["delivery_state"] = "posting_notice"
+            return "notice"
+
+        return self._modify(profile, _apply)
+
+    def release_held_notice_claim(self, profile: str, notice_id: str) -> None:
+        """Return a claimed-but-undelivered notice to ``held`` so startup can retry it."""
+
+        def _apply(doc: dict[str, Any]) -> None:
+            notice = doc["notices"].get(notice_id)
+            if isinstance(notice, dict) and notice.get("delivery_state") in (
+                "posting_notice",
+                "posting_bubble",
+            ):
+                notice["delivery_state"] = "held"
+
+        self._modify(profile, _apply)
+
+    def mark_notice_delivered(
+        self,
+        profile: str,
+        notice_id: str,
+        *,
+        chat_id: int,
+        message_id: int,
+        kind: str,
+        draft_id: str | None = None,
+    ) -> None:
+        def _apply(doc: dict[str, Any]) -> None:
+            notice = doc["notices"].get(notice_id)
+            if isinstance(notice, dict):
+                notice["delivery_state"] = "posted"
+                notice["telegram_message_id"] = int(message_id)
+                if kind != "draft":
+                    notice["single_bubble"] = False
+                notice.pop("held_draft_id", None)
+            doc["messages"][self._msg_key(chat_id, message_id)] = {
+                "kind": kind,
+                "notice_id": notice_id,
+                "draft_id": draft_id,
+            }
+
+        self._modify(profile, _apply)
+
+    def list_unresolved_held_notices(self, profile: str) -> list[dict[str, Any]]:
+        path = self.path_for(profile)
+        with self._lock:
+            doc = self._read_doc(path)
+            return [
+                dict(n)
+                for n in doc["notices"].values()
+                if isinstance(n, dict) and n.get("delivery_state") in HELD_NOTICE_OPEN_STATES
+            ]
+
+    def prepare_held_notice_recovery(self, profile: str, notice_id: str) -> dict[str, Any] | None:
+        """Decide startup recovery for one unresolved held notice.
+
+        Returns the notice when the plain notice must be posted, else ``None``
+        (bubble already delivered, or owner answered meanwhile).
+        """
+
+        def _apply(doc: dict[str, Any]) -> dict[str, Any] | None:
+            notice = doc["notices"].get(notice_id)
+            if not isinstance(notice, dict):
+                return None
+            state = notice.get("delivery_state")
+            if state not in HELD_NOTICE_OPEN_STATES:
+                return None
+            if state == "posting_bubble":
+                draft_id = str(notice.get("held_draft_id") or "")
+                draft = doc["drafts"].get(draft_id)
+                if isinstance(draft, dict) and isinstance(draft.get("draft_message_id"), int):
+                    notice["delivery_state"] = "posted"
+                    notice["telegram_message_id"] = int(draft["draft_message_id"])
+                    notice.pop("held_draft_id", None)
+                    return None
+                if isinstance(draft, dict) and draft.get("status") == "pending":
+                    draft["status"] = "failed"
+                    draft["updated_at"] = self._clock()
+                notice["single_bubble"] = False
+            if self._owner_answered_since(doc, notice):
+                notice["delivery_state"] = "skipped"
+                return None
+            notice["delivery_state"] = "posting_notice"
+            return dict(notice)
+
+        return self._modify(profile, _apply)
+
     def set_pending_edit(
         self,
         profile: str,
@@ -655,19 +810,30 @@ def _compose_reply_draft_bubble(
     draft: str,
     language: str,
 ) -> tuple[str, str]:
+    # When the displayed notice content already names the contact (for example its
+    # header line), do not repeat the name in the bubble title.
+    first_line = received.strip().splitlines()[0] if received.strip() else ""
+    show_label = bool(contact_label) and contact_label not in first_line
     if _is_pt(language):
         footer = (
             "Use os botões abaixo ou responda esta mensagem dizendo o que mudar "
             "para receber um novo rascunho."
         )
+        title = "Rascunho aguardando sua aprovação"
+        html_title = title[0].upper() + title[1:]
+        if show_label:
+            html_title = f"<b>{_esc(contact_label)}</b> — rascunho aguardando sua aprovação"
+            title = f"{contact_label} — rascunho aguardando sua aprovação"
+        else:
+            html_title = f"<b>{html_title}</b>"
         html_lines = [
-            f"<b>{_esc(contact_label)}</b> — rascunho aguardando sua aprovação",
+            html_title,
             f"Mensagem recebida:\n<blockquote>{_esc(received)}</blockquote>",
             f"Rascunho de resposta:\n<blockquote>{_esc(draft)}</blockquote>",
             footer,
         ]
         plain_lines = [
-            f"{contact_label} — rascunho aguardando sua aprovação",
+            title,
             f"Mensagem recebida:\n{received}",
             f"Rascunho de resposta:\n{draft}",
             footer,
@@ -677,14 +843,19 @@ def _compose_reply_draft_bubble(
             "Use the buttons below or reply to this message with what to change "
             "to get a new draft."
         )
+        title = "Reply draft awaiting your approval"
+        html_title = f"<b>{title}</b>"
+        if show_label:
+            html_title = f"<b>{_esc(contact_label)}</b> — reply draft awaiting your approval"
+            title = f"{contact_label} — reply draft awaiting your approval"
         html_lines = [
-            f"<b>{_esc(contact_label)}</b> — reply draft awaiting your approval",
+            html_title,
             f"Received message:\n<blockquote>{_esc(received)}</blockquote>",
             f"Reply draft:\n<blockquote>{_esc(draft)}</blockquote>",
             footer,
         ]
         plain_lines = [
-            f"{contact_label} — reply draft awaiting your approval",
+            title,
             f"Received message:\n{received}",
             f"Reply draft:\n{draft}",
             footer,
@@ -698,6 +869,20 @@ def reply_draft_bubble_fits(html_text: str, plain_text: str) -> bool:
         _utf16_len(html_text) <= TELEGRAM_MESSAGE_LIMIT_UTF16
         and _utf16_len(plain_text) <= TELEGRAM_MESSAGE_LIMIT_UTF16
     )
+
+
+def bubble_received_content(notice: Mapping[str, Any]) -> str:
+    """Content shown as the received message in a draft bubble.
+
+    When the bubble is the only record of the notice (single-bubble automatic
+    drafts), show the full notice text, which carries the header with the contact
+    name and time plus every received line. Otherwise show the received text.
+    """
+    if notice.get("single_bubble"):
+        full = str(notice.get("notice_text") or "").strip()
+        if full:
+            return full
+    return str(notice.get("received_text") or notice.get("notice_text") or "")
 
 
 def render_reply_draft_bubble(
@@ -856,6 +1041,7 @@ class ReplyDraftsService:
         self._clock = clock
         self._auto_draft_lock = threading.Lock()
         self._auto_draft_threads: set[threading.Thread] = set()
+        self._auto_draft_timeout = DEFAULT_AUTO_DRAFT_TIMEOUT_SECONDS
 
     @property
     def store(self) -> ReplyDraftsStore:
@@ -936,13 +1122,24 @@ class ReplyDraftsService:
                     "telegram_message_id": existing.get("telegram_message_id"),
                 }
 
-        sent_message_id = self._send_plain_notice(
-            chat_id=chat_id,
-            thread_id=thread_id,
-            text=notice_text,
+        # Opt-in topics hold the plain notice while the automatic draft is generated,
+        # unless a draft is already pending for this contact (then the plain notice
+        # is posted right away and no new automatic draft is generated).
+        auto_enabled = bool(topic.auto_reply_draft) and self._router is not None
+        pending_exists = auto_enabled and self._store.has_pending_draft_for_contact(
+            profile, channel=channel, target_chat_id=target_chat_id, now=self._clock()
         )
-        if sent_message_id is None:
-            return 502, {"status": "error", "reason": "telegram_delivery_failed"}
+        hold_notice = auto_enabled and not pending_exists
+
+        sent_message_id: int | None = None
+        if not hold_notice:
+            sent_message_id = self._send_plain_notice(
+                chat_id=chat_id,
+                thread_id=thread_id,
+                text=notice_text,
+            )
+            if sent_message_id is None:
+                return 502, {"status": "error", "reason": "telegram_delivery_failed"}
 
         notice_id = f"cn_{secrets.token_hex(6)}"
         notice = {
@@ -959,9 +1156,16 @@ class ReplyDraftsService:
             "idempotency_key": idempotency_key or None,
             "created_at": self._clock(),
         }
+        if hold_notice:
+            notice["delivery_state"] = "held"
         self._store.record_notice(profile, notice)
-        if topic.auto_reply_draft and self._router is not None:
-            self._maybe_start_auto_draft(profile=profile, notice=notice, topic=topic)
+        if hold_notice:
+            self._start_auto_draft_thread(profile=profile, notice=notice, topic=topic)
+        elif pending_exists:
+            logger.info(
+                "auto_reply_draft_skipped notice_id=%s reason=pending_draft_exists",
+                notice_id,
+            )
         return 200, {
             "status": "ok",
             "notice_id": notice_id,
@@ -1179,7 +1383,7 @@ class ReplyDraftsService:
     ) -> int | None:
         html_text, plain_text = render_reply_draft_bubble(
             contact_label=str(notice["contact_label"]),
-            received_text=str(notice.get("received_text") or notice.get("notice_text") or ""),
+            received_text=bubble_received_content(notice),
             draft_text=draft_text,
             language=self._language,
         )
@@ -1222,7 +1426,12 @@ class ReplyDraftsService:
                 return
             threads[0].join(timeout=remaining)
 
-    def _maybe_start_auto_draft(
+    def _track_thread(self, thread: threading.Thread) -> None:
+        with self._auto_draft_lock:
+            self._auto_draft_threads.add(thread)
+        thread.start()
+
+    def _start_auto_draft_thread(
         self,
         *,
         profile: str,
@@ -1230,17 +1439,6 @@ class ReplyDraftsService:
         topic: TopicConfig,
     ) -> None:
         notice_id = str(notice["notice_id"])
-        channel = str(notice["channel"])
-        target_chat_id = str(notice["target_chat_id"])
-        if self._store.has_pending_draft_for_contact(
-            profile, channel=channel, target_chat_id=target_chat_id, now=self._clock()
-        ):
-            logger.info(
-                "auto_reply_draft_skipped notice_id=%s reason=pending_draft_exists",
-                notice_id,
-            )
-            return
-
         notice_copy = dict(notice)
 
         def _runner() -> None:
@@ -1256,18 +1454,81 @@ class ReplyDraftsService:
                     notice_id,
                     type(exc).__name__,
                 )
+                self._fallback_held_notice(profile, notice_id, reason="unexpected_error")
             finally:
                 with self._auto_draft_lock:
                     self._auto_draft_threads.discard(threading.current_thread())
 
-        thread = threading.Thread(
-            target=_runner,
-            name=f"auto-reply-draft-{notice_id}",
-            daemon=True,
+        self._track_thread(
+            threading.Thread(
+                target=_runner,
+                name=f"auto-reply-draft-{notice_id}",
+                daemon=True,
+            )
         )
-        with self._auto_draft_lock:
-            self._auto_draft_threads.add(thread)
-        thread.start()
+
+    def _chat_with_timeout(
+        self,
+        client: Any,
+        *,
+        prompt: str,
+        session_id: str,
+    ) -> tuple[str | None, str | None]:
+        """Call Hermes, giving up after the auto-draft timeout. Returns (raw, failure)."""
+        box: dict[str, Any] = {}
+
+        def _call() -> None:
+            try:
+                box["raw"] = client.chat(
+                    text=prompt,
+                    session_id=session_id,
+                    session_key=session_id,
+                    context=None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                box["exc"] = exc
+
+        worker = threading.Thread(target=_call, name=f"{session_id}-call", daemon=True)
+        worker.start()
+        worker.join(timeout=self._auto_draft_timeout)
+        if worker.is_alive():
+            return None, "timeout"
+        if "exc" in box:
+            return None, f"error:{type(box['exc']).__name__}"
+        raw = box.get("raw")
+        return (raw if isinstance(raw, str) else None), None
+
+    def _post_plain_for_claimed_notice(self, profile: str, notice_id: str) -> None:
+        notice = self._store.get_notice(profile, notice_id)
+        if notice is None:
+            return
+        chat_id = int(notice["telegram_chat_id"])
+        sent_id = self._send_plain_notice(
+            chat_id=chat_id,
+            thread_id=int(notice["telegram_thread_id"]),
+            text=str(notice.get("notice_text") or ""),
+        )
+        if sent_id is None:
+            self._store.release_held_notice_claim(profile, notice_id)
+            logger.warning(
+                "held_notice_delivery_failed notice_id=%s", notice_id
+            )
+            return
+        self._store.mark_notice_delivered(
+            profile, notice_id, chat_id=chat_id, message_id=sent_id, kind="notice"
+        )
+
+    def _fallback_held_notice(self, profile: str, notice_id: str, *, reason: str) -> None:
+        """Post the plain notice for a held notice when no bubble will be posted."""
+        outcome = self._store.claim_held_notice_for_plain(profile, notice_id)
+        logger.info(
+            "auto_reply_draft_fallback notice_id=%s reason=%s outcome=%s",
+            notice_id,
+            reason,
+            outcome,
+        )
+        if outcome == "notice":
+            self._post_plain_for_claimed_notice(profile, notice_id)
 
     def _generate_and_post_auto_draft(
         self,
@@ -1284,20 +1545,17 @@ class ReplyDraftsService:
         )
         ephemeral_id = f"reply-draft-{notice_id}-{secrets.token_hex(4)}"
         client = self._router.client_for(profile)
-        raw = client.chat(
-            text=prompt,
-            session_id=ephemeral_id,
-            session_key=ephemeral_id,
-            context=None,
-        )
-        draft_text = parse_auto_draft_response(raw)
+        raw, failure = self._chat_with_timeout(client, prompt=prompt, session_id=ephemeral_id)
+        if failure is not None:
+            self._fallback_held_notice(profile, notice_id, reason=failure)
+            return
+        draft_text = parse_auto_draft_response(raw or "")
         if not draft_text:
-            logger.warning(
-                "auto_reply_draft_skipped notice_id=%s reason=invalid_or_empty_output",
-                notice_id,
-            )
+            self._fallback_held_notice(profile, notice_id, reason="invalid_or_empty_output")
             return
 
+        bubble_notice = dict(notice)
+        bubble_notice["single_bubble"] = True
         bare_html, bare_plain = render_reply_draft_bubble(
             contact_label=str(notice["contact_label"]),
             received_text="",
@@ -1305,10 +1563,7 @@ class ReplyDraftsService:
             language=self._language,
         )
         if not reply_draft_bubble_fits(bare_html, bare_plain):
-            logger.warning(
-                "auto_reply_draft_skipped notice_id=%s reason=draft_too_long",
-                notice_id,
-            )
+            self._fallback_held_notice(profile, notice_id, reason="draft_too_long")
             return
 
         now = self._clock()
@@ -1324,14 +1579,21 @@ class ReplyDraftsService:
             draft_text=draft_text,
             now=now,
         )
-        outcome = self._store.create_auto_draft_if_eligible(
+        outcome = self._store.claim_held_notice_for_bubble(
             profile,
+            notice_id,
             draft=draft,
             callbacks=callbacks,
-            baseline_answered_seq=int(notice.get("answered_seq") or 0),
             now=now,
         )
-        if outcome != "created":
+        if outcome == "pending_draft_exists":
+            logger.info(
+                "auto_reply_draft_fallback notice_id=%s reason=pending_draft_exists outcome=notice",
+                notice_id,
+            )
+            self._post_plain_for_claimed_notice(profile, notice_id)
+            return
+        if outcome != "bubble":
             logger.info(
                 "auto_reply_draft_skipped notice_id=%s reason=%s",
                 notice_id,
@@ -1339,10 +1601,11 @@ class ReplyDraftsService:
             )
             return
 
+        draft_id = str(draft["draft_id"])
         sent_id = self._post_draft_bubble(
             profile=profile,
-            notice=notice,
-            draft_id=str(draft["draft_id"]),
+            notice=bubble_notice,
+            draft_id=draft_id,
             chat_id=chat_id,
             thread_id=thread_id,
             draft_text=draft_text,
@@ -1351,10 +1614,59 @@ class ReplyDraftsService:
             cancel_token=cancel_tok,
         )
         if sent_id is None:
+            # The bubble could not be posted: drop the invisible draft and post the notice.
             logger.warning(
                 "auto_reply_draft_failed notice_id=%s reason=telegram_delivery_failed",
                 notice_id,
             )
+            self._store.release_held_notice_claim(profile, notice_id)
+            self._fallback_held_notice(profile, notice_id, reason="bubble_delivery_failed")
+            return
+        self._store.mark_notice_delivered(
+            profile,
+            notice_id,
+            chat_id=chat_id,
+            message_id=sent_id,
+            kind="draft",
+            draft_id=draft_id,
+        )
+
+    def recover_held_notices(self) -> None:
+        """Post plain notices that were held when the worker stopped mid-generation."""
+        for profile in PROFILE_NAMES:
+            try:
+                pending = self._store.list_unresolved_held_notices(profile)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "held_notice_recovery_scan_failed error_type=%s", type(exc).__name__
+                )
+                continue
+            for notice in pending:
+                notice_id = str(notice.get("notice_id") or "")
+                try:
+                    claimed = self._store.prepare_held_notice_recovery(profile, notice_id)
+                    if claimed is None:
+                        logger.info(
+                            "held_notice_recovery_skipped notice_id=%s", notice_id
+                        )
+                        continue
+                    self._post_plain_for_claimed_notice(profile, notice_id)
+                    logger.info("held_notice_recovered notice_id=%s", notice_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "held_notice_recovery_failed notice_id=%s error_type=%s",
+                        notice_id,
+                        type(exc).__name__,
+                    )
+
+    def start_held_notice_recovery(self) -> None:
+        """Run held-notice recovery in the background at startup."""
+        thread = threading.Thread(
+            target=self.recover_held_notices,
+            name="held-notice-recovery",
+            daemon=True,
+        )
+        thread.start()
 
     # ── Deterministic callback & pending edit handling ──────────────────────
 
