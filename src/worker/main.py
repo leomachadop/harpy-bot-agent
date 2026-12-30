@@ -162,6 +162,7 @@ def build_worker(settings: Settings) -> Worker:
             topics=topics,
             delivery=outbound_delivery,
             tool_contexts=tool_contexts,
+            router=router,
             default_profile=settings.missions_default_profile,
             language=settings.missions_notification_language,
             ttl_seconds=settings.reply_drafts_ttl_seconds,

@@ -773,10 +773,19 @@ when `HARPY_CONTACT_NOTICES_WEBHOOK_SECRET` is empty). State lives per profile i
   `can_notify: true`, supports `idempotency_key` deduplication, posts the notice to Telegram,
   and persists `(chat_id, message_id) -> notice_id`. `event: "owner_answered"` invalidates
   pending drafts for `(profile, channel, target_chat_id)` and clears their inline buttons.
-- **Reply context injection:** when the owner replies to a contact notice or a reply draft
-  bubble in Telegram, `MessageProcessor` injects `replied_contact_notice_id`,
+- **Reply context injection & inline instruction:** when the owner replies to a contact notice or a
+  reply draft bubble in Telegram, `MessageProcessor` injects `replied_contact_notice_id`,
   `replied_contact_label`, and (for draft bubbles) `replied_reply_draft_id` into
-  `[HarpyBot replied-message context]`.
+  `[HarpyBot replied-message context]`, and adds a short `reply_draft_instruction` line to
+  `[HarpyBot request context]` reminding Hermes to call `mcp__harpy_channels__propose_reply_draft`
+  when the owner asks to compose or revise a reply (rather than listing options in chat or sending
+  directly).
+- **Opt-in automatic drafts:** topics with `"auto_reply_draft": true` in `topics.json` (off by
+  default) trigger a non-blocking background Hermes call in an isolated ephemeral session
+  (`reply-draft-<notice_id>-<nonce>`, `context=None`) when a new notice arrives. The worker
+  parses strict JSON (`{"draft_text": "..."}`), skips if a pending draft already exists for the
+  same contact (avoiding duplicate drafts on reminders) or if `owner_answered` arrived in the
+  meantime, and posts the same approval-gated bubble without ever sending outbound.
 - **MCP tool (`propose_reply_draft`):** bound to the current turn's `tool_context_token`,
   same profile/chat/topic, and topic owner. Supersedes any prior pending draft for the same
   notice (clearing its buttons), stores the draft with a configurable TTL
