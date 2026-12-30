@@ -130,7 +130,9 @@ docker compose stop android
   browser, tailnet only). `harpy status` prints the current Android noVNC URL.
 - noVNC on the PC itself: `http://127.0.0.1:6080`.
 - The emulator survives container restarts and Windows reboots: it starts as root, repairs the
-  `root` entry that the docker-android image removes from `/etc/passwd`, clears stale lock files
+  `root` entry that the docker-android image removes from `/etc/passwd`, clears stale lock files from
+  `/home/androidusr/emulator` and the AVD directories registered in
+  `/home/androidusr/.android/avd`, preserving installed apps and other AVD data,
   and then drops back to the `androidusr` user.
 - On Windows boot, if `harpy-tailscale` is not ready yet, the stack waits briefly for it before
   choosing the noVNC URL, and corrects the URL (recreating only `hermes`) if Tailscale becomes

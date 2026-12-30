@@ -363,7 +363,66 @@ services:
         fi
         # Stale locks left by an unclean stop. Only lock files are removed, never
         # disk images (.img, .qcow2) or other AVD data.
-        rm -f /tmp/.X*-lock /tmp/.X11-unix/X* /home/androidusr/.android/avd/*.avd/*.lock
+        rm -f /tmp/.X*-lock /tmp/.X11-unix/X*
+        # docker-android stores its AVD in /home/androidusr/emulator; the pointer
+        # files in ~/.android/avd name the same or another AVD directory.
+        clear_avd_locks() {
+          local avd_dir="$$1" resolved lock child safe
+          case "$$avd_dir" in
+            /*) ;;
+            *) return 0 ;;
+          esac
+          [ -d "$$avd_dir" ] || return 0
+          resolved="$$(readlink -f -- "$$avd_dir")" || return 0
+          case "$$resolved" in
+            /home/androidusr/?*) ;;
+            *) return 0 ;;
+          esac
+          for lock in "$$resolved"/*.lock "$$resolved"/.[!.]*.lock "$$resolved"/..?*.lock; do
+            if [ -L "$$lock" ] || [ -f "$$lock" ]; then
+              rm -f -- "$$lock"
+            elif [ -d "$$lock" ]; then
+              # Remove a lock directory only if it contains plain lock metadata.
+              # Never recurse into subdirectories or remove disk images.
+              safe=1
+              while IFS= read -r -d '' child; do
+                case "$$child" in
+                  *.img|*.img.*|*.qcow2|*.qcow2.*|*.ini) safe=0 ;;
+                esac
+                if [ ! -L "$$child" ] && [ ! -f "$$child" ]; then
+                  safe=0
+                fi
+              done < <(find "$$lock" -mindepth 1 -maxdepth 1 -print0)
+              if [ "$$safe" = 1 ]; then
+                find "$$lock" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) -delete
+                rmdir -- "$$lock"
+              else
+                echo "harpy: left unexpected contents in lock directory $$lock" >&2
+              fi
+            fi
+          done
+        }
+        clear_avd_locks /home/androidusr/emulator
+        for avd_dir in /home/androidusr/.android/avd/*.avd; do
+          clear_avd_locks "$$avd_dir"
+        done
+        for avd_ini in /home/androidusr/.android/avd/*.ini; do
+          [ -f "$$avd_ini" ] || continue
+          avd_path=""
+          avd_rel=""
+          while IFS= read -r avd_line || [ -n "$$avd_line" ]; do
+            avd_line="$${avd_line%$$'\r'}"
+            case "$$avd_line" in
+              path=*) avd_path="$${avd_line#path=}" ;;
+              path.rel=*) avd_rel="$${avd_line#path.rel=}" ;;
+            esac
+          done < "$$avd_ini"
+          if [ -n "$$avd_path" ]; then
+            clear_avd_locks "$$avd_path"
+          elif [ -n "$$avd_rel" ]; then
+            clear_avd_locks "/home/androidusr/.android/$$avd_rel"
+          fi
+        done
         export HOME=/home/androidusr USER=androidusr LOGNAME=androidusr
         exec /usr/bin/setpriv --reuid=1300 --regid=1301 --init-groups /bin/sh -c "$${APP_PATH}/mixins/scripts/run.sh"
     command: []
