@@ -783,9 +783,23 @@ when `HARPY_CONTACT_NOTICES_WEBHOOK_SECRET` is empty). State lives per profile i
 - **Opt-in automatic drafts:** topics with `"auto_reply_draft": true` in `topics.json` (off by
   default) trigger a non-blocking background Hermes call in an isolated ephemeral session
   (`reply-draft-<notice_id>-<nonce>`, `context=None`) when a new notice arrives. The worker
-  parses strict JSON (`{"draft_text": "..."}`), skips if a pending draft already exists for the
-  same contact (avoiding duplicate drafts on reminders) or if `owner_answered` arrived in the
-  meantime, and posts the same approval-gated bubble without ever sending outbound.
+  parses strict JSON (`{"draft_text": "..."}`), and posts the same approval-gated bubble
+  without ever sending outbound.
+- **Single bubble for automatic drafts:** on opt-in topics the plain notice is held (persisted
+  with `delivery_state: "held"`, webhook still returns promptly with
+  `telegram_message_id: null`) while the draft is generated, bounded by a 75 second timeout.
+  When the bubble is posted it is the only message, and it shows the full `notice_text`
+  (including the header with contact name and time) without repeating the contact name in the
+  bubble title. The plain notice is posted instead whenever no bubble is posted: generation
+  failure, timeout, empty/invalid output, oversized draft, bubble delivery failure, or a pending
+  draft already exists for the contact (for example reminder notices, which are posted
+  immediately). If `owner_answered` arrives while the notice is held, neither message is
+  posted. Held notices left unresolved by a restart are posted as plain notices at startup
+  (unless the owner answered meanwhile). The bubble message is mapped to the notice, so replying
+  to it still provides the notice context, and later revised drafts for that notice keep the
+  full notice content. Send, Edit, Cancel, expiry, and `owner_answered` only remove the
+  bubble's buttons, so the received content stays visible. Topics without `auto_reply_draft`
+  are unchanged.
 - **MCP tool (`propose_reply_draft`):** bound to the current turn's `tool_context_token`,
   same profile/chat/topic, and topic owner. Supersedes any prior pending draft for the same
   notice (clearing its buttons), stores the draft with a configurable TTL
