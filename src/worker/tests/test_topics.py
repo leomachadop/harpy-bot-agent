@@ -624,3 +624,22 @@ def test_build_context_with_topic_without_topic_still_appends_extra_lines():
         "[HarpyBot request context]\nprofile: admin\n"
         "owner_user_id: 111\n[/HarpyBot request context]"
     )
+
+
+def test_parse_topics_auto_reply_draft_defaults_false_and_validates_bool():
+    raw_default = json.dumps({"version": 1, "topics": [_entry()]})
+    parsed_default = parse_topics(raw_default)
+    topic_default = parsed_default[(CHAT_ID, 42)]
+    assert topic_default.auto_reply_draft is False
+    assert "auto_reply_draft" not in topic_to_dict(topic_default)
+
+    raw_enabled = json.dumps({"version": 1, "topics": [_entry(auto_reply_draft=True)]})
+    parsed_enabled = parse_topics(raw_enabled)
+    topic_enabled = parsed_enabled[(CHAT_ID, 42)]
+    assert topic_enabled.auto_reply_draft is True
+    assert topic_to_dict(topic_enabled)["auto_reply_draft"] is True
+
+    raw_invalid = json.dumps({"version": 1, "topics": [_entry(auto_reply_draft="yes")]})
+    with pytest.raises(TopicConfigError) as excinfo:
+        parse_topics(raw_invalid)
+    assert excinfo.value.reason == "invalid_auto_reply_draft"

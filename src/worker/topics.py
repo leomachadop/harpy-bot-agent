@@ -102,6 +102,7 @@ class TopicConfig:
     can_notify: bool = False
     name: str = ""
     owner_user_id: str | None = None
+    auto_reply_draft: bool = False
 
 
 def unassigned_topic(chat_id: int, message_thread_id: int) -> TopicConfig:
@@ -178,6 +179,10 @@ def _parse_topic(entry: Any) -> TopicConfig:
     if not isinstance(can_notify, bool):
         raise TopicConfigError("invalid_can_notify")
 
+    auto_reply_draft = entry.get("auto_reply_draft", False)
+    if not isinstance(auto_reply_draft, bool):
+        raise TopicConfigError("invalid_auto_reply_draft")
+
     owner_raw = entry.get("owner_user_id")
     owner_user_id: str | None = None
     if owner_raw is not None:
@@ -194,6 +199,7 @@ def _parse_topic(entry: Any) -> TopicConfig:
         can_notify=can_notify,
         name=name,
         owner_user_id=owner_user_id,
+        auto_reply_draft=auto_reply_draft,
     )
 
 
@@ -209,6 +215,8 @@ def topic_to_dict(topic: TopicConfig) -> dict[str, Any]:
     }
     if topic.owner_user_id is not None:
         entry["owner_user_id"] = topic.owner_user_id
+    if topic.auto_reply_draft:
+        entry["auto_reply_draft"] = True
     return entry
 
 

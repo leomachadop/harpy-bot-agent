@@ -151,6 +151,30 @@ def format_reply_context(
     return "\n".join(lines)
 
 
+def format_reply_draft_instruction(
+    notice_id: str,
+    *,
+    tool_context_token: str | None = None,
+    is_draft_revision: bool = False,
+) -> str:
+    """Short turn-level instruction when replying to a contact notice or draft bubble."""
+    target = "reply draft" if is_draft_revision else "contact notice"
+    token_hint = (
+        f"tool_context_token={tool_context_token!r} and "
+        if tool_context_token
+        else "this turn's tool_context_token and "
+    )
+    return (
+        f"reply_draft_instruction: This turn replies to a {target} (notice_id={notice_id}). "
+        "If the owner asks to compose or revise a reply to this contact, you MUST call "
+        f"mcp__harpy_channels__propose_reply_draft with {token_hint}"
+        f"notice_id={notice_id!r}, producing one draft in the owner's natural voice. "
+        "Do NOT list draft options in chat and do NOT send the message directly. "
+        "If the owner is not asking for a reply draft (for example, status updates or "
+        "unrelated questions), answer normally without calling the tool."
+    )
+
+
 def _topic_document_label(topic: Any) -> str | None:
     """Pick a readable topic label (name, then role) for long-reply Markdown files."""
     if topic is None:
@@ -538,11 +562,6 @@ class MessageProcessor:
                             f"owner_user_id: {incoming.telegram_user_id}",
                             f"tool_context_token: {tool_context_token}",
                         ]
-                    context_block = build_context_with_topic(
-                        format_workspace_context(workspace),
-                        topic,
-                        extra_lines=extra_lines + attachment_lines,
-                    )
                     replied_mission_id: str | None = None
                     replied_contact_notice_id: str | None = None
                     replied_contact_label: str | None = None
@@ -564,6 +583,19 @@ class MessageProcessor:
                                 replied_contact_notice_id = reply_ref.get("notice_id")
                                 replied_contact_label = reply_ref.get("contact_label") or None
                                 replied_reply_draft_id = reply_ref.get("draft_id")
+                    if replied_contact_notice_id:
+                        extra_lines.append(
+                            format_reply_draft_instruction(
+                                replied_contact_notice_id,
+                                tool_context_token=tool_context_token,
+                                is_draft_revision=bool(replied_reply_draft_id),
+                            )
+                        )
+                    context_block = build_context_with_topic(
+                        format_workspace_context(workspace),
+                        topic,
+                        extra_lines=extra_lines + attachment_lines,
+                    )
                     reference_block = (
                         format_reply_context(
                             incoming.reply_to,

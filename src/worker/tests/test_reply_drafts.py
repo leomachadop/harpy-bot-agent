@@ -20,7 +20,11 @@ from worker.mcp_server import (
 )
 from worker.mission_delivery import MissionDeliveryClient
 from worker.payload import CallbackQueryContext, IncomingMessage, ReplyContext
-from worker.processor import MessageProcessor, format_reply_context
+from worker.processor import (
+    MessageProcessor,
+    format_reply_context,
+    format_reply_draft_instruction,
+)
 from worker.reply_drafts import (
     MAX_COPY_TEXT_CHARS,
     MAX_DRAFT_TEXT_CHARS,
@@ -29,6 +33,8 @@ from worker.reply_drafts import (
     REPLY_DRAFT_CALLBACK_PREFIX,
     ReplyDraftsService,
     ReplyDraftsStore,
+    build_auto_draft_prompt,
+    parse_auto_draft_response,
     render_reply_draft_bubble,
 )
 from worker.topics import TopicRegistry
@@ -1072,3 +1078,437 @@ def test_propose_bubble_post_failure_marks_draft_failed(tmp_path: Path) -> None:
     assert len(drafts) == 1
     assert drafts[0]["status"] == "failed"
     assert drafts[0]["draft_message_id"] is None
+
+
+# ── Inline reply-draft instruction tests ────────────────────────────────────
+
+
+def test_format_reply_draft_instruction_covers_notice_and_revision() -> None:
+    for_notice = format_reply_draft_instruction(
+        "cn_abc123", tool_context_token="tok_xyz", is_draft_revision=False
+    )
+    assert "contact notice" in for_notice
+    assert "mcp__harpy_channels__propose_reply_draft" in for_notice
+    assert "tok_xyz" in for_notice
+    assert "cn_abc123" in for_notice
+    assert "Do NOT list draft options" in for_notice
+    assert "not asking for a reply draft" in for_notice
+
+    for_draft = format_reply_draft_instruction(
+        "cn_abc123", tool_context_token="tok_xyz", is_draft_revision=True
+    )
+    assert "reply draft" in for_draft
+    assert "cn_abc123" in for_draft
+
+
+def test_processor_injects_reply_draft_instruction_for_notice_and_draft_replies(
+    tmp_path: Path,
+) -> None:
+    _, topics, tg, _, _, tool_contexts, _, svc = _build_env(tmp_path)
+    notice = _submit_sample_notice(svc)
+
+    hermes = FakeHermesClient(reply="Done")
+    sqs = FakeSQS()
+    settings = Settings(
+        aws_region="sa-east-1",
+        aws_access_key_id="k",
+        aws_secret_access_key="s",
+        sqs_queue_url="https://sqs.sa-east-1.amazonaws.com/123/q",
+        telegram_bot_token="123:abc",
+        hermes_api_keys={
+            "admin": ADMIN_TOKEN,
+            "guest": ADMIN_TOKEN,
+            "casa": ADMIN_TOKEN,
+            "partner": ADMIN_TOKEN,
+        },
+        workspaces_root=str(tmp_path),
+    )
+    proc = MessageProcessor(
+        settings,
+        sqs=sqs,
+        telegram=tg,
+        router=FakeRouter(hermes),
+        topic_registry=topics,
+        tool_contexts=tool_contexts,
+    )
+    proc._reply_drafts = svc
+
+    # 1. Normal non-reply message must NOT include reply_draft_instruction
+    normal_msg = {
+        "MessageId": "m-normal",
+        "ReceiptHandle": "rh-normal",
+        "Body": json.dumps(
+            {
+                "v": 1,
+                "profile": "admin",
+                "chat_type": "supergroup",
+                "from_id": 1001,
+                "chat_id": -1001234,
+                "message_id": 701,
+                "message_thread_id": 42,
+                "text": "Good morning",
+                "raw_update": {},
+            }
+        ),
+    }
+    assert proc.handle_message(normal_msg) == "replied"
+    assert "reply_draft_instruction:" not in hermes.prompts[-1]
+
+    # 2. Replying to a contact notice injects reply_draft_instruction inside request context
+    reply_notice_msg = {
+        "MessageId": "m-notice-reply",
+        "ReceiptHandle": "rh-notice-reply",
+        "Body": json.dumps(
+            {
+                "v": 1,
+                "profile": "admin",
+                "chat_type": "supergroup",
+                "from_id": 1001,
+                "chat_id": -1001234,
+                "message_id": 702,
+                "message_thread_id": 42,
+                "text": "Reply saying I will call later",
+                "raw_update": {},
+                "reply_to": {
+                    "message_id": notice["telegram_message_id"],
+                    "from_is_bot": True,
+                    "source": "quote",
+                    "text": "Alice Contact (10:15): Hi, can we talk?",
+                },
+            }
+        ),
+    }
+    assert proc.handle_message(reply_notice_msg) == "replied"
+    prompt = hermes.prompts[-1]
+    assert "reply_draft_instruction:" in prompt
+    assert "mcp__harpy_channels__propose_reply_draft" in prompt
+    assert notice["notice_id"] in prompt
+    assert prompt.index("reply_draft_instruction:") < prompt.index("[/HarpyBot request context]")
+
+    # 3. Replying to a draft bubble also injects reply_draft_instruction for revision
+    tok = _register_token(topics, tool_contexts)
+    svc.call_tool(
+        PROPOSE_REPLY_DRAFT,
+        {
+            "tool_context_token": tok,
+            "notice_id": notice["notice_id"],
+            "draft_text": "I will call you later.",
+        },
+        profile="admin",
+    )
+    bubble_msg_id = tg.formatted[-1]["message_id"]
+    reply_draft_msg = {
+        "MessageId": "m-draft-reply",
+        "ReceiptHandle": "rh-draft-reply",
+        "Body": json.dumps(
+            {
+                "v": 1,
+                "profile": "admin",
+                "chat_type": "supergroup",
+                "from_id": 1001,
+                "chat_id": -1001234,
+                "message_id": 703,
+                "message_thread_id": 42,
+                "text": "Make it warmer",
+                "raw_update": {},
+                "reply_to": {
+                    "message_id": bubble_msg_id,
+                    "from_is_bot": True,
+                    "source": "quote",
+                    "text": "I will call you later.",
+                },
+            }
+        ),
+    }
+    assert proc.handle_message(reply_draft_msg) == "replied"
+    rev_prompt = hermes.prompts[-1]
+    assert "reply_draft_instruction: This turn replies to a reply draft" in rev_prompt
+    assert notice["notice_id"] in rev_prompt
+
+
+# ── Automatic reply draft tests ─────────────────────────────────────────────
+
+
+class _RecordingHermesClient:
+    def __init__(self, handler: Any) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self._handler = handler
+
+    def chat(
+        self,
+        *,
+        text: str,
+        session_id: str,
+        session_key: str,
+        context: Any = None,
+        **kwargs: Any,
+    ) -> str:
+        self.calls.append(
+            {
+                "text": text,
+                "session_id": session_id,
+                "session_key": session_key,
+                "context": context,
+            }
+        )
+        return self._handler(text, session_id, session_key, context)
+
+
+def _write_auto_draft_topics(
+    workspaces_root: Path, *, auto_reply_draft: bool, owner_user_id: str = "1001"
+) -> None:
+    entry: dict[str, Any] = {
+        "chat_id": -1001234,
+        "message_thread_id": 42,
+        "name": "Contacts",
+        "role": "contacts",
+        "tools": ["ask_channel"],
+        "can_notify": True,
+        "owner_user_id": owner_user_id,
+    }
+    if auto_reply_draft:
+        entry["auto_reply_draft"] = True
+    path = workspaces_root / "admin" / "topics.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "topics": [entry]}), encoding="utf-8")
+
+
+def test_parse_auto_draft_response_handles_json_fences_and_fails_closed() -> None:
+    assert parse_auto_draft_response('{"draft_text": "Oi! Já te ligo."}') == "Oi! Já te ligo."
+    assert (
+        parse_auto_draft_response('```json\n{"draft_text": "Sounds good!"}\n```')
+        == "Sounds good!"
+    )
+    assert parse_auto_draft_response('{"draft_text": ""}') is None
+    assert parse_auto_draft_response('{"draft_text": "   "}') is None
+    assert parse_auto_draft_response("Here is your draft: Hi!") is None
+    assert parse_auto_draft_response('{"other": "value"}') is None
+    assert parse_auto_draft_response(json.dumps({"draft_text": "x" * (MAX_DRAFT_TEXT_CHARS + 1)})) is None
+
+
+def test_auto_draft_off_by_default(tmp_path: Path) -> None:
+    _write_auto_draft_topics(tmp_path, auto_reply_draft=False)
+    hermes = _RecordingHermesClient(lambda *_: '{"draft_text": "Should not run"}')
+    tg = FakeTelegram()
+    sent_log: list[dict[str, Any]] = []
+    svc = ReplyDraftsService(
+        store=ReplyDraftsStore(tmp_path),
+        telegram=tg,
+        topics=TopicRegistry(tmp_path),
+        delivery=_make_delivery(sent_log),
+        router=FakeRouter(hermes),
+    )
+    status, body = svc.handle_webhook(
+        {
+            "event": "notice",
+            "telegram_chat_id": -1001234,
+            "telegram_thread_id": 42,
+            "contact_label": "Alice Contact",
+            "channel": "chat",
+            "target_chat_id": "contact-1@example",
+            "notice_text": "Alice Contact: Hi!",
+            "received_text": "Hi!",
+        }
+    )
+    assert status == 200 and body["status"] == "ok"
+    svc.wait_for_auto_drafts()
+    assert hermes.calls == []
+    assert len(tg.formatted) == 1  # only the plain notice, no draft bubble
+    assert sent_log == []
+
+
+def test_auto_draft_posts_bubble_asynchronously_in_isolated_session_and_is_approvable(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    _write_auto_draft_topics(tmp_path, auto_reply_draft=True)
+    started = threading.Event()
+    release = threading.Event()
+
+    def _handler(text: str, session_id: str, session_key: str, context: Any) -> str:
+        started.set()
+        release.wait(timeout=5.0)
+        return json.dumps({"draft_text": "Oi Alice! Já te respondo certinho."})
+
+    hermes = _RecordingHermesClient(_handler)
+    tg = FakeTelegram()
+    sent_log: list[dict[str, Any]] = []
+    svc = ReplyDraftsService(
+        store=ReplyDraftsStore(tmp_path),
+        telegram=tg,
+        topics=TopicRegistry(tmp_path),
+        delivery=_make_delivery(sent_log),
+        router=FakeRouter(hermes),
+    )
+    status, body = svc.handle_webhook(
+        {
+            "event": "notice",
+            "telegram_chat_id": -1001234,
+            "telegram_thread_id": 42,
+            "contact_label": "Alice Contact",
+            "channel": "chat",
+            "target_chat_id": "contact-1@example",
+            "notice_text": "Alice Contact (10:15): Oi, tudo bem?",
+            "received_text": "Oi, tudo bem?",
+            "idempotency_key": "evt-auto-1",
+        }
+    )
+    # Webhook returned immediately before Hermes was released
+    assert status == 200 and body["status"] == "ok"
+    assert started.wait(timeout=2.0)
+    assert len(tg.formatted) == 1  # only notice posted so far
+
+    release.set()
+    svc.wait_for_auto_drafts()
+
+    # Hermes was called once in an isolated ephemeral session with context=None
+    assert len(hermes.calls) == 1
+    call = hermes.calls[0]
+    assert call["session_id"].startswith(f"reply-draft-{body['notice_id']}-")
+    assert call["session_key"] == call["session_id"]
+    assert call["context"] is None
+
+    # Approval bubble was posted right below the notice with no internal IDs or signature
+    assert len(tg.formatted) == 2
+    bubble = tg.formatted[1]
+    assert "Oi Alice! Já te respondo certinho." in bubble["html_text"]
+    assert body["notice_id"] not in bubble["html_text"]
+    assert "rd_" not in bubble["html_text"]
+    assert "@harpybot" not in bubble["html_text"]
+    # Nothing sent outbound without owner pressing Send
+    assert sent_log == []
+
+    # Duplicate webhook with same idempotency_key does not create a second draft
+    dup_status, dup_body = svc.handle_webhook(
+        {
+            "event": "notice",
+            "telegram_chat_id": -1001234,
+            "telegram_thread_id": 42,
+            "contact_label": "Alice Contact",
+            "channel": "chat",
+            "target_chat_id": "contact-1@example",
+            "notice_text": "Alice Contact (10:15): Oi, tudo bem?",
+            "received_text": "Oi, tudo bem?",
+            "idempotency_key": "evt-auto-1",
+        }
+    )
+    assert dup_status == 200 and dup_body["status"] == "duplicate"
+    svc.wait_for_auto_drafts()
+    assert len(hermes.calls) == 1
+    assert len(tg.formatted) == 2
+
+    # Reminder notice for the same contact skips auto-draft while a pending draft exists
+    rem_status, rem_body = svc.handle_webhook(
+        {
+            "event": "notice",
+            "telegram_chat_id": -1001234,
+            "telegram_thread_id": 42,
+            "contact_label": "Alice Contact",
+            "channel": "chat",
+            "target_chat_id": "contact-1@example",
+            "notice_text": "Reminder: 4h without reply from Alice Contact",
+            "received_text": "Oi, tudo bem?",
+            "idempotency_key": "evt-reminder-1",
+        }
+    )
+    assert rem_status == 200 and rem_body["status"] == "ok"
+    svc.wait_for_auto_drafts()
+    assert len(hermes.calls) == 1  # reminder did NOT call Hermes
+    assert len(tg.formatted) == 3  # reminder notice posted, no stacked draft bubble
+
+    # Owner clicking Send delivers verbatim
+    send_tok = bubble["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    assert svc.handle_callback(_cb_incoming(data=send_tok, message_id=bubble["message_id"])) == "sent"
+    assert len(sent_log) == 1
+    assert sent_log[0]["text"] == "Oi Alice! Já te respondo certinho."
+
+
+def test_auto_draft_aborts_if_owner_answered_while_generating(tmp_path: Path) -> None:
+    import threading
+
+    _write_auto_draft_topics(tmp_path, auto_reply_draft=True)
+    started = threading.Event()
+    release = threading.Event()
+
+    def _handler(*_: Any) -> str:
+        started.set()
+        release.wait(timeout=5.0)
+        return json.dumps({"draft_text": "Stale draft that must not post"})
+
+    hermes = _RecordingHermesClient(_handler)
+    tg = FakeTelegram()
+    sent_log: list[dict[str, Any]] = []
+    svc = ReplyDraftsService(
+        store=ReplyDraftsStore(tmp_path),
+        telegram=tg,
+        topics=TopicRegistry(tmp_path),
+        delivery=_make_delivery(sent_log),
+        router=FakeRouter(hermes),
+    )
+    status, _ = svc.handle_webhook(
+        {
+            "event": "notice",
+            "telegram_chat_id": -1001234,
+            "telegram_thread_id": 42,
+            "contact_label": "Bob Contact",
+            "channel": "chat",
+            "target_chat_id": "contact-2@example",
+            "notice_text": "Bob Contact: Can you check this?",
+            "received_text": "Can you check this?",
+        }
+    )
+    assert status == 200
+    assert started.wait(timeout=2.0)
+
+    # Owner answers while Hermes is still generating
+    ans_status, ans_body = svc.handle_webhook(
+        {
+            "event": "owner_answered",
+            "channel": "chat",
+            "target_chat_id": "contact-2@example",
+        }
+    )
+    assert ans_status == 200 and ans_body["status"] == "ok"
+
+    release.set()
+    svc.wait_for_auto_drafts()
+
+    # No draft bubble posted and no pending draft stored
+    assert len(tg.formatted) == 1
+    assert not svc.store.has_pending_draft_for_contact(
+        "admin", channel="chat", target_chat_id="contact-2@example"
+    )
+    assert sent_log == []
+
+
+def test_auto_draft_failures_never_break_notice_webhook(tmp_path: Path) -> None:
+    _write_auto_draft_topics(tmp_path, auto_reply_draft=True)
+
+    def _boom(*_: Any) -> str:
+        raise RuntimeError("hermes down")
+
+    hermes = _RecordingHermesClient(_boom)
+    tg = FakeTelegram()
+    svc = ReplyDraftsService(
+        store=ReplyDraftsStore(tmp_path),
+        telegram=tg,
+        topics=TopicRegistry(tmp_path),
+        delivery=_make_delivery([]),
+        router=FakeRouter(hermes),
+    )
+    status, body = svc.handle_webhook(
+        {
+            "event": "notice",
+            "telegram_chat_id": -1001234,
+            "telegram_thread_id": 42,
+            "contact_label": "Carol Contact",
+            "channel": "chat",
+            "target_chat_id": "contact-3@example",
+            "notice_text": "Carol Contact: Hello?",
+            "received_text": "Hello?",
+        }
+    )
+    assert status == 200 and body["status"] == "ok"
+    svc.wait_for_auto_drafts()
+    assert len(tg.formatted) == 1  # notice succeeded; failed draft did not break anything
