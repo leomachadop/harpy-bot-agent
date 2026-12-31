@@ -1673,3 +1673,66 @@ def test_revised_single_bubble_keeps_full_notice_content(tmp_path: Path) -> None
     )
     revised = tg.formatted[-1]
     assert "<blockquote>Alice Contact · 10:15\nOi, tudo bem?\nMe liga depois</blockquote>" in revised["html_text"]
+
+
+def test_info_event_posts_plain_message_without_auto_draft(tmp_path: Path) -> None:
+    _write_auto_draft_topics(tmp_path, auto_reply_draft=True)
+    hermes = _RecordingHermesClient(lambda *_: '{"draft_text": "Should not run"}')
+    tg = FakeTelegram()
+    store = ReplyDraftsStore(tmp_path)
+    svc = ReplyDraftsService(
+        store=store,
+        telegram=tg,
+        topics=TopicRegistry(tmp_path),
+        delivery=_make_delivery([]),
+        router=FakeRouter(hermes),
+    )
+    payload = {
+        "event": "info",
+        "telegram_chat_id": -1001234,
+        "telegram_thread_id": 42,
+        "contact_label": "Alice Contact",
+        "channel": "chat",
+        "target_chat_id": "contact-1@example",
+        "notice_text": "Audio transcript from Alice Contact",
+        "idempotency_key": "transcript-1",
+    }
+    status, body = svc.handle_webhook(payload)
+    assert status == 200 and body["status"] == "ok"
+    assert body["telegram_message_id"] is not None  # posted immediately, never held
+    svc.wait_for_auto_drafts()
+    assert hermes.calls == []
+    assert len(tg.formatted) == 1
+    assert tg.formatted[0]["reply_markup"] is None
+    assert "Audio transcript from Alice Contact" in tg.formatted[0]["plain_fallback"]
+    notice = store.get_notice("admin", body["notice_id"])
+    assert notice is not None and notice.get("delivery_state") != "held"
+
+    status, dup = svc.handle_webhook(payload)
+    assert status == 200 and dup["status"] == "duplicate"
+    assert len(tg.formatted) == 1
+
+    # A regular notice on the same topic still gets the automatic draft bubble.
+    status, _ = svc.handle_webhook({**payload, "event": "notice", "idempotency_key": "notice-1"})
+    assert status == 200
+    svc.wait_for_auto_drafts()
+    assert len(hermes.calls) == 1
+
+
+def test_info_event_respects_topic_permissions(tmp_path: Path) -> None:
+    topics = _write_topics(tmp_path, can_notify=False)
+    tg = FakeTelegram()
+    svc = ReplyDraftsService(store=ReplyDraftsStore(tmp_path), telegram=tg, topics=topics, delivery=None)
+    status, body = svc.handle_webhook(
+        {
+            "event": "info",
+            "telegram_chat_id": -1001234,
+            "telegram_thread_id": 42,
+            "contact_label": "Alice",
+            "channel": "messaging",
+            "target_chat_id": "c1",
+            "notice_text": "Hello",
+        }
+    )
+    assert status == 403 and body["reason"] == "topic_cannot_notify"
+    assert tg.formatted == []

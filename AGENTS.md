@@ -135,6 +135,7 @@ docker/worker/Dockerfile           # python:3.14-slim, user harpy (10001), CMD p
 state/.gitkeep                     # host folder bind-mounted at /state in the worker only (contents gitignored)
 workspaces/.gitkeep                # host per-user workspaces bind-mounted at /workspaces
 addons/.gitkeep                    # host admin add-ons bind-mounted at /addons
+addons-src/harpies/                # versioned source of the admin-managed Harpies add-on (deployed to /addons/harpies)
 .github/workflows/ci.yml           # pytest (3.14) + docker compose config on PRs to main
 .github/workflows/release.yml      # main: pytest → SemVer tag/release → GHCR images
 ```
@@ -800,6 +801,12 @@ when `HARPY_CONTACT_NOTICES_WEBHOOK_SECRET` is empty). State lives per profile i
   full notice content. Send, Edit, Cancel, expiry, and `owner_answered` only remove the
   bubble's buttons, so the received content stays visible. Topics without `auto_reply_draft`
   are unchanged.
+- **Informational posts (`event: "info"`):** same authentication, validation, topic checks
+  and `idempotency_key` deduplication as `event: "notice"`, but the text is always posted
+  immediately as a plain message: it is never held and never triggers an automatic reply
+  draft, even on topics with `auto_reply_draft: true`. The posted message is mapped to a
+  notice, so replying to it still provides the contact context. Used by the Harpies add-on
+  for instant audio/video transcripts.
 - **MCP tool (`propose_reply_draft`):** bound to the current turn's `tool_context_token`,
   same profile/chat/topic, and topic owner. Supersedes any prior pending draft for the same
   notice (clearing its buttons), stores the draft with a configurable TTL
