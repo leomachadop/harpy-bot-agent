@@ -1073,13 +1073,19 @@ class ReplyDraftsService:
 
         if event == "owner_answered":
             return self._handle_owner_answered(profile, payload)
+        if event == "info":
+            return self._handle_notice_submission(profile, payload, informational=True)
         if event != "notice":
             return 400, {"status": "rejected", "reason": "unsupported_event"}
 
         return self._handle_notice_submission(profile, payload)
 
     def _handle_notice_submission(
-        self, profile: str, payload: Mapping[str, Any]
+        self,
+        profile: str,
+        payload: Mapping[str, Any],
+        *,
+        informational: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         chat_id = _require_int(payload.get("telegram_chat_id"))
         thread_id = _require_int(payload.get("telegram_thread_id"))
@@ -1125,7 +1131,11 @@ class ReplyDraftsService:
         # Opt-in topics hold the plain notice while the automatic draft is generated,
         # unless a draft is already pending for this contact (then the plain notice
         # is posted right away and no new automatic draft is generated).
-        auto_enabled = bool(topic.auto_reply_draft) and self._router is not None
+        # Informational posts (event "info") are plain messages: never held and
+        # never followed by an automatic reply draft.
+        auto_enabled = (
+            bool(topic.auto_reply_draft) and self._router is not None and not informational
+        )
         pending_exists = auto_enabled and self._store.has_pending_draft_for_contact(
             profile, channel=channel, target_chat_id=target_chat_id, now=self._clock()
         )
